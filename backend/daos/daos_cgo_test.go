@@ -22,15 +22,15 @@ import (
 	"testing"
 )
 
-func TestTaggedNewDoesNotServe(t *testing.T) {
+func TestNewFailsWithoutAContainer(t *testing.T) {
 	be, err := New("pool", "container", "sys")
 	if be != nil || err == nil {
+		if be != nil {
+			be.Shutdown()
+		}
 		t.Fatalf("New returned %v, err %v", be, err)
 	}
 	if strings.Contains(err.Error(), "-tags daos") {
-		t.Fatalf("tagged build still reports the stub error: %v", err)
-	}
-	if !strings.Contains(err.Error(), "does not serve requests") {
-		t.Fatalf("error %q", err)
+		t.Fatalf("this is the error of a build without the tag: %v", err)
 	}
 }
