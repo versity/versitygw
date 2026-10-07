@@ -225,14 +225,15 @@ func putInputFromCopy(input s3response.CopyObjectInput, meta map[string]string, 
 		}
 	}
 	return s3response.PutObjectInput{
-		ContentType:        backend.GetPtrFromString(headers.ctype),
-		ContentEncoding:    backend.GetPtrFromString(headers.encoding),
-		ContentLanguage:    backend.GetPtrFromString(headers.language),
-		ContentDisposition: backend.GetPtrFromString(headers.disposition),
-		CacheControl:       backend.GetPtrFromString(headers.cache),
-		Expires:            backend.GetPtrFromString(headers.expires),
-		Metadata:           meta,
-		ChecksumAlgorithm:  input.ChecksumAlgorithm,
+		ContentType:             backend.GetPtrFromString(headers.ctype),
+		ContentEncoding:         backend.GetPtrFromString(headers.encoding),
+		ContentLanguage:         backend.GetPtrFromString(headers.language),
+		ContentDisposition:      backend.GetPtrFromString(headers.disposition),
+		CacheControl:            backend.GetPtrFromString(headers.cache),
+		Expires:                 backend.GetPtrFromString(headers.expires),
+		WebsiteRedirectLocation: backend.GetPtrFromString(headers.redirect),
+		Metadata:                meta,
+		ChecksumAlgorithm:       input.ChecksumAlgorithm,
 	}
 }
 
