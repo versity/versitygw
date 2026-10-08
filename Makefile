@@ -167,39 +167,24 @@ test:
 rdmatest: $(VGWRDMA_WRAPPER_LIB) $(CUOBJCLIENT_WRAPPER_LIB) $(HOSTCLIENT_WRAPPER_LIB) $(RCSERVER_LIB)
 	$(GOTEST) -tags rdma ./...
 
-# libdfs.so has no soname. The link line in the tagged file is -ldfs.
-# Set DAOS_PREFIX when the client is not on the default compiler path.
+# Set DAOS_PREFIX if the DAOS client is not in the default path of the compiler.
+ifneq ($(DAOS_PREFIX),)
+DAOS_LIB := $(DAOS_PREFIX)/$(if $(wildcard $(DAOS_PREFIX)/lib64/libdfs.so),lib64,lib)
+DAOS_CFLAGS := -I$(DAOS_PREFIX)/include
+DAOS_LDFLAGS := -L$(DAOS_LIB) -Wl,-rpath,$(DAOS_LIB)
+endif
+DAOS_CGO := CGO_CFLAGS="$(DAOS_CFLAGS)" CGO_LDFLAGS="$(DAOS_LDFLAGS)"
+DAOS_RUN := $(DAOS_CGO) LD_LIBRARY_PATH="$(DAOS_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}"
+
 .PHONY: daostest
 daostest:
-	set -e; \
-	cflags=""; ldflags=""; libdir=""; \
-	if [ -n "$(DAOS_PREFIX)" ]; then \
-		cflags="-I$(DAOS_PREFIX)/include"; \
-		if [ -e "$(DAOS_PREFIX)/lib64/libdfs.so" ]; then libdir="$(DAOS_PREFIX)/lib64"; \
-		else libdir="$(DAOS_PREFIX)/lib"; fi; \
-		ldflags="-L$$libdir -Wl,-rpath,$$libdir"; \
-	fi; \
-	CGO_CFLAGS="$$cflags" CGO_LDFLAGS="$$ldflags" \
-	LD_LIBRARY_PATH="$$libdir$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
-	$(GOTEST) -count=1 -timeout 180s -tags daos ./backend/daos ./cmd/internal/gwcli; \
-	CGO_CFLAGS="$$cflags" CGO_LDFLAGS="$$ldflags" \
-	$(GOBUILD) -tags daos -o /dev/null ./cmd/versitygw
+	$(DAOS_RUN) DAOS_POOL= DAOS_CONT= $(GOTEST) -count=1 -timeout 180s -tags daos ./backend/daos ./cmd/internal/gwcli
+	$(DAOS_CGO) $(GOBUILD) -tags daos -o /dev/null ./cmd/versitygw
 
-# Reads attributes back after dfs_move. Not part of daostest or CI.
-# Requires DAOS_POOL and DAOS_CONT, and a reachable daos_agent.
+# Not part of daostest. It needs DAOS_POOL, DAOS_CONT and a running daos_agent.
 .PHONY: daosxattr
 daosxattr:
-	set -e; \
-	cflags=""; ldflags=""; libdir=""; \
-	if [ -n "$(DAOS_PREFIX)" ]; then \
-		cflags="-I$(DAOS_PREFIX)/include"; \
-		if [ -e "$(DAOS_PREFIX)/lib64/libdfs.so" ]; then libdir="$(DAOS_PREFIX)/lib64"; \
-		else libdir="$(DAOS_PREFIX)/lib"; fi; \
-		ldflags="-L$$libdir -Wl,-rpath,$$libdir"; \
-	fi; \
-	CGO_CFLAGS="$$cflags" CGO_LDFLAGS="$$ldflags" \
-	LD_LIBRARY_PATH="$$libdir$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
-	DAOS_POOL="$(DAOS_POOL)" DAOS_CONT="$(DAOS_CONT)" DAOS_SYS="$(DAOS_SYS)" \
+	$(DAOS_RUN) DAOS_POOL="$(DAOS_POOL)" DAOS_CONT="$(DAOS_CONT)" DAOS_SYS="$(DAOS_SYS)" \
 	$(GOTEST) -count=1 -timeout 180s -tags daos -run 'TestXattrSurvivesMove|TestServingPutReadsAttributes' ./backend/daos
 
 .PHONY: check
