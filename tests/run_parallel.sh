@@ -329,7 +329,6 @@ initialize_reports() {
       return 1
     fi
     html_report_ready=true
-    local trap_cmd
     printf -v trap_cmd 'printf "%%s\\n" "</ul></body></html>" >> %q' "$html_report_file"
     trap "$trap_cmd" EXIT
     print_message "HTML report: $html_report_file"
