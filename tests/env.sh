@@ -490,6 +490,19 @@ main_log_cleanup() {
         echo "error appending to main log and printing if there's a test failure"
         return 1
       fi
+      # for docker
+      if [ "$BATS_TEST_COMPLETED" != "1" ]; then
+        if [ -n "${HOST_LOG_FOLDER:-}" ]; then
+          case "$TEST_LOG_FILE" in
+            /home/tester/log/*)
+              display_log_path="${HOST_LOG_FOLDER%/}/${TEST_LOG_FILE#/home/tester/log/}"
+              echo "Log info written to '$display_log_path'"
+              ;;
+          esac
+        else
+          echo "Log info written to '$TEST_LOG_FILE'" >&2
+        fi
+      fi
     fi
     if ! error=$(rm "${TEST_LOG_FILE}.${TEST_ID}" 2>&1); then
       echo "error deleting temp log: $error" >&2
