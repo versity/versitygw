@@ -261,6 +261,8 @@ rest_go_command_perform_send() {
     return 1
   fi
   local header_file="" output_file="" params=("$@")
+  local -a params
+
   for ((i=0; i < $#; i++)); do
     if [ "${!i}" == "-headerFile" ]; then
       next_idx=$((i+1))
@@ -467,6 +469,7 @@ send_rest_go_command_callback() {
     log 2 "error sending go command and getting response: $response"
     return 1
   fi
+
   mapfile -t data_and_callback_params <<< "$response"
   data_file="${data_and_callback_params[0]}"
   callback_params=("${data_and_callback_params[@]:1}")
