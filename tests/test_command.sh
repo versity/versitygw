@@ -42,12 +42,42 @@ source ./tests/setup_unit.sh
   assert_success
 }
 
+# tags: unit
+@test "run parallel - HTML footer retains the original report path" {
+  local unset_param
+  for unset_param in false true; do
+    local report="$BATS_TEST_TMPDIR/report's file with unset $unset_param.html"
+    local html_report_file_name="shouldnt exist with unset $unset_param.html"
+    local contents
+
+    run bash -c '
+      docker() { return 0; }
+      export -f docker
+      source ./tests/run_parallel.sh --config-folder "$1/config" \
+        --log-folder "$1" --html-report "$2" fake-image suite || exit 1
+      # Verify the EXIT trap uses the captured path even if the html_report_file variable is unset.
+      html_report_file="$1/$3"
+      if [ "$4" == "true" ]; then
+        unset html_report_file
+      fi
+    ' bash "$BATS_TEST_TMPDIR" "$report" "$html_report_file_name" "$unset_param"
+
+    assert_success
+    contents=$(<"$report")
+    if [ "$unset_param" == "false" ]; then
+      assert [ ! -e "$BATS_TEST_TMPDIR/$html_report_file_name" ]
+    fi
+    [[ "$contents" == *"</ul></body></html>" ]]
+  done
+}
+
 @test "Run parallel test, print log on failure" {
-  local fake_bin log_folder matching_logs
+  local fake_bin config_folder log_folder matching_logs
 
   fake_bin="$TEST_FILE_FOLDER/bin"
+  config_folder="$BATS_TEST_TMPDIR/config"
   log_folder="$TEST_FILE_FOLDER/run_parallel_logs"
-  mkdir -p "$fake_bin" "$log_folder"
+  mkdir -p "$fake_bin" "$config_folder" "$log_folder"
 
   cat > "$fake_bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -64,7 +94,7 @@ exit 1
 EOF
   chmod +x "$fake_bin/docker"
 
-  PATH="$fake_bin:$PATH" run ./tests/run_parallel.sh "fake-image" "failing-suite" 1 "$log_folder" --use-tag
+  PATH="$fake_bin:$PATH" run ./tests/run_parallel.sh --config-folder "$config_folder" --log-folder "$log_folder" --max-parallel-jobs 1 --build-mode use-tag "fake-image" "failing-suite"
 
   assert_failure
   assert_output -p "finished with status '7'"
