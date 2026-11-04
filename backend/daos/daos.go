@@ -279,7 +279,7 @@ func (d *Daos) DeleteObject(_ context.Context, input *s3.DeleteObjectInput) (*s3
 		return &s3.DeleteObjectOutput{}, nil
 	}
 	if err != nil {
-		return nil, d.mapKeyErr(err, key)
+		return nil, mapKeyErr(err)
 	}
 	if strings.HasSuffix(key, "/") != info.IsDir {
 		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -288,9 +288,8 @@ func (d *Daos) DeleteObject(_ context.Context, input *s3.DeleteObjectInput) (*s3
 		if errors.Is(err, errNotExist) {
 			return &s3.DeleteObjectOutput{}, nil
 		}
-		return nil, d.mapKeyErr(err, key)
+		return nil, mapKeyErr(err)
 	}
-	d.pruneEmptyParents(bucket, key)
 	return &s3.DeleteObjectOutput{}, nil
 }
 
@@ -357,10 +356,10 @@ func (d *Daos) putFile(bucket, key string, body []byte, po s3response.PutObjectI
 	}
 	dst := objectPath(bucket, key)
 	if err := d.mkdirParents(dst); err != nil {
-		return s3response.PutObjectOutput{}, d.mapKeyErr(err, key)
+		return s3response.PutObjectOutput{}, mapKeyErr(err)
 	}
 	if err := d.fs.Move(tmp, dst); err != nil {
-		return s3response.PutObjectOutput{}, d.mapKeyErr(err, key)
+		return s3response.PutObjectOutput{}, mapKeyErr(err)
 	}
 	moved = true
 	return out, nil
@@ -373,14 +372,14 @@ func (d *Daos) putDirectory(bucket, key string, po s3response.PutObjectInput) (s
 	}
 	p := objectPath(bucket, key)
 	if err := d.mkdirParents(p); err != nil {
-		return s3response.PutObjectOutput{}, d.mapKeyErr(err, key)
+		return s3response.PutObjectOutput{}, mapKeyErr(err)
 	}
 	if err := d.fs.Mkdir(p); err != nil && !errors.Is(err, errExist) {
-		return s3response.PutObjectOutput{}, d.mapKeyErr(err, key)
+		return s3response.PutObjectOutput{}, mapKeyErr(err)
 	}
 	obj, err := d.fs.Open(p, openRead)
 	if err != nil {
-		return s3response.PutObjectOutput{}, d.mapKeyErr(err, key)
+		return s3response.PutObjectOutput{}, mapKeyErr(err)
 	}
 	defer d.fs.Release(obj)
 	if err := d.storeAttrs(obj, emptyMD5, po, true); err != nil {
@@ -505,7 +504,7 @@ func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, error) {
 	p := objectPath(bucket, key)
 	obj, err := d.fs.Open(p, flags)
 	if err != nil {
-		return Info{}, nil, d.mapKeyErr(err, key)
+		return Info{}, nil, mapKeyErr(err)
 	}
 	info, err := d.fs.StatObj(obj)
 	if err != nil {
@@ -558,15 +557,19 @@ func (d *Daos) mkdirParents(p string) error {
 	return nil
 }
 
-func (d *Daos) mapKeyErr(err error, key string) error {
+func mapKeyErr(err error) error {
 	if errors.Is(err, errNotExist) {
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	if errors.Is(err, errNotEmpty) {
 		return s3err.GetAPIError(s3err.ErrDirectoryNotEmpty)
 	}
-	if errors.Is(err, errNameLong) {
-		return s3err.GetKeyTooLongErr(int64(len(key)), 1024)
+	var long componentTooLong
+	if errors.As(err, &long) {
+		return s3err.GetKeyTooLongErr(long.size, long.max)
+	}
+	if errors.Is(err, errFileOverDir) {
+		return s3err.GetAPIError(s3err.ErrExistingObjectIsDirectory)
 	}
 	if errors.Is(err, errNotDir) {
 		return s3err.GetAPIError(s3err.ErrObjectParentIsFile)
@@ -629,37 +632,6 @@ func reservedKey(key string) error {
 		}
 	}
 	return nil
-}
-
-func (d *Daos) pruneEmptyParents(bucket, key string) {
-	parent := pathDir(strings.Trim(clean(key), "/"))
-	for parent != "" && parent != "." {
-		p := objectPath(bucket, parent)
-		info, err := d.fs.Stat(p)
-		if err != nil || !info.IsDir {
-			return
-		}
-		obj, err := d.fs.Open(p, openRead)
-		if err != nil {
-			return
-		}
-		etag, err := d.fs.GetXattr(obj, attrETag)
-		_ = d.fs.Release(obj)
-		if err == nil && len(etag) > 0 {
-			return
-		}
-		if err != nil && !errors.Is(err, errNotExist) {
-			return
-		}
-		ents, err := d.fs.ReadDir(p)
-		if err != nil || len(ents) != 0 {
-			return
-		}
-		if err := d.fs.Remove(p, false); err != nil {
-			return
-		}
-		parent = pathDir(parent)
-	}
 }
 
 func pathDir(p string) string {

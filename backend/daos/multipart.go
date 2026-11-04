@@ -288,10 +288,10 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	}
 	dst := objectPath(bucket, key)
 	if err := d.mkdirParents(dst); err != nil {
-		return out, "", d.mapKeyErr(err, key)
+		return out, "", mapKeyErr(err)
 	}
 	if err := d.fs.Move(tmp, dst); err != nil {
-		return out, "", d.mapKeyErr(err, key)
+		return out, "", mapKeyErr(err)
 	}
 	published = true
 	_ = d.fs.Remove(claim, true)
