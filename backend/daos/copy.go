@@ -99,7 +99,9 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 	po.Tagging = tagging
 	var putOut s3response.PutObjectOutput
 	if strings.HasSuffix(dstKey, "/") {
-		if info.IsDir || info.Size > 0 {
+		// As in the POSIX backend, the source can be a directory or an
+		// empty object.
+		if !info.IsDir && info.Size > 0 {
 			return out, s3err.GetAPIError(s3err.ErrDirectoryObjectContainsData)
 		}
 		putOut, err = d.putDirectory(dstBucket, dstKey, po)
