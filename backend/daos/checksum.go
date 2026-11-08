@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"path"
@@ -50,10 +51,6 @@ func partCRCReader(body io.Reader) (io.Reader, func() string, error) {
 	return hr, hr.Sum, nil
 }
 
-func hashBytes(algo types.ChecksumAlgorithm, body []byte) (string, error) {
-	return hashReader(algo, bytes.NewReader(body), "")
-}
-
 func hashReader(algo types.ChecksumAlgorithm, r io.Reader, expected string) (string, error) {
 	hr, err := utils.NewHashReader(r, expected, utils.HashType(strings.ToLower(string(algo))))
 	if err != nil {
@@ -63,16 +60,6 @@ func hashReader(algo types.ChecksumAlgorithm, r io.Reader, expected string) (str
 		return "", err
 	}
 	return hr.Sum(), nil
-}
-
-func fullObjectChecksum(algo types.ChecksumAlgorithm, body []byte) (s3response.Checksum, error) {
-	sum, err := hashBytes(algo, body)
-	if err != nil {
-		return s3response.Checksum{}, err
-	}
-	ch := s3response.Checksum{Algorithm: algo, Type: types.ChecksumTypeFullObject}
-	ch.SetSum(algo, &sum)
-	return ch, nil
 }
 
 func (d *Daos) storeChecksums(obj Object, ch s3response.Checksum) error {
@@ -507,23 +494,47 @@ func completeHeaderSum(input *s3.CompleteMultipartUploadInput, algo types.Checks
 	}
 }
 
-func checksumForPut(po s3response.PutObjectInput, body []byte) (s3response.Checksum, bool, error) {
+// checksumSink computes the checksum of an object while it is written, if the
+// client asked for one.
+type checksumSink struct {
+	hash hash.Hash
+	algo types.ChecksumAlgorithm
+}
+
+func newChecksumSink(po s3response.PutObjectInput) (*checksumSink, error) {
 	algo := po.ChecksumAlgorithm
-	expected := ""
 	if algo == "" {
-		algo, expected = putHeaderChecksum(po)
-	} else {
-		expected = putExpectedSum(po, algo)
+		algo, _ = putHeaderChecksum(po)
 	}
 	if algo == "" {
+		return &checksumSink{}, nil
+	}
+	h, err := utils.NewHash(utils.HashType(strings.ToLower(string(algo))))
+	if err != nil {
+		return nil, s3err.GetAPIError(s3err.ErrInvalidChecksumAlgorithm)
+	}
+	return &checksumSink{hash: h, algo: algo}, nil
+}
+
+func (s *checksumSink) Write(p []byte) (int, error) {
+	if s.hash == nil {
+		return len(p), nil
+	}
+	return s.hash.Write(p)
+}
+
+// checksum returns the checksum of what was written. It fails if the client sent
+// another one.
+func (s *checksumSink) checksum(po s3response.PutObjectInput) (s3response.Checksum, bool, error) {
+	if s.hash == nil {
 		return s3response.Checksum{}, false, nil
 	}
-	ch, err := fullObjectChecksum(algo, body)
-	if err != nil {
-		return s3response.Checksum{}, false, err
-	}
-	if expected != "" && awsString(sumField(ch, algo)) != expected {
-		return s3response.Checksum{}, false, s3err.GetChecksumBadDigestErr(algo)
+	sum := utils.Base64SumString(s.hash.Sum(nil))
+	ch := s3response.Checksum{Algorithm: s.algo, Type: types.ChecksumTypeFullObject}
+	ch.SetSum(s.algo, &sum)
+	expected := putExpectedSum(po, s.algo)
+	if expected != "" && sum != expected {
+		return s3response.Checksum{}, false, s3err.GetChecksumBadDigestErr(s.algo)
 	}
 	return ch, true, nil
 }
@@ -558,33 +569,6 @@ func putExpectedSum(po s3response.PutObjectInput, algo types.ChecksumAlgorithm) 
 		return value
 	}
 	return ""
-}
-
-func sumField(ch s3response.Checksum, algo types.ChecksumAlgorithm) *string {
-	switch algo {
-	case types.ChecksumAlgorithmCrc32:
-		return ch.CRC32
-	case types.ChecksumAlgorithmCrc32c:
-		return ch.CRC32C
-	case types.ChecksumAlgorithmSha1:
-		return ch.SHA1
-	case types.ChecksumAlgorithmSha256:
-		return ch.SHA256
-	case types.ChecksumAlgorithmCrc64nvme:
-		return ch.CRC64NVME
-	case types.ChecksumAlgorithmSha512:
-		return ch.SHA512
-	case types.ChecksumAlgorithmMd5:
-		return ch.MD5
-	case types.ChecksumAlgorithmXxhash64:
-		return ch.XXHASH64
-	case types.ChecksumAlgorithmXxhash3:
-		return ch.XXHASH3
-	case types.ChecksumAlgorithmXxhash128:
-		return ch.XXHASH128
-	default:
-		return nil
-	}
 }
 
 func completedPartSum(algo types.ChecksumAlgorithm, part types.CompletedPart) string {

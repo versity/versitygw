@@ -35,6 +35,15 @@ import (
 	"github.com/versity/versitygw/s3response"
 )
 
+func hashBytes(algo types.ChecksumAlgorithm, body []byte) (string, error) {
+	r, err := utils.NewHashReader(bytes.NewReader(body), "", utils.HashType(strings.ToLower(string(algo))))
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(io.Discard, r)
+	return r.Sum(), err
+}
+
 func TestPutChecksumRoundTrip(t *testing.T) {
 	d, fs := newTest(t)
 	want, err := hashBytes(types.ChecksumAlgorithmCrc32, []byte("hello"))

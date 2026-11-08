@@ -36,7 +36,10 @@ func TestCopyRecomputesETagAndKeepsMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.SetXattr(obj, attrETag, []byte(`"planted"`)); err != nil {
+	if err := d.storeAttrs(obj, `"planted"`, s3response.PutObjectInput{
+		ContentType: backend.GetPtrFromString("text/plain"),
+		Metadata:    map[string]string{"color": "blue"},
+	}, false); err != nil {
 		t.Fatal(err)
 	}
 	fs.Release(obj)
@@ -49,7 +52,7 @@ func TestCopyRecomputesETagAndKeepsMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.CopyObjectResult == nil || awsString(out.CopyObjectResult.ETag) == `"planted"` {
+	if out.CopyObjectResult == nil || awsString(out.CopyObjectResult.ETag) != `"a793c9dff14058be75104e3f6a7cb0fc"` {
 		t.Fatalf("etag = %v", out.CopyObjectResult)
 	}
 	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
