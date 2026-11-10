@@ -364,7 +364,7 @@ func (c *coord) held(bucket, key string) bool {
 }
 
 // uploadHeld reports whether an upload was left half way.
-func (c *coord) uploadHeld(bucket, key, uploadID string) bool {
+func (c *coord) uploadHeld(uploadID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range c.recovery {
