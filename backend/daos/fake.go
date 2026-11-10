@@ -16,6 +16,7 @@
 package daos
 
 import (
+	"errors"
 	"path"
 	"strings"
 	"sync"
@@ -55,7 +56,8 @@ func (f *Fake) Handles() int {
 	return f.handles
 }
 
-// WriteLens returns the lengths of every Write call, in order.
+// WriteLens returns the length of every Write call, in order, but not those for
+// the records of operations.
 func (f *Fake) WriteLens() []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -77,12 +79,14 @@ func (f *Fake) ChunkSizeCalls() []int64 {
 }
 
 type node struct {
-	name    string
-	dir     bool
-	data    []byte
-	mtime   int64
-	xattr   map[string][]byte
-	kids    map[string]*node
+	name  string
+	dir   bool
+	data  []byte
+	mtime int64
+	xattr map[string][]byte
+	kids  map[string]*node
+
+	record  bool // see isRecordName
 	deleted bool
 }
 
@@ -104,7 +108,7 @@ func (f *Fake) Open(p string, flags int) (Object, error) {
 	defer f.mu.Unlock()
 	n, err := f.walk(p, false)
 	if err != nil {
-		if !errorsIs(err, errNotExist) || flags&openCreate == 0 {
+		if !errors.Is(err, errNotExist) || flags&openCreate == 0 {
 			return nil, err
 		}
 		parent, base, err := f.parent(p, true)
@@ -114,7 +118,7 @@ func (f *Fake) Open(p string, flags int) (Object, error) {
 		if _, ok := parent.kids[base]; ok {
 			return nil, errExist
 		}
-		n = &node{name: base, mtime: now(), xattr: map[string][]byte{}}
+		n = &node{name: base, mtime: now(), xattr: map[string][]byte{}, record: isRecordName(p)}
 		parent.kids[base] = n
 	} else if flags&openExcl != 0 && flags&openCreate != 0 {
 		return nil, errExist
@@ -189,8 +193,10 @@ func (f *Fake) Write(obj Object, buf []byte, off int64) (int, error) {
 	}
 	copy(n.data[off:], buf)
 	n.mtime = now()
-	f.bytesWritten += int64(len(buf))
-	f.writeLens = append(f.writeLens, len(buf))
+	if !n.record {
+		f.bytesWritten += int64(len(buf))
+		f.writeLens = append(f.writeLens, len(buf))
+	}
 	return len(buf), nil
 }
 
@@ -562,4 +568,8 @@ func clean(p string) string {
 	return strings.TrimPrefix(p, "/")
 }
 
-func errorsIs(err, target error) bool { return err == target }
+// isRecordName reports whether p is the record of an operation.
+func isRecordName(p string) bool {
+	base := path.Base(p)
+	return strings.HasPrefix(base, "op-") && strings.Contains("/"+p+"/", "/.sgwtmp/")
+}

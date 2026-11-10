@@ -18,7 +18,6 @@ package daos
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -33,7 +32,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/google/uuid"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -56,9 +54,9 @@ const (
 // Daos keeps buckets and objects in a DFS container.
 type Daos struct {
 	backend.BackendUnsupported
-	fs FS
-	// bucket defaults applied to new bucket directories; empty values
-	// keep the library defaults.
+	fs    FS
+	coord *coord
+	// For new buckets. Without a value libdfs uses its default.
 	oclass    string
 	chunkSize int64
 }
@@ -67,7 +65,9 @@ var _ backend.Backend = &Daos{}
 
 // NewWithFS returns a backend for an open container.
 func NewWithFS(fs FS) *Daos {
-	return &Daos{fs: fs}
+	c := newCoord()
+	c.findLeftovers(fs)
+	return &Daos{fs: fs, coord: c}
 }
 
 // SetBucketDefaults configures the object class and chunk size applied to
@@ -185,13 +185,17 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 	if err := validBucketName(bucket); err != nil {
 		return nil, err
 	}
-	info, obj, err := d.openLive(bucket, key, openRead)
+	info, obj, lease, err := d.openLive(bucket, key, openRead)
 	if err != nil {
 		return nil, err
 	}
+	release := func() {
+		lease.release(d.fs)
+		d.fs.Release(obj)
+	}
 	etag, meta, headers, err := d.attrs(obj)
 	if err != nil {
-		d.fs.Release(obj)
+		release()
 		return nil, err
 	}
 	mod := time.Unix(info.Mtime, 0).UTC()
@@ -201,21 +205,29 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 		IfModSince:    input.IfModifiedSince,
 		IfUnmodeSince: input.IfUnmodifiedSince,
 	}); err != nil {
-		d.fs.Release(obj)
+		release()
 		return nil, err
 	}
 	start, length, ranged, err := objectRange(input.Range, info.Size)
 	if err != nil {
-		d.fs.Release(obj)
+		release()
 		return nil, err
 	}
-	body := io.ReadCloser(&dfsBodyReader{fs: d.fs, obj: obj, rem: length, off: start})
+	var body io.ReadCloser
 	if info.IsDir {
+		// A directory body carries no bytes and owns no lease.
+		release()
 		body = io.NopCloser(bytes.NewReader(nil))
+	} else {
+		body = io.ReadCloser(&dfsBodyReader{fs: d.fs, obj: obj, lease: lease, rem: length, off: start})
 	}
 	ch, err := d.loadChecksums(obj)
 	if err != nil {
-		d.fs.Release(obj)
+		if info.IsDir {
+			d.fs.Release(obj)
+		} else {
+			body.Close()
+		}
 		return nil, err
 	}
 	if info.IsDir {
@@ -244,14 +256,15 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 	return out, nil
 }
 
-// dfsBodyReader is the body of a response. Close releases the object. If the
-// object ends early, the error is io.ErrUnexpectedEOF.
+// dfsBodyReader is the body of a response. Close releases the object and its
+// lease. If the object ends early, the error is io.ErrUnexpectedEOF.
 type dfsBodyReader struct {
-	fs  FS
-	obj Object
-	off int64
-	rem int64
-	err error
+	fs    FS
+	obj   Object
+	lease *readerLease
+	off   int64
+	rem   int64
+	err   error
 }
 
 func (r *dfsBodyReader) Read(p []byte) (int, error) {
@@ -284,6 +297,7 @@ func (r *dfsBodyReader) Read(p []byte) (int, error) {
 }
 
 func (r *dfsBodyReader) Close() error {
+	r.lease.release(r.fs)
 	return r.fs.Release(r.obj)
 }
 
@@ -296,11 +310,14 @@ func (d *Daos) HeadObject(_ context.Context, input *s3.HeadObjectInput) (*s3.Hea
 	if err := d.bucketExists(bucket); err != nil {
 		return nil, err
 	}
-	info, obj, err := d.openLive(bucket, key, openRead)
+	info, obj, lease, err := d.openLive(bucket, key, openRead)
 	if err != nil {
 		return nil, err
 	}
-	defer d.fs.Release(obj)
+	defer func() {
+		lease.release(d.fs)
+		d.fs.Release(obj)
+	}()
 	etag, meta, headers, err := d.attrs(obj)
 	if err != nil {
 		return nil, err
@@ -345,7 +362,7 @@ func (d *Daos) checkDestPreconditions(bucket, key string, ifMatch, ifNoneMatch *
 	}
 	_, err := d.fs.Stat(objectPath(bucket, key))
 	if errors.Is(err, errNotExist) {
-		return nil
+		return backend.EvaluateObjectPutPreconditions("", ifMatch, ifNoneMatch, false)
 	}
 	if err != nil {
 		return mapKeyErr(err)
@@ -387,6 +404,15 @@ func (d *Daos) DeleteObject(_ context.Context, input *s3.DeleteObjectInput) (*s3
 	if strings.HasSuffix(key, "/") != info.IsDir {
 		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
+	// A regular file is retired rather than removed: an open GET
+	// reader keeps its bytes, and the delete is still acknowledged
+	// now. Directories keep the nonrecursive remove below.
+	if !info.IsDir {
+		if err := d.deleteFile(bucket, key); err != nil {
+			return nil, err
+		}
+		return &s3.DeleteObjectOutput{}, nil
+	}
 	if err := d.fs.Remove(objectPath(bucket, key), false); err != nil {
 		if errors.Is(err, errNotExist) {
 			return &s3.DeleteObjectOutput{}, nil
@@ -419,8 +445,17 @@ func (d *Daos) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput) 
 	return result, nil
 }
 
+// putFile writes an object that is a file.
 func (d *Daos) putFile(bucket, key string, body io.Reader, po s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
-	tmp := objectPath(bucket, tmpDirName+"/put-"+uuid.NewString())
+	return d.putFileConds(bucket, key, body, po, nil, nil)
+}
+
+// putFileConds is putFile with the conditions of a copy on the object that it
+// replaces. It writes the data to a temporary file first, see publish.
+func (d *Daos) putFileConds(bucket, key string, body io.Reader, po s3response.PutObjectInput, ifMatch, ifNoneMatch *string) (s3response.PutObjectOutput, error) {
+	// The staged file has the id of the record.
+	opID := newOpID()
+	tmp := objectPath(bucket, tmpDirName+"/put-"+opID)
 	if err := d.mkdirParents(tmp); err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
@@ -463,23 +498,27 @@ func (d *Daos) putFile(bucket, key string, body io.Reader, po s3response.PutObje
 		}
 		fillPutChecksum(&out, ch)
 	}
-	dst := objectPath(bucket, key)
-	if err := d.mkdirParents(dst); err != nil {
-		return s3response.PutObjectOutput{}, mapKeyErr(err)
-	}
-	// dfs_move removes the object that it replaces. Give that another name first,
-	// so that it is there until the new one is.
-	if info, err := d.fs.Stat(dst); err == nil && !info.IsDir {
-		if merr := d.fs.Move(dst, retirePath(bucket, key)); merr != nil {
-			return s3response.PutObjectOutput{}, mapKeyErr(merr)
-		}
-		defer func() { _ = d.fs.Remove(retirePath(bucket, key), false) }()
-	}
-	if err := d.fs.Move(tmp, dst); err != nil {
-		return s3response.PutObjectOutput{}, mapKeyErr(err)
+	if _, err := d.publish(bucket, key, tmp, ifMatch, ifNoneMatch, recKindPut, opID); err != nil {
+		return s3response.PutObjectOutput{}, err
 	}
 	moved = true
 	return out, nil
+}
+
+// reclaimIfIdle removes a just-committed retiree that never had a
+// reader. Reader-pinned retirees wait for their last lease. It
+// reports whether the retiree (and with it the operation record) is
+// fully disposed of.
+func (d *Daos) reclaimIfIdle(bucket, key string) bool {
+	rp := d.coord.idleRetire(bucket, key)
+	if rp == "" {
+		return false
+	}
+	if err := d.fs.Remove(rp, false); err != nil && !errors.Is(err, errNotExist) {
+		// The staged file has the id of the record.
+		return false
+	}
+	return true
 }
 
 func (d *Daos) putDirectory(bucket, key string, po s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
@@ -682,28 +721,36 @@ var attrNames = []string{
 	attrMetadata,
 }
 
-func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, error) {
+// openLive opens the object of a key and counts a reader of it. The caller
+// releases the lease and the object once the data is read.
+func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLease, error) {
+	d.coord.ns.mu.Lock()
+	defer d.coord.ns.mu.Unlock()
 	p := objectPath(bucket, key)
 	obj, err := d.fs.Open(p, flags)
 	if err != nil {
-		return Info{}, nil, d.mapOpenErr(err, bucket)
+		return Info{}, nil, nil, d.mapOpenErr(err, bucket)
 	}
 	info, err := d.fs.StatObj(obj)
 	if err != nil {
 		d.fs.Release(obj)
-		return Info{}, nil, mapFS(err)
+		return Info{}, nil, nil, mapFS(err)
 	}
 	wantDir := strings.HasSuffix(key, "/")
 	if wantDir != info.IsDir {
 		d.fs.Release(obj)
-		return Info{}, nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
+		return Info{}, nil, nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	// libdfs reports a nonzero size on a directory (the size of its
 	// internal entry struct); an S3 directory object is always empty.
 	if info.IsDir {
 		info.Size = 0
 	}
-	return info, obj, nil
+	var lease *readerLease
+	if !info.IsDir {
+		lease = d.coord.acquire(bucket, key)
+	}
+	return info, obj, lease, nil
 }
 
 // mapOpenErr maps an error in opening an object. The key can be missing because
@@ -846,12 +893,6 @@ func writeFull(fs FS, obj Object, buf []byte, off int64) (int, error) {
 
 func objectPath(bucket, key string) string {
 	return bucket + "/" + strings.TrimPrefix(key, "/")
-}
-
-// retirePath is the temporary name of an object that is being replaced.
-func retirePath(bucket, key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return objectPath(bucket, tmpDirName+"/retire-"+hex.EncodeToString(sum[:8]))
 }
 
 func reservedKey(key string) error {
