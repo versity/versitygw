@@ -469,7 +469,7 @@ func (d *Daos) putFile(bucket, key string, body io.Reader, po s3response.PutObje
 	}
 	// dfs_move removes the object that it replaces. Give that another name first,
 	// so that it is there until the new one is.
-	if _, err := d.fs.Stat(dst); err == nil {
+	if info, err := d.fs.Stat(dst); err == nil && !info.IsDir {
 		if merr := d.fs.Move(dst, retirePath(bucket, key)); merr != nil {
 			return s3response.PutObjectOutput{}, mapKeyErr(merr)
 		}
