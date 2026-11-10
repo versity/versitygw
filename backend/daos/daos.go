@@ -215,23 +215,22 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 	}
 	var body io.ReadCloser
 	if info.IsDir {
-		// A directory body carries no bytes and owns no lease.
-		release()
+		// The object is released below, after its checksums are read.
 		body = io.NopCloser(bytes.NewReader(nil))
 	} else {
-		body = io.ReadCloser(&dfsBodyReader{fs: d.fs, obj: obj, lease: lease, rem: length, off: start})
+		body = &dfsBodyReader{fs: d.fs, obj: obj, lease: lease, rem: length, off: start}
 	}
 	ch, err := d.loadChecksums(obj)
 	if err != nil {
 		if info.IsDir {
-			d.fs.Release(obj)
+			release()
 		} else {
 			body.Close()
 		}
 		return nil, err
 	}
 	if info.IsDir {
-		d.fs.Release(obj)
+		release()
 	}
 	n64 := length
 	out := &s3.GetObjectOutput{
