@@ -184,11 +184,20 @@ func (d *Daos) clearTemporary(bucket string) error {
 		if ent.Name == "multipart" || ent.IsDir {
 			continue
 		}
-		// Retired objects wait for the same key's next publish or
-		// this cleanup; anything still streaming from one keeps its
-		// bytes until then.
-		if !strings.HasPrefix(ent.Name, "put-") && !strings.HasPrefix(ent.Name, "retire-") {
+		// An operation that is still running has a record here.
+		if !strings.HasPrefix(ent.Name, "put-") && !strings.HasPrefix(ent.Name, "retire-") && !strings.HasPrefix(ent.Name, "op-") {
 			continue
+		}
+		if strings.HasPrefix(ent.Name, "op-") && d.coord != nil && d.coord.recordProtected(bucket) {
+			continue
+		}
+		// Files of an operation that did not finish, or of an object that a GET
+		// still reads, keep the bucket.
+		if strings.HasPrefix(ent.Name, "retire-") && d.coord != nil && d.coord.retireePinned(bucket, path.Join(tmp, ent.Name)) {
+			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+		}
+		if d.coord != nil && d.coord.held(bucket, "") && d.coord.bucketHeld(bucket) {
+			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 		}
 		if err := d.removeEmpty(bucket, path.Join(tmp, ent.Name)); err != nil {
 			return err
@@ -549,9 +558,10 @@ func (d *Daos) objectAttrPath(bucket, object string) (string, error) {
 	if object == "" {
 		return "", s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
-	if _, obj, err := d.openLive(bucket, object, openRead); err != nil {
+	if _, obj, lease, err := d.openLive(bucket, object, openRead); err != nil {
 		return "", err
 	} else {
+		lease.release(d.fs)
 		d.fs.Release(obj)
 	}
 	return objectPath(bucket, object), nil
