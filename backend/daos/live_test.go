@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -34,6 +35,23 @@ import (
 	"github.com/versity/versitygw/s3response"
 )
 
+// holdLibraryRef keeps a container open for all tests. The last dfs_fini shuts
+// the network of libdaos down, and doing that after every test aborts in libdaos
+// now and then.
+var (
+	retainOnce  sync.Once
+	retainedFS  *dfsFS
+	retainedErr error
+)
+
+func holdLibraryRef(pool, sys, cont string) error {
+	retainOnce.Do(func() {
+		fs, err := openContainer(pool, sys, cont)
+		retainedFS, retainedErr = fs, err
+	})
+	return retainedErr
+}
+
 func openLive(t *testing.T) (string, *Daos) {
 	t.Helper()
 	pool := os.Getenv("DAOS_POOL")
@@ -42,6 +60,9 @@ func openLive(t *testing.T) (string, *Daos) {
 		t.Skip("DAOS_POOL and DAOS_CONT are required")
 	}
 	sys := os.Getenv("DAOS_SYS")
+	if err := holdLibraryRef(pool, sys, cont); err != nil {
+		t.Fatal(err)
+	}
 	bucket := "vgw-live-" + uuid.NewString()
 	fs, err := openContainer(pool, sys, cont)
 	if err != nil {
