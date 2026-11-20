@@ -841,6 +841,47 @@ func (d *Daos) bucketExists(bucket string) error {
 	return nil
 }
 
+// fsLookupStat is an FS that returns the stat of an object from the lookup that
+// opens it.
+type fsLookupStat interface {
+	OpenStat(path string, flags int) (Object, Info, error)
+	OpenRelStat(parent Object, name string, flags int) (Object, Info, error)
+}
+
+// lookupStat opens path and returns its stat.
+func lookupStat(fs FS, path string, flags int) (Object, Info, error) {
+	if ls, ok := fs.(fsLookupStat); ok {
+		return ls.OpenStat(path, flags)
+	}
+	obj, err := fs.Open(path, flags)
+	if err != nil {
+		return nil, Info{}, err
+	}
+	info, serr := fs.StatObj(obj)
+	if serr != nil {
+		fs.Release(obj)
+		return nil, Info{}, serr
+	}
+	return obj, info, nil
+}
+
+// relLookupStat is lookupStat for a name in an open directory.
+func relLookupStat(fs FS, parent Object, name string, flags int) (Object, Info, error) {
+	if ls, ok := fs.(fsLookupStat); ok {
+		return ls.OpenRelStat(parent, name, flags)
+	}
+	obj, err := fs.OpenRel(parent, name, flags)
+	if err != nil {
+		return nil, Info{}, err
+	}
+	info, serr := fs.StatObj(obj)
+	if serr != nil {
+		fs.Release(obj)
+		return nil, Info{}, serr
+	}
+	return obj, info, nil
+}
+
 func (d *Daos) mkdirParents(p string) error {
 	dir := pathDir(p)
 	if dir == "" || dir == "." {
