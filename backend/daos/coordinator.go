@@ -38,8 +38,24 @@ import (
 // namespace keeps two requests from changing the same name at once. A lock is
 // held while the conditions of a request are checked and names change, and
 // while a reader looks up its object. The data is written before.
+//
+// There are 64 locks, see stripeFor.
 type namespace struct {
-	mu sync.Mutex
+	stripes [64]sync.Mutex
+}
+
+// stripeFor picks the lock of a key.
+func (n *namespace) stripeFor(bucket, key string) *sync.Mutex {
+	rest := strings.TrimPrefix(canonicalKey(bucket, key), clean(bucket+"/"))
+	first := rest
+	if i := strings.IndexByte(first, '/'); i >= 0 {
+		first = first[:i]
+	}
+	h := fnv.New32a()
+	h.Write([]byte(bucket))
+	h.Write([]byte{0})
+	h.Write([]byte(first))
+	return &n.stripes[h.Sum32()%uint32(len(n.stripes))]
 }
 
 // uploadLocks has the locks of multipart uploads. Requests for parts share the
@@ -231,8 +247,15 @@ func (c *coord) trackRetire(bucket, key, retirePath, opID string) {
 		rec = &keyRec{keyStr: ck, retired: map[string]*generation{}}
 		c.keys[ck] = rec
 	}
-	g := &generation{id: opID, retired: retirePath, state: genRetiredPending, owner: rec}
+	g := rec.live
+	if g == nil {
+		g = &generation{owner: rec}
+	}
+	g.id = opID
+	g.retired = retirePath
+	g.state = genRetiredPending
 	rec.retired[retirePath] = g
+	rec.live = nil
 }
 
 // commitRetire notes that the operation is complete. The old object goes with its
@@ -271,7 +294,16 @@ func (c *coord) commitRetireRollback(bucket, key, retirePath string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if rec := c.keys[ck]; rec != nil {
-		delete(rec.retired, retirePath)
+		if g, ok := rec.retired[retirePath]; ok {
+			delete(rec.retired, retirePath)
+			if rec.live == nil {
+				g.id = ""
+				g.retired = ""
+				g.state = genLive
+				g.reclaimNow = false
+				rec.live = g
+			}
+		}
 		if rec.live == nil && len(rec.retired) == 0 {
 			delete(c.keys, ck)
 		}

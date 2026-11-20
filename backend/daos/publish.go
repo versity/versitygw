@@ -29,6 +29,8 @@ type pubState struct {
 	retires string
 	// prevGen is the old object.
 	prevGen *generation
+	// dropRecord tells the caller to remove the record once the name is unlocked.
+	dropRecord bool
 }
 
 // publish gives a staged file the name of the key. With the lock of the name it
@@ -48,8 +50,9 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 		return st, err
 	}
 
-	d.coord.ns.mu.Lock()
-	defer d.coord.ns.mu.Unlock()
+	stripe := d.coord.ns.stripeFor(bucket, key)
+	stripe.Lock()
+	defer stripe.Unlock()
 
 	if ifMatch != nil || ifNoneMatch != nil {
 		if err := d.checkDestPreconditions(bucket, key, ifMatch, ifNoneMatch); err != nil {
@@ -98,9 +101,9 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	// The record stays as long as the old object has readers.
 	d.coord.commitRetire(bucket, key, st.retires, rec.ID)
 	if st.retires == "" {
-		d.removeRecord(bucket, rec.ID)
+		st.dropRecord = true
 	} else if d.reclaimIfIdle(bucket, key) {
-		d.removeRecord(bucket, rec.ID)
+		st.dropRecord = true
 	}
 	return st, nil
 }
@@ -123,8 +126,9 @@ func (d *Daos) deleteFile(bucket, key string) error {
 		return err
 	}
 
-	d.coord.ns.mu.Lock()
-	defer d.coord.ns.mu.Unlock()
+	stripe := d.coord.ns.stripeFor(bucket, key)
+	stripe.Lock()
+	defer stripe.Unlock()
 
 	info, err := d.fs.Stat(dst)
 	if errors.Is(err, errNotExist) {

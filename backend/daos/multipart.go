@@ -322,11 +322,16 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	if _, err := d.fs.Stat(claim); err != nil {
 		return out, "", s3err.GetNoSuchUploadErr(uploadID)
 	}
-	if _, err := d.publish(bucket, key, tmp, nil, nil, recKindMPUPublish, opID); err != nil {
+	st, err := d.publish(bucket, key, tmp, nil, nil, recKindMPUPublish, opID)
+	if err != nil {
 		// The assembled object is safe in staging; put the upload
 		// back if the claim is still ours, so a retry can run.
 		_ = d.fs.Move(claim, uploadDir)
 		return out, "", err
+	}
+	if st.dropRecord {
+		// The name is unlocked by now, so nobody waits for this.
+		d.removeRecord(bucket, opID)
 	}
 	published = true
 	_ = d.fs.Remove(claim, true)
