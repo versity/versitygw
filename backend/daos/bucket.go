@@ -581,11 +581,20 @@ func (d *Daos) removeXattr(p, name string) error {
 }
 
 func (d *Daos) storeTagHeader(obj Object, tagging *string) error {
+	return d.storeTagHeaderFresh(obj, tagging, false)
+}
+
+// storeTagHeaderFresh is storeTagHeader for an object that can be new. A new one
+// has no tags that would have to be removed.
+func (d *Daos) storeTagHeaderFresh(obj Object, tagging *string, fresh bool) error {
 	tags, err := backend.ParseObjectTags(awsString(tagging))
 	if err != nil {
 		return err
 	}
 	if tags == nil {
+		if fresh {
+			return nil
+		}
 		err := d.fs.RemoveXattr(obj, attrTags)
 		if errors.Is(err, errNotExist) {
 			return nil

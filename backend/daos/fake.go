@@ -35,6 +35,7 @@ type Fake struct {
 	bytesRead     int64
 	bytesWritten  int64
 	readCalls     int
+	removedXattrs int
 	handles       int
 	chunk         int64
 	chunkReads    int
@@ -186,6 +187,13 @@ func (f *Fake) ReadCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.readCalls
+}
+
+// RemovedXattrs returns the number of RemoveXattr calls.
+func (f *Fake) RemovedXattrs() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.removedXattrs
 }
 
 func (f *Fake) Write(obj Object, buf []byte, off int64) (int, error) {
@@ -439,6 +447,7 @@ func (f *Fake) SetXattr(obj Object, name string, value []byte) error {
 func (f *Fake) RemoveXattr(obj Object, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.removedXattrs++
 	n := obj.(fakeObj).n
 	if _, ok := n.xattr[name]; !ok {
 		return errNotExist

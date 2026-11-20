@@ -741,3 +741,13 @@ func TestGetBodyWriteToPropagatesWriteError(t *testing.T) {
 type failWriter struct{ err error }
 
 func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
+
+func TestPutRemovesNoTags(t *testing.T) {
+	d, fs := newTest(t)
+	rmCalls := fs.RemovedXattrs()
+	put(t, d, "obj", "one", "", nil)
+	put(t, d, "obj", "two", "", nil)
+	if got := fs.RemovedXattrs() - rmCalls; got != 0 {
+		t.Fatalf("xattr removals = %d, want 0", got)
+	}
+}

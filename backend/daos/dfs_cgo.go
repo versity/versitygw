@@ -177,15 +177,29 @@ func (f *dfsFS) openLocked(p string, flags int) (Object, error) {
 func (f *dfsFS) OpenRel(parent Object, name string, flags int) (Object, error) {
 	f.gate.RLock()
 	defer f.gate.RUnlock()
+	obj, _, err := f.openRelDirLocked(parent, name, flags)
+	return obj, err
+}
+
+// OpenRelDir opens name in parent and reports whether it is a directory.
+func (f *dfsFS) OpenRelDir(parent Object, name string, flags int) (Object, bool, error) {
+	f.gate.RLock()
+	defer f.gate.RUnlock()
+	return f.openRelDirLocked(parent, name, flags)
+}
+
+// openRelDirLocked is OpenRelDir without taking the read lock.
+func (f *dfsFS) openRelDirLocked(parent Object, name string, flags int) (Object, bool, error) {
 	p := parent.(*dfsObj)
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
 	var obj *C.dfs_obj_t
-	rc := C.dfs_lookup_rel(f.dfs, p.obj, cname, openMode(flags), &obj, nil, nil)
+	var mode C.mode_t
+	rc := C.dfs_lookup_rel(f.dfs, p.obj, cname, openMode(flags), &obj, &mode, nil)
 	if err := pathErr(name, dfsErrno(rc)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &dfsObj{fs: f, obj: obj}, nil
+	return &dfsObj{fs: f, obj: obj}, mode&C.S_IFMT == C.S_IFDIR, nil
 }
 
 func (f *dfsFS) ChunkSize(obj Object) (int64, error) {
