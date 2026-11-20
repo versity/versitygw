@@ -134,7 +134,7 @@ func (d *Daos) UploadPart(_ context.Context, input *s3.UploadPartInput) (*s3.Upl
 		return nil, d.coord.holdUpload(bucket, key, uploadID, nil)
 	}
 	// The directory of the upload keeps its name until the part is written.
-	unlock := d.coord.uploads.lock(uploadID)
+	unlock := d.coord.uploads.lockShared(uploadID)
 	defer unlock()
 	uploadDir, err := d.uploadDirReady(bucket, key, uploadID)
 	if err != nil {
@@ -183,18 +183,21 @@ func (d *Daos) writePart(uploadDir string, partNumber int32, body io.Reader, len
 			_ = d.fs.Remove(tmp, false)
 		}
 	}()
-	r, crcSum, err := partCRCReader(body)
-	if err != nil {
-		return "", err
+	crc64Sum := hashed.crc64Sum
+	if !hashed.hasCRC64() {
+		body, crc64Sum, err = partCRCReader(body)
+		if err != nil {
+			return "", err
+		}
 	}
-	sum, _, err := d.writeBody(obj, r, length)
+	sum, _, err := d.writeBody(obj, body, length)
 	if err != nil {
 		return "", err
 	}
 	if err := d.storePartSums(obj, stored, hashed); err != nil {
 		return "", err
 	}
-	if err := d.fs.SetXattr(obj, attrPartCRC64, []byte(crcSum())); err != nil {
+	if err := d.fs.SetXattr(obj, attrPartCRC64, []byte(crc64Sum())); err != nil {
 		return "", mapFS(err)
 	}
 	etag := "\"" + hex.EncodeToString(sum) + "\""
@@ -397,6 +400,9 @@ func (d *Daos) ListParts(_ context.Context, input *s3.ListPartsInput) (s3respons
 	if err := validUploadID(uploadID); err != nil {
 		return out, err
 	}
+	// The directory of the upload keeps its name until its parts are listed.
+	unlock := d.coord.uploads.lockShared(uploadID)
+	defer unlock()
 	dir, err := d.uploadDir(bucket, key, uploadID)
 	if err != nil {
 		return out, err

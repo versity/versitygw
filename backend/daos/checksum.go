@@ -264,6 +264,12 @@ func (h partHash) crc64Sum() string {
 	return h.userSum()
 }
 
+// hasCRC64 reports whether crc64Sum has the CRC64NVME of the part once its body
+// was read.
+func (h partHash) hasCRC64() bool {
+	return h.userAlg == utils.HashTypeCRC64NVME || h.crc64 != nil
+}
+
 func partHeaderChecksum(input *s3.UploadPartInput) (utils.HashType, string) {
 	pairs := []struct {
 		alg utils.HashType

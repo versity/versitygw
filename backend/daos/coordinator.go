@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"path"
 	"strings"
 	"sync"
@@ -41,21 +42,32 @@ type namespace struct {
 	mu sync.Mutex
 }
 
-// uploadLocks has the locks of multipart uploads. A request holds the lock of its
-// upload until it is done.
+// uploadLocks has the locks of multipart uploads. Requests for parts share the
+// lock of their upload. Completing an upload renames its directory and aborting
+// removes it, so they hold the lock alone.
 type uploadLocks struct {
 	mu      sync.Mutex
-	stripes [64]sync.Mutex
+	stripes [64]sync.RWMutex
+}
+
+func (u *uploadLocks) slot(uploadID string) *sync.RWMutex {
+	h := fnv.New32a()
+	h.Write([]byte(uploadID))
+	return &u.stripes[h.Sum32()%uint32(len(u.stripes))]
 }
 
 func (u *uploadLocks) lock(uploadID string) func() {
-	id, err := uuid.Parse(uploadID)
-	if err != nil {
-		id = uuid.NewSHA1(uuid.NameSpaceURL, []byte(uploadID))
-	}
-	slot := int(id[15]) % len(u.stripes)
-	u.stripes[slot].Lock()
-	return u.stripes[slot].Unlock
+	s := u.slot(uploadID)
+	s.Lock()
+	return s.Unlock
+}
+
+// lockShared keeps the directory of the upload from being renamed. Other parts
+// can be written meanwhile.
+func (u *uploadLocks) lockShared(uploadID string) func() {
+	s := u.slot(uploadID)
+	s.RLock()
+	return s.RUnlock
 }
 
 // generation is one version of an object: the one that has the name, or an older

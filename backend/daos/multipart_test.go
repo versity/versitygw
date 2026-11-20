@@ -318,3 +318,106 @@ func TestListPartsReturnsChecksumAndHonorsZero(t *testing.T) {
 		t.Fatalf("zero page parts %d truncated %v", len(empty.Parts), empty.IsTruncated)
 	}
 }
+
+// blockingPartBody is a body of one byte. The first Read reports on reading, and
+// waits for release.
+type blockingPartBody struct {
+	reading chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingPartBody) Read(p []byte) (int, error) {
+	b.reading <- struct{}{}
+	<-b.release
+	p[0] = 'x'
+	return 1, io.EOF
+}
+
+func TestUploadPartsRunConcurrently(t *testing.T) {
+	d, _ := newTest(t)
+	created, err := d.CreateMultipartUpload(context.Background(), s3response.CreateMultipartUploadInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("photos/a.jpg"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := &blockingPartBody{reading: make(chan struct{}, 2), release: make(chan struct{})}
+	done := make(chan error, 2)
+	for n := int32(1); n <= 2; n++ {
+		go func() {
+			_, err := d.UploadPart(context.Background(), &s3.UploadPartInput{
+				Bucket:        backend.GetPtrFromString("bucket"),
+				Key:           backend.GetPtrFromString("photos/a.jpg"),
+				UploadId:      &created.UploadId,
+				PartNumber:    &n,
+				ContentLength: int64ptr(1),
+				Body:          body,
+			})
+			done <- err
+		}()
+	}
+	for range 2 {
+		select {
+		case <-body.reading:
+		case <-time.After(10 * time.Second):
+			t.Fatal("one part waits for the other")
+		}
+	}
+	close(body.release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestCompleteWaitsForPartWriters(t *testing.T) {
+	d, _ := newTest(t)
+	created, err := d.CreateMultipartUpload(context.Background(), s3response.CreateMultipartUploadInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("photos/a.jpg"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := &blockingPartBody{reading: make(chan struct{}, 1), release: make(chan struct{})}
+	uploaded := make(chan error, 1)
+	go func() {
+		_, err := d.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:        backend.GetPtrFromString("bucket"),
+			Key:           backend.GetPtrFromString("photos/a.jpg"),
+			UploadId:      &created.UploadId,
+			PartNumber:    int32ptr(1),
+			ContentLength: int64ptr(1),
+			Body:          body,
+		})
+		uploaded <- err
+	}()
+	<-body.reading
+	completed := make(chan error, 1)
+	go func() {
+		etag := `"9dd4e461268c8034f5c8564e155c67a6"` // of "x"
+		_, _, err := d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+			Bucket:   backend.GetPtrFromString("bucket"),
+			Key:      backend.GetPtrFromString("photos/a.jpg"),
+			UploadId: &created.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{{PartNumber: int32ptr(1), ETag: &etag}},
+			},
+		})
+		completed <- err
+	}()
+	select {
+	case err := <-completed:
+		t.Fatalf("the completion did not wait for the part: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(body.release)
+	if err := <-uploaded; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+}
