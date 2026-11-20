@@ -34,8 +34,10 @@ type Fake struct {
 	plantBefore   string
 	bytesRead     int64
 	bytesWritten  int64
+	readCalls     int
 	handles       int
 	chunk         int64
+	chunkReads    int
 	writeLens     []int
 	openTrace     []string
 	oclassSet     []string
@@ -159,6 +161,7 @@ func (f *Fake) openNode(parent *node, name string, flags int) (Object, error) {
 func (f *Fake) Read(obj Object, buf []byte, off int64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.readCalls++
 	n := obj.(fakeObj).n
 	if n.dir {
 		return 0, errIsDir
@@ -176,6 +179,13 @@ func (f *Fake) BytesRead() int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.bytesRead
+}
+
+// ReadCalls returns the number of Read calls.
+func (f *Fake) ReadCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readCalls
 }
 
 func (f *Fake) Write(obj Object, buf []byte, off int64) (int, error) {
@@ -207,9 +217,17 @@ func (f *Fake) BytesWritten() int64 {
 	return f.bytesWritten
 }
 
+// ChunkSizeReads returns the number of ChunkSize calls.
+func (f *Fake) ChunkSizeReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chunkReads
+}
+
 func (f *Fake) ChunkSize(Object) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.chunkReads++
 	if f.chunk == 0 {
 		return 1 << 20, nil
 	}
@@ -506,6 +524,24 @@ func (f *Fake) SetChunkSize(obj Object, n int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.chunkSizesSet = append(f.chunkSizesSet, n)
+	return nil
+}
+
+// Truncate cuts the file p to n bytes.
+func (f *Fake) Truncate(p string, n int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	node, err := f.walk(p, false)
+	if err != nil {
+		return err
+	}
+	if node.dir {
+		return errIsDir
+	}
+	if n < 0 || n > int64(len(node.data)) {
+		n = int64(len(node.data))
+	}
+	node.data = node.data[:n]
 	return nil
 }
 

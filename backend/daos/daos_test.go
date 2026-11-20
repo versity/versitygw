@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -585,3 +586,158 @@ func TestSuffixRangeOnEmptyObjectIsInvalid(t *testing.T) {
 		t.Fatalf("range = %v", err)
 	}
 }
+
+// countingWriter keeps the size of every Write.
+type countingWriter struct {
+	sizes []int
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.sizes = append(c.sizes, len(p))
+	return len(p), nil
+}
+
+func TestGetBodyWriteToBatchesReads(t *testing.T) {
+	d, fs := newTest(t)
+	const size = 1 << 20
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = byte(i)
+	}
+	fs.SetDefaultChunk(size)
+	put(t, d, "big", string(body), "", nil)
+
+	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("big"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	cw := &countingWriter{}
+	n, err := got.Body.(io.WriterTo).WriteTo(cw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != size {
+		t.Fatalf("wrote %d bytes, want %d", n, size)
+	}
+	if calls := fs.ReadCalls(); calls != 1 {
+		t.Fatalf("Read calls = %d, want 1", calls)
+	}
+	if len(cw.sizes) != 1 || cw.sizes[0] != size {
+		t.Fatalf("write sizes = %v, want one %d", cw.sizes, size)
+	}
+}
+
+func TestGetBodyWriteToOfARange(t *testing.T) {
+	d, fs := newTest(t)
+	const size = 1 << 20
+	fs.SetDefaultChunk(size)
+	body := make([]byte, 3*size)
+	for i := range body {
+		body[i] = byte(i / 5000)
+	}
+	put(t, d, "big", string(body), "", nil)
+
+	start, end := size/2, size/2+2*size
+	rng := fmt.Sprintf("bytes=%d-%d", start, end-1)
+	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("big"),
+		Range:  &rng,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	var out bytes.Buffer
+	if _, err := got.Body.(io.WriterTo).WriteTo(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), body[start:end]) {
+		t.Fatalf("read %d bytes, and not those of the range", out.Len())
+	}
+	if calls := fs.ReadCalls(); calls != 2 {
+		t.Fatalf("Read calls = %d, want 2", calls)
+	}
+}
+
+func TestGetBodyWriteToSmallGetSkipsChunkQuery(t *testing.T) {
+	d, fs := newTest(t)
+	fs.SetDefaultChunk(1 << 20)
+	put(t, d, "small", "hello", "", nil)
+
+	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("small"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	before := fs.ChunkSizeReads()
+	cw := &countingWriter{}
+	n, err := got.Body.(io.WriterTo).WriteTo(cw)
+	if err != nil || n != 5 {
+		t.Fatalf("WriteTo = %d, %v", n, err)
+	}
+	if calls := fs.ChunkSizeReads() - before; calls != 0 {
+		t.Fatalf("ChunkSize calls = %d, want 0", calls)
+	}
+	if calls := fs.ReadCalls(); calls != 1 {
+		t.Fatalf("Read calls = %d, want 1", calls)
+	}
+}
+
+func TestGetBodyWriteToSurfacesShortRead(t *testing.T) {
+	d, fs := newTest(t)
+	// The object gets shorter while it is read.
+	put(t, d, "vanish", "0123456789", "", nil)
+	fs.SetDefaultChunk(1 << 20)
+	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("vanish"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	if err := fs.Truncate("bucket/vanish", 4); err != nil {
+		t.Fatal(err)
+	}
+	cw := &countingWriter{}
+	_, err = got.Body.(io.WriterTo).WriteTo(cw)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("err = %v, want ErrUnexpectedEOF", err)
+	}
+	if got := cw.sizes; len(got) != 1 || got[0] != 4 {
+		t.Fatalf("write sizes = %v, want one 4 before the error", got)
+	}
+}
+
+func TestGetBodyWriteToPropagatesWriteError(t *testing.T) {
+	d, _ := newTest(t)
+	put(t, d, "obj", "0123456789", "", nil)
+	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("obj"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	errFail := errors.New("sink failed")
+	n, err := got.Body.(io.WriterTo).WriteTo(failWriter{errFail})
+	if !errors.Is(err, errFail) {
+		t.Fatalf("err = %v, want %v", err, errFail)
+	}
+	if n != 0 {
+		t.Fatalf("wrote %d bytes before failure, want 0", n)
+	}
+}
+
+type failWriter struct{ err error }
+
+func (f failWriter) Write([]byte) (int, error) { return 0, f.err }

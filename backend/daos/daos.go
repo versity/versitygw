@@ -300,6 +300,65 @@ func (r *dfsBodyReader) Close() error {
 	return r.fs.Release(r.obj)
 }
 
+const (
+	minTransferBuf = 256 * 1024
+	maxTransferBuf = 4 * 1024 * 1024
+)
+
+// WriteTo copies the rest of the body with large reads. Without it the HTTP
+// layer would choose their size.
+func (r *dfsBodyReader) WriteTo(w io.Writer) (int64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	if r.rem <= 0 {
+		return 0, nil
+	}
+	size := r.rem
+	if size > minTransferBuf {
+		size = r.bufSize()
+	}
+	if size < 1 {
+		size = 1
+	}
+	buf := make([]byte, size)
+	var written int64
+	for r.rem > 0 {
+		n, err := r.Read(buf)
+		if n > 0 {
+			m, werr := w.Write(buf[:n])
+			written += int64(m)
+			if werr != nil {
+				r.err = werr
+				return written, werr
+			}
+			if m != n {
+				r.err = io.ErrShortWrite
+				return written, r.err
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && r.rem == 0 {
+				return written, nil
+			}
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+// bufSize is how much WriteTo reads at a time: a chunk, within limits.
+func (r *dfsBodyReader) bufSize() int64 {
+	size, err := r.fs.ChunkSize(r.obj)
+	if err != nil || size < minTransferBuf {
+		return minTransferBuf
+	}
+	if size > maxTransferBuf {
+		return maxTransferBuf
+	}
+	return size
+}
+
 func (d *Daos) HeadObject(_ context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
 	if awsString(input.VersionId) != "" {
 		return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, awsString(input.VersionId))
