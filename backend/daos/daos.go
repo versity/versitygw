@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -305,6 +304,16 @@ const (
 	maxTransferBuf = 4 * 1024 * 1024
 )
 
+// transferSize is how much of an object is read or written at a time: a chunk,
+// within limits.
+func transferSize(fs FS, obj Object) (int64, error) {
+	size, err := fs.ChunkSize(obj)
+	if err != nil {
+		return 0, mapFS(err)
+	}
+	return min(max(size, minTransferBuf), maxTransferBuf), nil
+}
+
 // WriteTo copies the rest of the body with large reads. Without it the HTTP
 // layer would choose their size.
 func (r *dfsBodyReader) WriteTo(w io.Writer) (int64, error) {
@@ -314,14 +323,14 @@ func (r *dfsBodyReader) WriteTo(w io.Writer) (int64, error) {
 	if r.rem <= 0 {
 		return 0, nil
 	}
-	size := r.rem
-	if size > minTransferBuf {
-		size = r.bufSize()
+	size := int64(minTransferBuf)
+	if r.rem > size {
+		if n, err := transferSize(r.fs, r.obj); err == nil {
+			size = n
+		}
 	}
-	if size < 1 {
-		size = 1
-	}
-	buf := make([]byte, size)
+	buf := getTransferBuf(min(size, r.rem))
+	defer putTransferBuf(buf)
 	var written int64
 	for r.rem > 0 {
 		n, err := r.Read(buf)
@@ -345,18 +354,6 @@ func (r *dfsBodyReader) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 	return written, nil
-}
-
-// bufSize is how much WriteTo reads at a time: a chunk, within limits.
-func (r *dfsBodyReader) bufSize() int64 {
-	size, err := r.fs.ChunkSize(r.obj)
-	if err != nil || size < minTransferBuf {
-		return minTransferBuf
-	}
-	if size > maxTransferBuf {
-		return maxTransferBuf
-	}
-	return size
 }
 
 func (d *Daos) HeadObject(_ context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
@@ -535,12 +532,10 @@ func (d *Daos) putFileConds(bucket, key string, body io.Reader, po s3response.Pu
 	if body == nil {
 		body = bytes.NewReader(nil)
 	}
-	wrapped := io.TeeReader(body, sink)
-	sum, _, err := d.writeBody(obj, wrapped, nil)
+	etag, err := d.writeBody(obj, io.TeeReader(body, sink), nil)
 	if err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
-	etag := "\"" + hex.EncodeToString(sum[:]) + "\""
 	if err := d.storeAttrs(obj, etag, po, false); err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
@@ -785,14 +780,9 @@ func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLea
 	d.coord.ns.mu.Lock()
 	defer d.coord.ns.mu.Unlock()
 	p := objectPath(bucket, key)
-	obj, err := d.fs.Open(p, flags)
+	obj, info, err := lookupStat(d.fs, p, flags)
 	if err != nil {
 		return Info{}, nil, nil, d.mapOpenErr(err, bucket)
-	}
-	info, err := d.fs.StatObj(obj)
-	if err != nil {
-		d.fs.Release(obj)
-		return Info{}, nil, nil, mapFS(err)
 	}
 	wantDir := strings.HasSuffix(key, "/")
 	if wantDir != info.IsDir {
@@ -970,6 +960,16 @@ func mapFS(err error) error {
 		return nil
 	}
 	return fmt.Errorf("dfs: %w", err)
+}
+
+// sectionReaderAt reads an open object for an io.SectionReader.
+type sectionReaderAt struct {
+	fs  FS
+	obj Object
+}
+
+func (s *sectionReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return readFull(s.fs, s.obj, p, off)
 }
 
 func readFull(fs FS, obj Object, buf []byte, off int64) (int, error) {

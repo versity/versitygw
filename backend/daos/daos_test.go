@@ -751,3 +751,33 @@ func TestPutRemovesNoTags(t *testing.T) {
 		t.Fatalf("xattr removals = %d, want 0", got)
 	}
 }
+
+func TestUploadPartCopyReadsInChunks(t *testing.T) {
+	d, fs := newTest(t)
+	src := strings.Repeat("a", 8<<20)
+	put(t, d, "big", src, "", nil)
+	created, err := d.CreateMultipartUpload(context.Background(), s3response.CreateMultipartUploadInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("photos/b.jpg"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partNumber := int32(1)
+	res, err := d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+		Bucket:     backend.GetPtrFromString("bucket"),
+		Key:        backend.GetPtrFromString("photos/b.jpg"),
+		UploadId:   &created.UploadId,
+		PartNumber: &partNumber,
+		CopySource: backend.GetPtrFromString("/bucket/big"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ETag == nil {
+		t.Fatal("missing etag")
+	}
+	if got := fs.ReadCalls(); got < 2 {
+		t.Fatalf("source reads = %d", got)
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -190,7 +191,7 @@ func (d *Daos) writePart(uploadDir string, partNumber int32, body io.Reader, len
 			return "", err
 		}
 	}
-	sum, _, err := d.writeBody(obj, body, length)
+	etag, err := d.writeBody(obj, body, length)
 	if err != nil {
 		return "", err
 	}
@@ -200,7 +201,6 @@ func (d *Daos) writePart(uploadDir string, partNumber int32, body io.Reader, len
 	if err := d.fs.SetXattr(obj, attrPartCRC64, []byte(crc64Sum())); err != nil {
 		return "", mapFS(err)
 	}
-	etag := "\"" + hex.EncodeToString(sum) + "\""
 	if err := d.fs.SetXattr(obj, attrETag, []byte(etag)); err != nil {
 		return "", mapFS(err)
 	}
@@ -561,14 +561,9 @@ func (d *Daos) ListMultipartUploads(_ context.Context, input *s3.ListMultipartUp
 
 func (d *Daos) copyParts(dst Object, dir string, parts []types.CompletedPart) error {
 	var destOff int64
-	size, err := d.fs.ChunkSize(dst)
+	size, err := transferSize(d.fs, dst)
 	if err != nil {
-		return mapFS(err)
-	}
-	if size < 256*1024 {
-		size = 256 * 1024
-	} else if size > 4*1024*1024 {
-		size = 4 * 1024 * 1024
+		return err
 	}
 	buf := make([]byte, size)
 	for _, part := range parts {
@@ -656,22 +651,37 @@ func (d *Daos) uploadDir(bucket, key, uploadID string) (string, error) {
 	return "", s3err.GetNoSuchUploadErr(uploadID)
 }
 
-func (d *Daos) writeBody(obj Object, r io.Reader, length *int64) ([]byte, int64, error) {
+// transferBufPool keeps the buffers of writeBody and WriteTo for other requests.
+var transferBufPool = sync.Pool{
+	New: func() any { return new([]byte) },
+}
+
+// getTransferBuf returns a buffer of n bytes. It allocates one if the pool gives
+// it a smaller one.
+func getTransferBuf(n int64) []byte {
+	if b := *transferBufPool.Get().(*[]byte); int64(cap(b)) >= n {
+		return b[:n]
+	}
+	return make([]byte, n)
+}
+
+func putTransferBuf(b []byte) {
+	transferBufPool.Put(&b)
+}
+
+// writeBody writes all of r to obj and returns the ETag. If length is set, r has
+// to have that many bytes.
+func (d *Daos) writeBody(obj Object, r io.Reader, length *int64) (string, error) {
 	if r == nil {
-		sum := md5.Sum(nil)
-		return sum[:], 0, nil
+		return emptyMD5, nil
 	}
-	size, err := d.fs.ChunkSize(obj)
+	size, err := transferSize(d.fs, obj)
 	if err != nil {
-		return nil, 0, mapFS(err)
-	}
-	if size < 256*1024 {
-		size = 256 * 1024
-	} else if size > 4*1024*1024 {
-		size = 4 * 1024 * 1024
+		return "", err
 	}
 	h := md5.New()
-	buf := make([]byte, size)
+	buf := getTransferBuf(size)
+	defer putTransferBuf(buf)
 	filled := 0
 	var off int64
 	var emptyReads int
@@ -701,11 +711,11 @@ func (d *Daos) writeBody(obj Object, r io.Reader, length *int64) ([]byte, int64,
 		if n > 0 {
 			filled += n
 			if want >= 0 && off+int64(filled) > want {
-				return nil, off, s3err.GetAPIError(s3err.ErrInvalidRequest)
+				return "", s3err.GetAPIError(s3err.ErrInvalidRequest)
 			}
 			if filled == len(buf) {
 				if ferr := flush(filled); ferr != nil {
-					return nil, off, ferr
+					return "", ferr
 				}
 				filled = 0
 			}
@@ -714,24 +724,24 @@ func (d *Daos) writeBody(obj Object, r io.Reader, length *int64) ([]byte, int64,
 			break
 		}
 		if err != nil {
-			return nil, off, err
+			return "", err
 		}
 		if n == 0 {
 			emptyReads++
 			if emptyReads > 8 {
-				return nil, off, io.ErrNoProgress
+				return "", io.ErrNoProgress
 			}
 			continue
 		}
 		emptyReads = 0
 	}
 	if ferr := flush(filled); ferr != nil {
-		return nil, off, ferr
+		return "", ferr
 	}
 	if want >= 0 && off != want {
-		return nil, off, io.ErrUnexpectedEOF
+		return "", io.ErrUnexpectedEOF
 	}
-	return h.Sum(nil), off, nil
+	return backend.GenerateEtag(h), nil
 }
 
 func (d *Daos) loadUserAttrs(p string) (s3response.PutObjectInput, error) {
