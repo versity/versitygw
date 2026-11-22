@@ -24,9 +24,6 @@ source ./tests/setup.sh
 
 # tags: curl,ListMultipartUploads,multipart
 @test "REST - ListMultipartUploads - Initiator and Owner data shown" {
-  if [ "$DIRECT" != "true" ]; then
-    skip "https://github.com/versity/versitygw/issues/2142"
-  fi
   run setup_bucket_and_file_v3 "$BUCKET_ONE_NAME"
   assert_success
   read -r bucket_name test_file <<< "$output"
