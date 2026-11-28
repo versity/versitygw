@@ -270,7 +270,9 @@ source ./tests/setup_unit.sh
       inspect_status="$2"
       docker() {
         printf "%s\n" "$1" >> "$trace"
-        if [ "$1" == "image" ]; then return "$inspect_status"; fi
+        if [ "$1" == "image" ]; then
+          return "$inspect_status"
+        fi
         return 0
       }
       export -f docker
@@ -348,10 +350,18 @@ source ./tests/setup_unit.sh
 
   run bash -c '
     docker() {
-      if [ "$1" == "image" ]; then return 0; fi
-      for arg in "$@"; do if [ "$arg" == "-t" ]; then return 99; fi; done
+      if [ "$1" == "image" ]; then
+        return 0
+      fi
+      for arg in "$@"; do
+        if [ "$arg" == "-t" ]; then
+          return 99
+        fi
+      done
       printf "%s\n" "suite output"
-      if [ "${!#}" == "failing-suite" ]; then return 7; fi
+      if [ "${!#}" == "failing-suite" ]; then
+        return 7
+      fi
     }
     export -f docker
     bash ./tests/run_parallel.sh --config-folder "$1/config" --log-folder "$1/suite logs" --max-parallel-jobs 1 --html-report "$2" fake-image "pass&<suite>,failing-suite"
@@ -398,7 +408,9 @@ source ./tests/setup_unit.sh
       mode="$1"
       marker="$2"
       function ./tests/run.sh {
-        if [ "$mode" == "failed" ]; then return 7; fi
+        if [ "$mode" == "failed" ]; then
+          return 7
+        fi
         printf "   \n"
       }
       docker() { touch "$marker"; }
