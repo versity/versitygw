@@ -21,6 +21,8 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
+	"fmt"
 	"hash"
 	"hash/crc32"
 	"hash/crc64"
@@ -215,5 +217,46 @@ func TestNewCompositeChecksumReader_NewChecksumAlgorithms(t *testing.T) {
 
 			assert.Equal(t, expected, composite.Sum())
 		})
+	}
+}
+
+// TestCRC64NVMEMatchesTable checks the accelerated CRC64NVME against the
+// table-driven one, at sizes on both sides of its vector code paths and
+// when the data arrives in uneven writes.
+func TestCRC64NVMEMatchesTable(t *testing.T) {
+	data := make([]byte, 1<<20+13)
+	for i := range data {
+		data[i] = byte(i*31 + i>>8)
+	}
+
+	for _, size := range []int{0, 1, 7, 8, 127, 128, 129, 2047, 2048, 4097, len(data)} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			h, err := NewHash(HashTypeCRC64NVME)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rest, n := data[:size], 1; len(rest) > 0; n = n*3 + 1 {
+				n = min(n, len(rest))
+				_, _ = h.Write(rest[:n])
+				rest = rest[n:]
+			}
+
+			want := crc64.Checksum(data[:size], crc64NVMETable)
+			if got := binary.BigEndian.Uint64(h.Sum(nil)); got != want {
+				t.Fatalf("crc64nvme of %d bytes = %016x, want %016x", size, got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkCRC64NVME(b *testing.B) {
+	h, err := NewHash(HashTypeCRC64NVME)
+	if err != nil {
+		b.Fatal(err)
+	}
+	buf := make([]byte, 1<<20)
+	b.SetBytes(int64(len(buf)))
+	for b.Loop() {
+		_, _ = h.Write(buf)
 	}
 }
