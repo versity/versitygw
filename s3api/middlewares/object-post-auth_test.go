@@ -327,6 +327,127 @@ func TestAuthorizePostObject_SignedRequest_WrongSignature(t *testing.T) {
 	assert.Equal(t, s3err.GetAPIError(s3err.ErrSignatureDoesNotMatch).HTTPStatusCode, resp.StatusCode)
 }
 
+// postObjectTestIAM is an IAM service holding no account but root's.
+type postObjectTestIAM struct {
+	auth.IAMService
+}
+
+func (postObjectTestIAM) GetUserAccount(string) (auth.Account, error) {
+	return auth.Account{}, auth.ErrNoSuchUser
+}
+
+// TestAuthorizePostObject_SigningDateAge covers how old a POST form's
+// x-amz-date may be. As in S3, a form signed up to 7 days ago is accepted,
+// one signed earlier is refused as expired, and one dated ahead is accepted
+// however far ahead. A form with a wrong region, an unknown access key or a
+// bad signature gets that error rather than the expired one, as S3 checks
+// the date only once the signature checks out.
+func TestAuthorizePostObject_SigningDateAge(t *testing.T) {
+	const (
+		region    = "us-east-1"
+		accessKey = "testaccess"
+		secretKey = "testsecret"
+	)
+	expired := 7*24*time.Hour + time.Minute
+
+	tests := []struct {
+		name   string
+		signed time.Duration // how long ago the form is dated
+		// access, region and badSignature, when set, spoil the form's
+		// credential or signature.
+		access, region string
+		badSignature   bool
+		// wantErr is the error expected for the form's fields, nil when
+		// it is accepted.
+		wantErr func(fields map[string]string) s3err.S3Error
+	}{
+		{name: "just signed"},
+		{name: "signed two hours ago", signed: 2 * time.Hour},
+		{name: "signed just under 7 days ago", signed: 7*24*time.Hour - time.Minute},
+		{name: "signed a week ahead", signed: -7 * 24 * time.Hour},
+		{
+			name:    "signed over 7 days ago",
+			signed:  expired,
+			wantErr: func(map[string]string) s3err.S3Error { return s3err.InvalidPolicyDocument.PolicyExpired() },
+		},
+		{
+			name:         "signed over 7 days ago with a bad signature",
+			signed:       expired,
+			badSignature: true,
+			wantErr: func(f map[string]string) s3err.S3Error {
+				return s3err.GetSignatureDoesNotMatchErr(accessKey, f["policy"], f["x-amz-signature"], utils.HexBytes(f["policy"]), "", "")
+			},
+		},
+		{
+			name:   "signed over 7 days ago by an unknown access key",
+			signed: expired,
+			access: "unknown",
+			wantErr: func(map[string]string) s3err.S3Error {
+				return s3err.GetInvalidAccessKeyIdErr("unknown")
+			},
+		},
+		{
+			name:   "signed over 7 days ago for another region",
+			signed: expired,
+			region: "eu-central-1",
+			wantErr: func(f map[string]string) s3err.S3Error {
+				return s3err.PostAuth.IncorrectRegion(f["x-amz-credential"], region, "eu-central-1")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			access, credRegion := accessKey, region
+			if tt.access != "" {
+				access = tt.access
+			}
+			if tt.region != "" {
+				credRegion = tt.region
+			}
+
+			signed := time.Now().UTC().Add(-tt.signed)
+			dateShort := signed.Format("20060102")
+			policyB64 := encodePOSTPolicy(t, []any{
+				map[string]string{"bucket": "mybucket"},
+				[]any{"starts-with", "$key", "uploads/"},
+			})
+			sig, err := utils.SignPostPolicy(policyB64, sigv4auth.DeriveKey(secretKey, dateShort, credRegion, sigv4auth.ServiceS3))
+			assert.NoError(t, err)
+			if tt.badSignature {
+				sig = strings.Repeat("0", len(sig))
+			}
+			fields := map[string]string{
+				"key":              "uploads/photo.jpg",
+				"policy":           policyB64,
+				"x-amz-algorithm":  "AWS4-HMAC-SHA256",
+				"x-amz-credential": fmt.Sprintf("%s/%s/%s/s3/aws4_request", access, dateShort, credRegion),
+				"x-amz-date":       signed.Format("20060102T150405Z"),
+				"x-amz-signature":  sig,
+			}
+
+			app := fiber.New(fiber.Config{ErrorHandler: postObjectErrorHandler})
+			app.Post("/:bucket", chainHandlers(
+				AuthorizePostObject(backend.New(), RootUserConfig{Access: accessKey, Secret: secretKey}, postObjectTestIAM{}, region),
+				func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) },
+			))
+			body, boundary := buildMultipartBody(t, fields, "file-content")
+			resp, err := app.Test(makePostRequest(t, body, boundary))
+			assert.NoError(t, err)
+			gotBody, err := io.ReadAll(resp.Body)
+			assert.NoError(t, err)
+
+			if tt.wantErr == nil {
+				assert.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", gotBody)
+				return
+			}
+			wantErr := tt.wantErr(fields)
+			assert.Equal(t, wantErr.StatusCode(), resp.StatusCode)
+			assert.Equal(t, string(wantErr.XMLBody("", "")), string(gotBody))
+		})
+	}
+}
+
 // TestAuthorizePostObject_PartialAuthFields_ReturnsError verifies that
 // providing only some auth fields (e.g. x-amz-algorithm only) is rejected.
 func TestAuthorizePostObject_PartialAuthFields_ReturnsError(t *testing.T) {
