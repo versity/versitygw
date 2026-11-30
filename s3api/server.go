@@ -151,6 +151,11 @@ func New(
 		// if the limit is reached, fiber/fasthttp will throw an error
 		// in the global error handler
 		ReadBufferSize: requestHeaderMaxSize,
+		// Over TLS a response body is copied through this buffer (plain HTTP
+		// uses sendfile instead), so its size is the size of each file read and
+		// TLS write. With fiber's default of 8 KiB, a GetObject spends most of
+		// its CPU in those calls. Each keep-alive connection holds one.
+		WriteBufferSize: 64 << 10,
 		// POST Object reads its multipart body as a stream, part by part in the
 		// order sent. fasthttp's pre-parse would hand it a rebuilt body instead,
 		// with the fields in random order and a file part without a filename
