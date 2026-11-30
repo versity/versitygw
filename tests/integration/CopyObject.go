@@ -2148,8 +2148,15 @@ func CopyObject_object_acl_not_supported(s *S3Conf) error {
 	})
 }
 
+func CopyObject_source_bucket_expected_owner(s *S3Conf) error {
+	return copyObjectSourceBucketExpectedOwner(s, "CopyObject_source_bucket_expected_owner", s.awsID, nil)
+}
+
 func CopyObject_incorrect_source_bucket_expected_owner(s *S3Conf) error {
-	testName := "CopyObject_incorrect_source_bucket_expected_owner"
+	return copyObjectSourceBucketExpectedOwner(s, "CopyObject_incorrect_source_bucket_expected_owner", "incorrect-owner", s3err.GetAPIError(s3err.ErrAccessDenied))
+}
+
+func copyObjectSourceBucketExpectedOwner(s *S3Conf, testName, owner string, expectedErr s3err.S3Error) error {
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcBucket := getBucketName()
 		err := setup(s, srcBucket)
@@ -2171,10 +2178,13 @@ func CopyObject_incorrect_source_bucket_expected_owner(s *S3Conf) error {
 			Bucket:                    &bucket,
 			Key:                       getPtr("dst-obj"),
 			CopySource:                getPtr(fmt.Sprintf("%v/%v", srcBucket, srcObj)),
-			ExpectedSourceBucketOwner: getPtr("incorrect-owner"),
+			ExpectedSourceBucketOwner: &owner,
 		})
 		cancel()
-		return checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
+		if expectedErr == nil {
+			return err
+		}
+		return checkApiErr(err, expectedErr)
 	})
 }
 

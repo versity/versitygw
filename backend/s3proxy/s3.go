@@ -884,6 +884,11 @@ func (s *S3Proxy) checkSourceBucketOwner(ctx context.Context, copySource, expect
 	if err != nil {
 		return err
 	}
+	if acl.Owner == "" {
+		if rootAccessKey, ok := ctx.Value("root-access-key").(string); ok {
+			acl.Owner = rootAccessKey
+		}
+	}
 	if acl.Owner != *expected {
 		return s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
@@ -922,10 +927,6 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
 	}
-	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
-		return s3response.CopyPartResult{}, err
-	}
-	input.ExpectedSourceBucketOwner = nil
 	if input.SSECustomerAlgorithm != nil && *input.SSECustomerAlgorithm == "" {
 		input.SSECustomerAlgorithm = nil
 	}
@@ -935,6 +936,13 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	if input.SSECustomerKeyMD5 != nil && *input.SSECustomerKeyMD5 == "" {
 		input.SSECustomerKeyMD5 = nil
 	}
+
+	// Unlike POSIX, this check can return AccessDenied before the upstream
+	// service reports NoSuchUpload or NoSuchBucket.
+	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	input.ExpectedSourceBucketOwner = nil
 
 	output, err := s.client.UploadPartCopy(ctx, input)
 	if err != nil {

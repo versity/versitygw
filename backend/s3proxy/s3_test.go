@@ -644,9 +644,9 @@ func (c *metaACLClient) Do(req *http.Request) (*http.Response, error) {
 }
 
 func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
-	copies := map[string]func(p *S3Proxy, owner string) error{
-		"CopyObject": func(p *S3Proxy, owner string) error {
-			_, err := p.CopyObject(context.Background(), s3response.CopyObjectInput{
+	copies := map[string]func(ctx context.Context, p *S3Proxy, owner string) error{
+		"CopyObject": func(ctx context.Context, p *S3Proxy, owner string) error {
+			_, err := p.CopyObject(ctx, s3response.CopyObjectInput{
 				Bucket:                    aws.String("dst-bucket"),
 				Key:                       aws.String("dst-key"),
 				CopySource:                aws.String("src-bucket/src-key"),
@@ -654,8 +654,8 @@ func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
 			})
 			return err
 		},
-		"UploadPartCopy": func(p *S3Proxy, owner string) error {
-			_, err := p.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+		"UploadPartCopy": func(ctx context.Context, p *S3Proxy, owner string) error {
+			_, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
 				Bucket:                    aws.String("dst-bucket"),
 				Key:                       aws.String("dst-key"),
 				UploadId:                  aws.String("upload-id"),
@@ -667,30 +667,39 @@ func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
 		},
 	}
 
+	ctx := context.WithValue(context.Background(), "root-access-key", "user")
 	for name, copyFn := range copies {
-		for _, owner := range []string{"user", "someone-else"} {
-			t.Run(name+"/"+owner, func(t *testing.T) {
-				upstream := &metaACLClient{aclJSON: `{"Owner":"user"}`}
-				client := s3.New(s3.Options{
-					Region:       "us-east-1",
-					BaseEndpoint: aws.String("http://backend.test"),
-					UsePathStyle: true,
-					Credentials:  credentials.NewStaticCredentialsProvider("access", "secret", ""),
-					HTTPClient:   upstream,
-				})
-				p, err := NewWithClient(context.Background(), client, "meta-bucket")
-				assert.NoError(t, err)
+		for _, acl := range []struct {
+			name, metaBucket, json string
+		}{
+			{"explicit-owner", "meta-bucket", `{"Owner":"user"}`},
+			{"default-owner", "meta-bucket", `{}`},
+			{"no-meta-bucket", "", ""},
+		} {
+			for _, owner := range []string{"user", "someone-else"} {
+				t.Run(name+"/"+acl.name+"/"+owner, func(t *testing.T) {
+					upstream := &metaACLClient{aclJSON: acl.json}
+					client := s3.New(s3.Options{
+						Region:       "us-east-1",
+						BaseEndpoint: aws.String("http://backend.test"),
+						UsePathStyle: true,
+						Credentials:  credentials.NewStaticCredentialsProvider("access", "secret", ""),
+						HTTPClient:   upstream,
+					})
+					p, err := NewWithClient(ctx, client, acl.metaBucket)
+					assert.NoError(t, err)
 
-				err = copyFn(p, owner)
-				if owner != "user" {
-					assert.ErrorIs(t, err, s3err.GetAPIError(s3err.ErrAccessDenied))
-					assert.Nil(t, upstream.copyHeader)
-					return
-				}
-				assert.NoError(t, err)
-				assert.NotNil(t, upstream.copyHeader)
-				assert.Empty(t, upstream.copyHeader.Values("X-Amz-Source-Expected-Bucket-Owner"))
-			})
+					err = copyFn(ctx, p, owner)
+					if owner != "user" {
+						assert.ErrorIs(t, err, s3err.GetAPIError(s3err.ErrAccessDenied))
+						assert.Nil(t, upstream.copyHeader)
+						return
+					}
+					assert.NoError(t, err)
+					assert.NotNil(t, upstream.copyHeader)
+					assert.Empty(t, upstream.copyHeader.Values("X-Amz-Source-Expected-Bucket-Owner"))
+				})
+			}
 		}
 	}
 }
