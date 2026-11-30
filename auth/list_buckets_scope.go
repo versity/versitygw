@@ -84,10 +84,13 @@ func ValidateListBucketsScope(iam IAMService, scope ListBucketsScope) error {
 }
 
 // listObjectsConditionKeys are the condition keys that describe a
-// ListObjects request. A ListBuckets request has no values for them, so
-// whether a statement conditioned on one applies to some ListObjects request
-// the caller could make is unknown.
-var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-keys"}
+// ListObjects request: what it lists, and how it is signed. A ListBuckets
+// request has no values for the first. Nor does its own signature settle
+// the second, since the caller signs each request as it chooses, presigned
+// URL or Authorization header. So whether a statement conditioned on one of
+// them applies to some ListObjects request the caller could make is
+// unknown.
+var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-keys", "s3:authType", "s3:signatureAge"}
 
 // BucketVisibleTo reports whether ListBuckets lists bucket to acc under
 // ListBucketsScopeAccessible: whether acc owns it or could list at least
@@ -107,13 +110,15 @@ var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-key
 //     included.
 //
 // A Condition clause on a key describing a ListObjects request (s3:prefix,
-// s3:delimiter, s3:max-keys) is taken to hold in an Allow and not to hold in
-// a Deny, so an Allow limited to part of the bucket still shows it and a
-// Deny limited to part of it doesn't hide it. So is a clause with a value
-// naming one of those keys as a policy variable, unless its other values
-// already settle it, as condition.EvaluateAssuming describes. A Condition
-// that can't be evaluated, or a policy that can't be parsed, hides the
-// bucket.
+// s3:delimiter, s3:max-keys, and s3:authType and s3:signatureAge for how it
+// is signed) is taken to hold in an Allow and not to hold in a Deny, so an
+// Allow limited to part of the bucket, or to presigned URLs, still shows it
+// and a Deny limited to part of it, or to some way of signing, doesn't hide
+// it, however the ListBuckets request itself was signed. So is a clause
+// with a value naming one of those keys as a policy variable, unless its
+// other values already settle it, as condition.EvaluateAssuming describes.
+// A Condition that can't be evaluated, or a policy that can't be parsed,
+// hides the bucket.
 //
 // The result may show a bucket in which a contradictory policy lets acc list
 // nothing, but never hides one acc could list part of.

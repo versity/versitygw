@@ -153,8 +153,13 @@ func AuthorizePostObject(be backend.Backend, root RootUserConfig, iam auth.IAMSe
 				return s3err.GetInvalidArgumentErr(s3err.InvalidArgDateHeader, amzDate)
 			}
 
-			// the signing date can't be older than an hour
-			// any future signing date is considered as valid
+			// The signing date can't be older than an hour, but it may be
+			// any time ahead. Unlike a presigned URL, which S3 refuses when
+			// dated more than 15 minutes ahead, S3 accepts a POST form
+			// dated hours or days ahead, and gives it the negative
+			// s3:signatureAge its date implies. So a Deny on a maximum
+			// s3:signatureAge doesn't stop a form dated ahead, in S3 as
+			// here.
 			if time.Now().UTC().Unix()-tdate.UTC().Unix() > hourSeconds {
 				debuglogger.Logf("expired POST object x-amz-date: %q", amzDate)
 				return s3err.InvalidPolicyDocument.PolicyExpired()
@@ -204,6 +209,7 @@ func AuthorizePostObject(be backend.Backend, root RootUserConfig, iam auth.IAMSe
 			// AuthorizePublicBucketAccess (running after this middleware)
 			// skips its anonymous-access check.
 			utils.ContextKeyAuthenticated.Set(ctx, true)
+			utils.ContextKeySignature.Set(ctx, auth.Signature{AuthType: auth.AuthTypePost, SigningTime: tdate})
 		}
 		// else: anonymous POST Object — no credentials in form fields.
 		// AuthorizePublicBucketAccess will verify public bucket access next.
