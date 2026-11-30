@@ -97,6 +97,10 @@ type Config struct {
 	// MaxRequests is the maximum number of concurrent in-flight S3 requests.
 	// Should not exceed MaxConnections; if it does, a warning is logged.
 	MaxRequests int
+	// WriteBufferSize is the size in bytes of each S3 API connection's
+	// response write buffer (s3api.WithWriteBufferSize). Zero leaves the
+	// default of 8 KiB.
+	WriteBufferSize int
 
 	// IngressBandwidthLimit caps the aggregate bytes per second the S3 API
 	// server reads from all client connections on this gateway instance.
@@ -757,6 +761,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	if cfg.MultipartMaxParts < 1 {
 		return fmt.Errorf("mp-max-parts must be positive")
 	}
+	if cfg.WriteBufferSize < 0 {
+		return fmt.Errorf("write-buffer-size must not be negative")
+	}
 	listBucketsScope, err := auth.ParseListBucketsScope(cfg.ListBucketsScope)
 	if err != nil {
 		return err
@@ -918,6 +925,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 	if cfg.KeepAlive {
 		opts = append(opts, s3api.WithKeepAlive())
+	}
+	if cfg.WriteBufferSize > 0 {
+		opts = append(opts, s3api.WithWriteBufferSize(cfg.WriteBufferSize))
 	}
 	if cfg.DisableACLs {
 		opts = append(opts, s3api.WithDisableACL())

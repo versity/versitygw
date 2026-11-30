@@ -125,6 +125,16 @@ func TestWithBandwidthLimitValidation(t *testing.T) {
 	}
 }
 
+func TestWithWriteBufferSize(t *testing.T) {
+	sa, err := newTestS3ApiServer(WithWriteBufferSize(64 << 10))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if got := sa.app.Config().WriteBufferSize; got != 64<<10 {
+		t.Fatalf("WriteBufferSize = %d, want %d", got, 64<<10)
+	}
+}
+
 // TestWithOnListenAddrs serves on port 0 and checks that the listen hook
 // reports the port the kernel chose, after the bind, for a listener that
 // accepts connections.

@@ -61,6 +61,7 @@ type S3ApiServer struct {
 	health           string
 	maxConnections   int
 	maxRequests      int
+	writeBufferSize  int
 	ingressLimiter   *bwlimit.Limiter
 	egressLimiter    *bwlimit.Limiter
 	ingressRate      int64
@@ -151,11 +152,8 @@ func New(
 		// if the limit is reached, fiber/fasthttp will throw an error
 		// in the global error handler
 		ReadBufferSize: requestHeaderMaxSize,
-		// Over TLS a response body is copied through this buffer (plain HTTP
-		// uses sendfile instead), so its size is the size of each file read and
-		// TLS write. With fiber's default of 8 KiB, a GetObject spends most of
-		// its CPU in those calls. Each keep-alive connection holds one.
-		WriteBufferSize: 64 << 10,
+		// Zero leaves fiber's default; see WithWriteBufferSize.
+		WriteBufferSize: server.writeBufferSize,
 		// POST Object reads its multipart body as a stream, part by part in the
 		// order sent. fasthttp's pre-parse would hand it a rebuilt body instead,
 		// with the fields in random order and a file part without a filename
@@ -427,6 +425,15 @@ func WithConcurrencyLimiter(maxConnections, maxRequests int) Option {
 		s.maxConnections = maxConnections
 		s.maxRequests = maxRequests
 	}
+}
+
+// WithWriteBufferSize sets the size in bytes of each connection's response
+// write buffer. Over TLS an object body is copied through it (plain HTTP uses
+// sendfile instead), so it is the size of each file read and TLS write of a
+// GetObject. Each open connection holds one. Zero or less leaves fiber's
+// default of 8 KiB.
+func WithWriteBufferSize(n int) Option {
+	return func(s *S3ApiServer) { s.writeBufferSize = n }
 }
 
 // WithBandwidthLimit caps the aggregate bytes per second this gateway
