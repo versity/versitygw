@@ -20,6 +20,10 @@ import (
 	"testing"
 )
 
+// crc64NVMETable is the stdlib implementation, the independent reference for the
+// accelerated one the gateway uses.
+var crc64NVMETable = crc64.MakeTable(crc64NVME)
+
 func TestCRC32Combine(t *testing.T) {
 	data := []byte("The quick brown fox jumps over the lazy dog")
 	mid := len(data) / 2
