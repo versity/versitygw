@@ -218,6 +218,7 @@ const (
 	ErrNoSpaceLeftOnDevice
 	ErrReservedObjectKey
 	ErrExcludedObjectKey
+	ErrOutsideSymlinkObjectKey
 
 	// Admin api errors
 	ErrAdminAccessDenied
@@ -851,6 +852,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "ReservedObjectKey",
 		Description:    "Object keys in a directory excluded from object listings are reserved.",
 		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrOutsideSymlinkObjectKey: {
+		Code:           "AccessDenied",
+		Description:    "The object key resolves through a symbolic link that leads outside of the bucket.",
+		HTTPStatusCode: http.StatusForbidden,
 	},
 
 	// Admin api errors

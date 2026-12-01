@@ -74,18 +74,19 @@ func New(rootdir string, opts ScoutfsOpts) (*ScoutFS, error) {
 	}
 
 	posixOpts := posix.PosixOpts{
-		ChownUID:            opts.ChownUID,
-		ChownGID:            opts.ChownGID,
-		BucketLinks:         opts.BucketLinks,
-		VersioningDir:       opts.VersioningDir,
-		ValidateBucketNames: opts.ValidateBucketNames,
-		Concurrency:         opts.Concurrency,
-		IOBufferSize:        opts.IOBufferSize,
-		CopyObjectThreshold: opts.CopyObjectThreshold,
-		DefaultEtag:         opts.DefaultEtag,
-		DataIntegrityEtag:   opts.DataIntegrityEtag,
-		EnableODirect:       opts.EnableODirect,
-		ObjectLockMode:      objectLockMode,
+		ChownUID:             opts.ChownUID,
+		ChownGID:             opts.ChownGID,
+		BucketLinks:          opts.BucketLinks,
+		AllowOutsideSymlinks: opts.AllowOutsideSymlinks,
+		VersioningDir:        opts.VersioningDir,
+		ValidateBucketNames:  opts.ValidateBucketNames,
+		Concurrency:          opts.Concurrency,
+		IOBufferSize:         opts.IOBufferSize,
+		CopyObjectThreshold:  opts.CopyObjectThreshold,
+		DefaultEtag:          opts.DefaultEtag,
+		DataIntegrityEtag:    opts.DataIntegrityEtag,
+		EnableODirect:        opts.EnableODirect,
+		ObjectLockMode:       objectLockMode,
 	}
 	if opts.newDirPermSet {
 		posixOpts.SetNewDirPerm(opts.NewDirPerm)

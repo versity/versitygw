@@ -31,6 +31,10 @@ type ScoutfsOpts struct {
 	SetProjectID bool
 	// BucketLinks enables symlinks to directories to be treated as buckets
 	BucketLinks bool
+	// AllowOutsideSymlinks follows the symlinks in a bucket that lead outside
+	// of the bucket directory, instead of rejecting the object keys through
+	// them
+	AllowOutsideSymlinks bool
 	//VersioningDir sets the version directory to enable object versioning
 	VersioningDir string
 	// NewDirPerm specifies the permission to set on newly created directories.

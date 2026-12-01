@@ -79,6 +79,10 @@ type Posix struct {
 	// level gateway directory to be treated as buckets the same as directories
 	bucketlinks bool
 
+	// outsideLinks follows the symlinks in a bucket that lead outside of the
+	// bucket directory, instead of rejecting the object keys through them
+	outsideLinks bool
+
 	// bucket versioning directory path
 	versioningDir string
 
@@ -253,6 +257,18 @@ type PosixOpts struct {
 	ChownGID bool
 	// BucketLinks enables symlinks to directories to be treated as buckets
 	BucketLinks bool
+	// AllowOutsideSymlinks follows the symlinks in a bucket wherever they
+	// lead. By default a symlink is followed only while it stays in its
+	// bucket directory, with BucketLinks the directory the bucket links to:
+	// an object key that resolves through a symlink with an absolute target,
+	// one that climbs out of the bucket with "..", or a symlink loop is
+	// rejected with AccessDenied, and the listings leave these symlinks out.
+	// The gateway doesn't create symlinks, so this only matters when the
+	// root directory is also written to outside of the gateway. Whoever can
+	// create a symlink there can, with this option, read, replace and delete
+	// through the gateway any file the gateway process can, in another
+	// bucket or anywhere else on the host.
+	AllowOutsideSymlinks bool
 	// AbsolutePaths makes the backend address every bucket and object by an
 	// absolute path under the root directory instead of changing the
 	// process working directory to the root and using relative paths. Use it
@@ -529,6 +545,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		chownuid:             opts.ChownUID,
 		chowngid:             opts.ChownGID,
 		bucketlinks:          opts.BucketLinks,
+		outsideLinks:         opts.AllowOutsideSymlinks,
 		versioningDir:        versioningdirAbs,
 		newDirPerm:           newDirPerm,
 		newFilePerm:          newFilePerm,
@@ -756,8 +773,9 @@ func (p *Posix) validateVersionId(versionId string) error {
 }
 
 // ValidateObjectKey returns ReservedObjectKey if key can't name an object of
-// bucket. Backends built on Posix that add their own object entry points must
-// check keys with it before resolving them to paths.
+// bucket, and AccessDenied if it resolves through a symlink that leads
+// outside of bucket. Backends built on Posix that add their own object entry
+// points must check keys with it before resolving them to paths.
 func (p *Posix) ValidateObjectKey(bucket, key string) error {
 	return p.validateObjectName(bucket, p.encodeKey(key))
 }
@@ -775,6 +793,11 @@ func (p *Posix) ValidateObjectKey(bucket, key string) error {
 // and on ZFS the .zfs directory would otherwise expose snapshot contents
 // under keys that bucket policies on the live keys don't cover. A file with
 // an excluded name is still a valid object, as the listings report it.
+//
+// It returns AccessDenied if the path resolves through a symlink that leads
+// outside of the bucket directory, unless PosixOpts.AllowOutsideSymlinks is
+// set. The file the key names is then not in the bucket: it may belong to
+// another bucket, or be any file on the host the gateway process can open.
 func (p *Posix) validateObjectName(bucket, object string) error {
 	rel, err := filepath.Rel(p.BucketPath(bucket), p.ObjectPath(bucket, object))
 	if err != nil {
@@ -787,6 +810,9 @@ func (p *Posix) validateObjectName(bucket, object string) error {
 	}
 	if p.inExcludedDir(rel, strings.HasSuffix(object, "/")) {
 		return s3err.GetAPIError(s3err.ErrExcludedObjectKey)
+	}
+	if !p.resolvesInBucket(bucket, rel) {
+		return s3err.GetAPIError(s3err.ErrOutsideSymlinkObjectKey)
 	}
 	return nil
 }
