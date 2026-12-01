@@ -39,7 +39,10 @@ const (
 	formFieldSecurityToken = "x-amz-security-token"
 
 	aws4HMACSHA256 = "AWS4-HMAC-SHA256"
-	hourSeconds    = 60 * 60
+
+	// maxPostSigningAge is how long ago a POST form's x-amz-date may be.
+	// S3 refuses a form signed any earlier as expired.
+	maxPostSigningAge = 7 * 24 * time.Hour
 )
 
 type PostObjectResult struct {
@@ -146,23 +149,12 @@ func AuthorizePostObject(be backend.Backend, root RootUserConfig, iam auth.IAMSe
 				return s3err.GetInvalidArgumentErr(s3err.InvalidArgOnlyAws4HmacSha256, algorithm)
 			}
 
-			// Parse the date and check the date validity
+			// Parse the date here; how old it may be is checked once the
+			// signature is.
 			tdate, err := time.Parse(iso8601Format, amzDate)
 			if err != nil {
 				debuglogger.Logf("invalid POST object x-amz-date %q: %v", amzDate, err)
 				return s3err.GetInvalidArgumentErr(s3err.InvalidArgDateHeader, amzDate)
-			}
-
-			// The signing date can't be older than an hour, but it may be
-			// any time ahead. Unlike a presigned URL, which S3 refuses when
-			// dated more than 15 minutes ahead, S3 accepts a POST form
-			// dated hours or days ahead, and gives it the negative
-			// s3:signatureAge its date implies. So a Deny on a maximum
-			// s3:signatureAge doesn't stop a form dated ahead, in S3 as
-			// here.
-			if time.Now().UTC().Unix()-tdate.UTC().Unix() > hourSeconds {
-				debuglogger.Logf("expired POST object x-amz-date: %q", amzDate)
-				return s3err.InvalidPolicyDocument.PolicyExpired()
 			}
 
 			creds, err := utils.ParseCredentials(credentialStr, s3err.PostAuth)
@@ -203,6 +195,24 @@ func AuthorizePostObject(be backend.Backend, root RootUserConfig, iam auth.IAMSe
 				// For POST incorrect signature no canonical request and canonical request bytes are returned
 				// as the calculation is not based on canonical request string
 				return s3err.GetSignatureDoesNotMatchErr(account.Access, policyB64, signatureHex, utils.HexBytes(policyB64), "", "")
+			}
+
+			// S3 accepts a form signed up to 7 days ago and refuses an
+			// older one as expired, but only after checking its
+			// signature, so a form with a wrong region, an unknown access
+			// key or a bad signature gets that error however old it is.
+			// The check comes before the policy's own conditions, as in
+			// S3.
+			//
+			// A form may be dated any time ahead. Unlike a presigned URL,
+			// which S3 refuses when dated more than 15 minutes ahead, S3
+			// accepts a POST form dated hours or days ahead, and gives it
+			// the negative s3:signatureAge its date implies. So a Deny on
+			// a maximum s3:signatureAge doesn't stop a form dated ahead,
+			// in S3 as here.
+			if time.Since(tdate) > maxPostSigningAge {
+				debuglogger.Logf("expired POST object x-amz-date: %q", amzDate)
+				return s3err.InvalidPolicyDocument.PolicyExpired()
 			}
 
 			// Mark this request as authenticated so that
