@@ -15,7 +15,11 @@
 package meta
 
 import (
+	"bytes"
+	"errors"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -57,4 +61,91 @@ func TestXattrMetaPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestXattrMetaOpenFile checks that the attributes read and stored through an
+// open file are those of the file that was opened, also once another file has
+// replaced it at its path, and that the path reaches only the new file.
+func TestXattrMetaOpenFile(t *testing.T) {
+	dir := t.TempDir()
+	x := XattrMeta{}
+	if err := x.Test(dir); err != nil {
+		t.Skipf("xattrs: %v", err)
+	}
+	path := filepath.Join(dir, "obj")
+
+	mustStore := func(f *os.File, attr string, value []byte) {
+		t.Helper()
+		if err := x.StoreAttribute(f, dir, "obj", attr, value); err != nil {
+			t.Fatalf("store %v: %v", attr, err)
+		}
+	}
+	want := func(f *os.File, attr string, value []byte) {
+		t.Helper()
+		got, err := x.RetrieveAttribute(f, dir, "obj", attr)
+		if err != nil {
+			t.Fatalf("retrieve %v: %v", attr, err)
+		}
+		if !bytes.Equal(got, value) {
+			t.Fatalf("retrieve %v = %q, want %q", attr, got, value)
+		}
+	}
+	wantNone := func(f *os.File, attr string) {
+		t.Helper()
+		got, err := x.RetrieveAttribute(f, dir, "obj", attr)
+		if !errors.Is(err, ErrNoSuchKey) {
+			t.Fatalf("retrieve %v = %q, %v, want ErrNoSuchKey", attr, got, err)
+		}
+	}
+
+	if err := os.WriteFile(path, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fa, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fa.Close()
+	if err := x.StoreAttribute(fa, dir, "obj", "attr", []byte("A")); errors.Is(err, syscall.ENOTSUP) {
+		t.Skipf("xattrs: %v", err)
+	} else if err != nil {
+		t.Fatalf("store attr: %v", err)
+	}
+	// larger than the first buffer of a read, and empty
+	large := bytes.Repeat([]byte("l"), 2500)
+	mustStore(fa, "large", large)
+	mustStore(fa, "empty", []byte{})
+	want(fa, "large", large)
+	want(fa, "empty", []byte{})
+	wantNone(fa, "missing")
+
+	// b replaces a at its path
+	tmp := filepath.Join(dir, "b")
+	if err := os.WriteFile(tmp, []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fb, err := os.Open(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fb.Close()
+	if err := x.StoreAttribute(fb, dir, "obj", "attr", []byte("B")); err != nil {
+		t.Fatalf("store attr of b: %v", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+
+	// the open file still has its own attributes
+	want(fa, "attr", []byte("A"))
+	want(fa, "large", large)
+	mustStore(fa, "attr", []byte("A2"))
+	mustStore(fa, "only-a", []byte("a"))
+	want(fa, "attr", []byte("A2"))
+
+	// the path has those of b, which the stores through fa didn't reach
+	want(nil, "attr", []byte("B"))
+	wantNone(nil, "only-a")
+	wantNone(nil, "large")
+	want(fb, "attr", []byte("B"))
 }
