@@ -19,12 +19,14 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
@@ -696,6 +698,202 @@ func (c S3ApiController) GetObject(ctx fiber.Ctx) (*Response, error) {
 			"Last-Modified":                       utils.FormatDatePtrToString(res.LastModified, timefmt),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
+		},
+		MetaOpts: &MetaOptions{
+			ContentLength: utils.GetInt64(res.ContentLength),
+			BucketOwner:   parsedAcl.Owner,
+			Status:        status,
+		},
+	}, nil
+}
+
+func (c S3ApiController) GetPart(ctx fiber.Ctx) (*Response, error) {
+	bucket := ctx.Params("bucket")
+	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
+	uploadId := ctx.Query("uploadId")
+	partNumberStr := ctx.Query("partNumber")
+	acceptRange := ctx.Get("Range")
+	checksumMode := types.ChecksumMode(strings.ToUpper(ctx.Get("x-amz-checksum-mode")))
+	queryArgs := ctx.Request().URI().QueryArgs()
+	// context locals
+	acct := utils.ContextKeyAccount.Get(ctx).(auth.Account)
+	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
+	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
+	isPublicBucket := utils.ContextKeyPublicBucket.IsSet(ctx)
+	utils.ContextKeySkipResBodyLog.Set(ctx, true)
+
+	if !queryArgs.Has("uploadId") {
+		debuglogger.Logf("missing uploadId query parameter")
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetMissingQueryParamErr("uploadId")
+	}
+	if !queryArgs.Has("partNumber") {
+		debuglogger.Logf("missing partNumber query parameter")
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetMissingQueryParamErr("partNumber")
+	}
+
+	parsed, err := strconv.ParseInt(partNumberStr, 10, 32)
+	if err != nil || parsed < minPartNumber || parsed > int64(c.effectiveMpMaxParts()) {
+		debuglogger.Logf("invalid part number: %q", partNumberStr)
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, partNumberStr)
+	}
+	partNumber := int32(parsed)
+
+	if err := utils.ValidateGetPartParams(ctx); err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	// unlike GetObject, a range that can't be parsed isn't ignored
+	if acceptRange != "" && !backend.IsValidRange(acceptRange) {
+		debuglogger.Logf("invalid range: %q", acceptRange)
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgRange, acceptRange)
+	}
+
+	if checksumMode != "" && checksumMode != types.ChecksumModeEnabled {
+		debuglogger.Logf("invalid x-amz-checksum-mode header value: %v", checksumMode)
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgChecksumMode, ctx.Get("x-amz-checksum-mode"))
+	}
+
+	// The actions a part is read with depend on its upload: whether it's
+	// completed, and whether it has a version ID. All of them are
+	// evaluated up front, and a caller allowed neither read action is
+	// turned away before the backend is asked anything.
+	denials, err := c.verifyActionsAccess(ctx, auth.AccessOptions{
+		Acl:             parsedAcl,
+		AclPermission:   auth.PermissionRead,
+		IsRoot:          isRoot,
+		Acc:             acct,
+		Bucket:          bucket,
+		Object:          key,
+		Actions:         []auth.Action{auth.GetObjectAction, auth.GetObjectVersionAction, auth.GetIncompleteUploadAction},
+		IsPublicRequest: isPublicBucket,
+	})
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+	// Either read action gets a caller past here, before it's known which one
+	// the upload needs. So a caller allowed only s3:GetObjectVersion tells an
+	// unknown upload (NoSuchUpload) from one without a version ID
+	// (AccessDenied). That is intended: S3 answers NoSuchUpload for an
+	// unknown upload to any caller, before it checks access.
+	if denials[auth.GetObjectAction] != nil && denials[auth.GetObjectVersionAction] != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, denials[auth.GetObjectAction]
+	}
+
+	res, err := c.be.GetPart(ctx.RequestCtx(), &s3.GetPartInput{
+		Bucket:       &bucket,
+		Key:          &key,
+		UploadId:     &uploadId,
+		PartNumber:   &partNumber,
+		Range:        utils.GetStringPtr(acceptRange),
+		ChecksumMode: checksumMode,
+	})
+
+	// The backend returns the output whenever it finds the upload, so what
+	// this upload needs is checked before any other error about the part
+	// is reported.
+	if res != nil {
+		for _, action := range auth.GetPartActions(res.MultipartUploadStatus, backend.GetStringFromPtr(res.VersionId)) {
+			if denials[action] == nil {
+				continue
+			}
+			if res.Body != nil {
+				res.Body.Close()
+			}
+			return &Response{
+				MetaOpts: &MetaOptions{
+					BucketOwner: parsedAcl.Owner,
+				},
+			}, denials[action]
+		}
+	}
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	status := http.StatusOK
+	if res.ContentRange != nil && *res.ContentRange != "" {
+		status = http.StatusPartialContent
+	}
+
+	// a part has no content type
+	ctx.Response().Header.SetNoDefaultContentType(true)
+
+	if res.Body != nil {
+		// -1 will stream response body until EOF if content length not set
+		contentLen := -1
+		if res.ContentLength != nil {
+			if *res.ContentLength > int64(math.MaxInt) {
+				debuglogger.Logf("content length %v int overflow",
+					*res.ContentLength)
+				res.Body.Close()
+				return &Response{
+					MetaOpts: &MetaOptions{
+						ContentLength: utils.GetInt64(res.ContentLength),
+						BucketOwner:   parsedAcl.Owner,
+						Status:        status,
+					},
+				}, s3err.GetInvalidRangeErr("", *res.ContentLength)
+			}
+			contentLen = int(*res.ContentLength)
+		}
+		utils.StreamResponseBody(ctx, res.Body, contentLen)
+	}
+
+	return &Response{
+		Headers: map[string]*string{
+			"ETag":                          res.ETag,
+			"accept-ranges":                 res.AcceptRanges,
+			"Content-Range":                 res.ContentRange,
+			"Content-Length":                utils.ConvertPtrToStringPtr(res.ContentLength),
+			"x-amz-multipart-upload-status": utils.ConvertToStringPtr(res.MultipartUploadStatus),
+			"x-amz-storage-class":           utils.ConvertToStringPtr(res.StorageClass),
+			"x-amz-version-id":              res.VersionId,
+			"x-amz-checksum-crc32":          res.ChecksumCRC32,
+			"x-amz-checksum-crc32c":         res.ChecksumCRC32C,
+			"x-amz-checksum-crc64nvme":      res.ChecksumCRC64NVME,
+			"x-amz-checksum-sha1":           res.ChecksumSHA1,
+			"x-amz-checksum-sha256":         res.ChecksumSHA256,
+			"x-amz-checksum-sha512":         res.ChecksumSHA512,
+			"x-amz-checksum-md5":            res.ChecksumMD5,
+			"x-amz-checksum-xxhash64":       res.ChecksumXXHASH64,
+			"x-amz-checksum-xxhash3":        res.ChecksumXXHASH3,
+			"x-amz-checksum-xxhash128":      res.ChecksumXXHASH128,
 		},
 		MetaOpts: &MetaOptions{
 			ContentLength: utils.GetInt64(res.ContentLength),

@@ -384,6 +384,83 @@ func RouterObjectTorrentMethodNotAllowed(s *S3Conf) error {
 	})
 }
 
+// RouterPartMethodNotAllowed checks that a part of an upload, which
+// 'uploadId' and 'partNumber' together name, is only uploaded with PUT and
+// read with GET '?part'. Any other request is rejected, and leaves the
+// upload as it is.
+func RouterPartMethodNotAllowed(s *S3Conf) error {
+	testName := "RouterPartMethodNotAllowed"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100})
+		if err != nil {
+			return err
+		}
+
+		for _, test := range []struct {
+			method string
+			query  string
+		}{
+			{http.MethodHead, "partNumber=1&uploadId=%v"},
+			{http.MethodPost, "partNumber=1&uploadId=%v"},
+			{http.MethodDelete, "partNumber=1&uploadId=%v"},
+			{http.MethodGet, "partNumber=1&uploadId=%v"},
+			// '?part' makes a GetPart of a GET only, when it has no value
+			{http.MethodHead, "part&partNumber=1&uploadId=%v"},
+			{http.MethodPost, "part&partNumber=1&uploadId=%v"},
+			{http.MethodDelete, "part&partNumber=1&uploadId=%v"},
+			{http.MethodGet, "part=foo&partNumber=1&uploadId=%v"},
+			// whatever the part number is
+			{http.MethodDelete, "partNumber=abc&uploadId=%v"},
+		} {
+			query := fmt.Sprintf(test.query, uploadId)
+			req, err := createSignedReq(test.method, s.endpoint, fmt.Sprintf("%v/%v?%v", bucket, obj, query),
+				s.awsID, s.awsSecret, "s3", s.awsRegion, "", nil, time.Now(), nil)
+			if err != nil {
+				return err
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("%v %v: %w", test.method, query, err)
+			}
+
+			expected := s3err.GetMethodNotAllowedErr(test.method, s3err.ResourceTypePart, []string{http.MethodPut})
+			if got, want := resp.Header.Get("Allow"), expected.AllowedMethodsString(); got != want {
+				resp.Body.Close()
+				return fmt.Errorf("%v %v: expected Allow header %q, instead got %q", test.method, query, want, got)
+			}
+			if test.method == http.MethodHead {
+				// a HEAD response has no body to check
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusMethodNotAllowed {
+					return fmt.Errorf("%v %v: expected the response status to be %v, instead got %v", test.method, query, http.StatusMethodNotAllowed, resp.StatusCode)
+				}
+				continue
+			}
+			if err := checkHTTPResponseApiErr(resp, expected); err != nil {
+				return fmt.Errorf("%v %v: %w", test.method, query, err)
+			}
+		}
+
+		// the upload is in progress, with its part
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: &uploadId,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(out.Parts) != 1 || getString(out.Parts[0].ETag) != getString(parts[0].ETag) {
+			return fmt.Errorf("expected the upload to keep its part %v, instead got %v parts", getString(parts[0].ETag), len(out.Parts))
+		}
+
+		return nil
+	})
+}
+
 func RouterInvalidURLEscape(s *S3Conf) error {
 	testName := "RouterInvalidURLEscape"
 	return actionHandlerNoSetup(s, testName, func(s3client *s3.Client, bucket string) error {

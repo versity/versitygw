@@ -110,6 +110,9 @@ var _ backend.Backend = &BackendMock{}
 //			GetObjectTaggingFunc: func(contextMoqParam context.Context, bucket string, object string, versionId string) (map[string]string, error) {
 //				panic("mock out the GetObjectTagging method")
 //			},
+//			GetPartFunc: func(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error) {
+//				panic("mock out the GetPart method")
+//			},
 //			HeadBucketFunc: func(contextMoqParam context.Context, headBucketInput *s3.HeadBucketInput) (*s3.HeadBucketOutput, error) {
 //				panic("mock out the HeadBucket method")
 //			},
@@ -296,6 +299,9 @@ type BackendMock struct {
 
 	// GetObjectTaggingFunc mocks the GetObjectTagging method.
 	GetObjectTaggingFunc func(contextMoqParam context.Context, bucket string, object string, versionId string) (map[string]string, error)
+
+	// GetPartFunc mocks the GetPart method.
+	GetPartFunc func(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error)
 
 	// HeadBucketFunc mocks the HeadBucket method.
 	HeadBucketFunc func(contextMoqParam context.Context, headBucketInput *s3.HeadBucketInput) (*s3.HeadBucketOutput, error)
@@ -615,6 +621,13 @@ type BackendMock struct {
 			// VersionId is the versionId argument value.
 			VersionId string
 		}
+		// GetPart holds details about calls to the GetPart method.
+		GetPart []struct {
+			// ContextMoqParam is the contextMoqParam argument value.
+			ContextMoqParam context.Context
+			// GetPartInput is the getPartInput argument value.
+			GetPartInput *s3.GetPartInput
+		}
 		// HeadBucket holds details about calls to the HeadBucket method.
 		HeadBucket []struct {
 			// ContextMoqParam is the contextMoqParam argument value.
@@ -880,6 +893,7 @@ type BackendMock struct {
 	lockGetObjectLockConfiguration    sync.RWMutex
 	lockGetObjectRetention            sync.RWMutex
 	lockGetObjectTagging              sync.RWMutex
+	lockGetPart                       sync.RWMutex
 	lockHeadBucket                    sync.RWMutex
 	lockHeadObject                    sync.RWMutex
 	lockListBuckets                   sync.RWMutex
@@ -1994,6 +2008,42 @@ func (mock *BackendMock) GetObjectTaggingCalls() []struct {
 	mock.lockGetObjectTagging.RLock()
 	calls = mock.calls.GetObjectTagging
 	mock.lockGetObjectTagging.RUnlock()
+	return calls
+}
+
+// GetPart calls GetPartFunc.
+func (mock *BackendMock) GetPart(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	if mock.GetPartFunc == nil {
+		panic("BackendMock.GetPartFunc: method is nil but Backend.GetPart was just called")
+	}
+	callInfo := struct {
+		ContextMoqParam context.Context
+		GetPartInput    *s3.GetPartInput
+	}{
+		ContextMoqParam: contextMoqParam,
+		GetPartInput:    getPartInput,
+	}
+	mock.lockGetPart.Lock()
+	mock.calls.GetPart = append(mock.calls.GetPart, callInfo)
+	mock.lockGetPart.Unlock()
+	return mock.GetPartFunc(contextMoqParam, getPartInput)
+}
+
+// GetPartCalls gets all the calls that were made to GetPart.
+// Check the length with:
+//
+//	len(mockedBackend.GetPartCalls())
+func (mock *BackendMock) GetPartCalls() []struct {
+	ContextMoqParam context.Context
+	GetPartInput    *s3.GetPartInput
+} {
+	var calls []struct {
+		ContextMoqParam context.Context
+		GetPartInput    *s3.GetPartInput
+	}
+	mock.lockGetPart.RLock()
+	calls = mock.calls.GetPart
+	mock.lockGetPart.RUnlock()
 	return calls
 }
 

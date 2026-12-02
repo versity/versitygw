@@ -140,6 +140,16 @@ func (c S3ApiController) verifyAccess(ctx fiber.Ctx, opts auth.AccessOptions) er
 	return auth.VerifyAccess(ctx, c.be, opts)
 }
 
+// verifyActionsAccess wraps auth.VerifyActionsAccess, for a request that
+// can't tell which of its actions it needs before the backend is asked. The
+// returned denials are keyed by action.
+func (c S3ApiController) verifyActionsAccess(ctx fiber.Ctx, opts auth.AccessOptions) (map[auth.Action]error, error) {
+	opts.Iam = c.iam
+	opts.Readonly = c.readonly
+	opts.DisableACL = c.disableACL
+	return auth.VerifyActionsAccess(ctx, c.be, opts)
+}
+
 // verifyObjectsAccess wraps auth.VerifyObjectsAccess, for the one request
 // shape (DeleteObjects) that names several objects at once. The returned
 // slice has one entry per object (nil where it may proceed); the error

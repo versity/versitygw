@@ -17,15 +17,18 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/gofiber/fiber/v3"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/versity/versitygw/s3api/utils"
@@ -1249,6 +1252,554 @@ func TestS3ApiController_GetObject(t *testing.T) {
 					headers: tt.input.headers,
 					queries: tt.input.queries,
 				})
+		})
+	}
+}
+
+// closeTracker records whether a response body was closed
+type closeTracker struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeTracker) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestS3ApiController_GetPart(t *testing.T) {
+	uploadId := "3c4d1b1e-5c5b-4d6f-9f55-0d3a2b1c4e5f"
+	cLength := int64(11)
+	partQueries := func(extra ...string) map[string]string {
+		queries := map[string]string{
+			"part":       "",
+			"partNumber": "1",
+			"uploadId":   uploadId,
+		}
+		for i := 0; i+1 < len(extra); i += 2 {
+			queries[extra[i]] = extra[i+1]
+		}
+		return queries
+	}
+	errResponse := &Response{
+		MetaOpts: &MetaOptions{
+			BucketOwner: "root",
+		},
+	}
+	partHeaders := func(override map[string]*string) map[string]*string {
+		headers := map[string]*string{
+			"ETag":                          nil,
+			"accept-ranges":                 nil,
+			"Content-Range":                 nil,
+			"Content-Length":                nil,
+			"x-amz-multipart-upload-status": nil,
+			"x-amz-storage-class":           nil,
+			"x-amz-version-id":              nil,
+			"x-amz-checksum-crc32":          nil,
+			"x-amz-checksum-crc32c":         nil,
+			"x-amz-checksum-crc64nvme":      nil,
+			"x-amz-checksum-sha1":           nil,
+			"x-amz-checksum-sha256":         nil,
+			"x-amz-checksum-sha512":         nil,
+			"x-amz-checksum-md5":            nil,
+			"x-amz-checksum-xxhash64":       nil,
+			"x-amz-checksum-xxhash3":        nil,
+			"x-amz-checksum-xxhash128":      nil,
+		}
+		for key, value := range override {
+			headers[key] = value
+		}
+		return headers
+	}
+
+	tests := []struct {
+		name     string
+		input    testInput
+		output   testOutput
+		noLookup bool
+	}{
+		{
+			name: "missing uploadId",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: map[string]string{"part": "", "partNumber": "abc"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetMissingQueryParamErr("uploadId"),
+			},
+		},
+		{
+			name: "missing partNumber",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: map[string]string{"part": "", "uploadId": uploadId},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetMissingQueryParamErr("partNumber"),
+			},
+		},
+		{
+			name: "part number is not a number",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", "abc"),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, "abc"),
+			},
+		},
+		{
+			name: "empty part number",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", ""),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, ""),
+			},
+		},
+		{
+			name: "part number below the range",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", "0"),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, "0"),
+			},
+		},
+		{
+			name: "part number above the range",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", "10001"),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, "10001"),
+			},
+		},
+		{
+			name: "part number overflowing int32",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", "4294967297"),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, "4294967297"),
+			},
+		},
+		{
+			name: "invalid part number comes before an unsupported header",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", "0"),
+				headers: map[string]string{"If-Match": "etag"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, "0"),
+			},
+		},
+		{
+			name: "unsupported precondition header",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"If-None-Match": "etag"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedHeaderErr("if-none-match", "etag"),
+			},
+		},
+		{
+			name: "unsupported encryption header",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"X-Amz-Server-Side-Encryption-Customer-Algorithm": "AES256"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedHeaderErr("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+			},
+		},
+		{
+			name: "unsupported header comes before an unsupported query parameter",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("versionId", "abc"),
+				headers: map[string]string{"If-Match": "etag"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedHeaderErr("if-match", "etag"),
+			},
+		},
+		{
+			name: "versionId query parameter",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("versionId", "abc"),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedQueryParamErr("versionId", "abc"),
+			},
+		},
+		{
+			name: "empty versionId query parameter",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("versionId", ""),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedQueryParamErr("versionId", ""),
+			},
+		},
+		{
+			name: "response override query parameter",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("response-content-type", "text/plain"),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedQueryParamErr("response-content-type", "text/plain"),
+			},
+		},
+		{
+			name: "unsupported query parameter comes before an invalid range",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("versionId", "abc"),
+				headers: map[string]string{"Range": "bytes=5-2"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedQueryParamErr("versionId", "abc"),
+			},
+		},
+		{
+			name: "invalid range",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"Range": "bytes=5-2"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgRange, "bytes=5-2"),
+			},
+		},
+		{
+			name: "invalid range comes before an invalid checksum mode",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"Range": "bytes=0-1,3-4", "X-Amz-Checksum-Mode": "foo"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgRange, "bytes=0-1,3-4"),
+			},
+		},
+		{
+			name: "invalid checksum mode",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"X-Amz-Checksum-Mode": "foo"},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgChecksumMode, "foo"),
+			},
+		},
+		{
+			name: "access denied without asking the backend",
+			input: testInput{
+				locals:  accessDeniedLocals,
+				queries: partQueries(),
+				beErr:   s3err.GetNoSuchPartUploadErr(uploadId),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetAPIError(s3err.ErrAccessDenied),
+			},
+			noLookup: true,
+		},
+		{
+			name: "no such upload",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				beErr:   s3err.GetNoSuchPartUploadErr(uploadId),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetNoSuchPartUploadErr(uploadId),
+			},
+		},
+		{
+			name: "missing part",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				beRes: &s3.GetPartOutput{
+					MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+				},
+				beErr: s3err.GetNoSuchPartErr(uploadId, 1),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetNoSuchPartErr(uploadId, 1),
+			},
+		},
+		{
+			name: "unsatisfiable range",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"Range": "bytes=100-"},
+				beRes: &s3.GetPartOutput{
+					MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+				},
+				beErr: s3err.GetInvalidRangeErr("bytes=100-", 11),
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidRangeErr("bytes=100-", 11),
+			},
+		},
+		{
+			name: "successful response",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries("partNumber", "+01"),
+				headers: map[string]string{"X-Amz-Checksum-Mode": "enabled"},
+				beRes: &s3.GetPartOutput{
+					AcceptRanges:          utils.GetStringPtr("bytes"),
+					ContentLength:         &cLength,
+					ETag:                  utils.GetStringPtr("ETag"),
+					MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+					StorageClass:          types.StorageClassStandard,
+					ChecksumCRC32:         utils.GetStringPtr("crc32"),
+					Body:                  io.NopCloser(strings.NewReader("hello world")),
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					Headers: partHeaders(map[string]*string{
+						"ETag":                          utils.GetStringPtr("ETag"),
+						"accept-ranges":                 utils.GetStringPtr("bytes"),
+						"Content-Length":                utils.GetStringPtr("11"),
+						"x-amz-multipart-upload-status": utils.GetStringPtr("IN_PROGRESS"),
+						"x-amz-storage-class":           utils.GetStringPtr("STANDARD"),
+						"x-amz-checksum-crc32":          utils.GetStringPtr("crc32"),
+					}),
+					MetaOpts: &MetaOptions{
+						BucketOwner:   "root",
+						Status:        http.StatusOK,
+						ContentLength: cLength,
+					},
+				},
+			},
+		},
+		{
+			name: "successful partial response",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: partQueries(),
+				headers: map[string]string{"Range": "bytes=2-4"},
+				beRes: &s3.GetPartOutput{
+					ContentRange:          utils.GetStringPtr("bytes 2-4/15"),
+					MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+					VersionId:             utils.GetStringPtr("01BX5ZZKBKACTAV9WEVGEMMVRZ"),
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					Headers: partHeaders(map[string]*string{
+						"Content-Range":                 utils.GetStringPtr("bytes 2-4/15"),
+						"x-amz-multipart-upload-status": utils.GetStringPtr("COMPLETED"),
+						"x-amz-version-id":              utils.GetStringPtr("01BX5ZZKBKACTAV9WEVGEMMVRZ"),
+					}),
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+						Status:      http.StatusPartialContent,
+					},
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			be := &BackendMock{
+				GetPartFunc: func(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error) {
+					assert.Equal(t, uploadId, *getPartInput.UploadId)
+					assert.Equal(t, int32(1), *getPartInput.PartNumber)
+					if rng, ok := tt.input.headers["Range"]; ok {
+						assert.Equal(t, rng, *getPartInput.Range)
+					} else {
+						assert.Nil(t, getPartInput.Range)
+					}
+					if tt.input.headers["X-Amz-Checksum-Mode"] != "" {
+						assert.Equal(t, types.ChecksumModeEnabled, getPartInput.ChecksumMode)
+					}
+
+					res, _ := tt.input.beRes.(*s3.GetPartOutput)
+					return res, tt.input.beErr
+				},
+				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
+					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
+				},
+			}
+
+			ctrl := S3ApiController{
+				be: be,
+			}
+
+			testController(
+				t,
+				ctrl.GetPart,
+				tt.output.response,
+				tt.output.err,
+				ctxInputs{
+					locals:  tt.input.locals,
+					headers: tt.input.headers,
+					queries: tt.input.queries,
+				})
+			if tt.noLookup {
+				assert.Empty(t, be.GetPartCalls())
+			}
+		})
+	}
+}
+
+func TestS3ApiController_GetPart_policy(t *testing.T) {
+	uploadId := "3c4d1b1e-5c5b-4d6f-9f55-0d3a2b1c4e5f"
+	versionId := ulid.Make().String()
+	readAndIncomplete := `["s3:GetObject","s3:GetObjectVersion","s3:GetIncompleteUpload"]`
+	noSuchUpload := s3err.GetNoSuchPartUploadErr(uploadId)
+	noSuchPart := s3err.GetNoSuchPartErr(uploadId, 1)
+	tests := []struct {
+		name      string
+		actions   string
+		deny      string
+		status    types.MultipartUploadStatus
+		versionId string
+		// the error the backend answers with
+		beErr error
+		// not denied: the part is read, or beErr reaches the caller
+		allowed bool
+		// denied before the backend is asked
+		gated bool
+	}{
+		{name: "in progress: s3:GetObject alone", actions: `"s3:GetObject"`, status: types.MultipartUploadStatusInProgress},
+		{name: "in progress: s3:GetIncompleteUpload alone", actions: `"s3:GetIncompleteUpload"`, status: types.MultipartUploadStatusInProgress, gated: true},
+		{name: "in progress: s3:GetObject and s3:ListMultipartUploadParts", actions: `["s3:GetObject","s3:ListMultipartUploadParts"]`, status: types.MultipartUploadStatusInProgress},
+		{name: "in progress: s3:GetObject and s3:GetIncompleteUpload", actions: `["s3:GetObject","s3:GetIncompleteUpload"]`, status: types.MultipartUploadStatusInProgress, allowed: true},
+		{name: "in progress with a version: s3:GetObject and s3:GetIncompleteUpload", actions: `["s3:GetObject","s3:GetIncompleteUpload"]`, status: types.MultipartUploadStatusInProgress, versionId: versionId},
+		{name: "in progress with a version: s3:GetObjectVersion and s3:GetIncompleteUpload", actions: `["s3:GetObjectVersion","s3:GetIncompleteUpload"]`, status: types.MultipartUploadStatusInProgress, versionId: versionId, allowed: true},
+		{name: "in progress: s3:GetIncompleteUpload denied", actions: readAndIncomplete, deny: `"s3:GetIncompleteUpload"`, status: types.MultipartUploadStatusInProgress},
+		{name: "unknown status: s3:GetObject alone", actions: `"s3:GetObject"`},
+		{name: "unknown status: s3:GetObject and s3:GetIncompleteUpload", actions: `["s3:GetObject","s3:GetIncompleteUpload"]`, allowed: true},
+		{name: "completed: s3:GetIncompleteUpload alone", actions: `"s3:GetIncompleteUpload"`, status: types.MultipartUploadStatusCompleted, gated: true},
+		{name: "completed: s3:GetObjectVersion alone", actions: `"s3:GetObjectVersion"`, status: types.MultipartUploadStatusCompleted},
+		{name: "completed: s3:GetObject alone", actions: `"s3:GetObject"`, status: types.MultipartUploadStatusCompleted, allowed: true},
+		{name: "completed: s3:GetIncompleteUpload denied", actions: readAndIncomplete, deny: `"s3:GetIncompleteUpload"`, status: types.MultipartUploadStatusCompleted, allowed: true},
+		{name: "completed: s3:GetObject denied", actions: readAndIncomplete, deny: `"s3:GetObject"`, status: types.MultipartUploadStatusCompleted},
+		{name: "completed: both read actions denied", actions: readAndIncomplete, deny: `["s3:GetObject","s3:GetObjectVersion"]`, status: types.MultipartUploadStatusCompleted, gated: true},
+		{name: "completed null version: s3:GetObject alone", actions: `"s3:GetObject"`, status: types.MultipartUploadStatusCompleted, versionId: "null", allowed: true},
+		{name: "completed null version: s3:GetObjectVersion alone", actions: `"s3:GetObjectVersion"`, status: types.MultipartUploadStatusCompleted, versionId: "null"},
+		{name: "completed with a version: s3:GetObject alone", actions: `"s3:GetObject"`, status: types.MultipartUploadStatusCompleted, versionId: versionId},
+		{name: "completed with a version: s3:GetObjectVersion alone", actions: `"s3:GetObjectVersion"`, status: types.MultipartUploadStatusCompleted, versionId: versionId, allowed: true},
+		{name: "completed with a version: s3:GetObject denied", actions: readAndIncomplete, deny: `"s3:GetObject"`, status: types.MultipartUploadStatusCompleted, versionId: versionId, allowed: true},
+		{name: "no such upload: no read action", actions: `"s3:GetIncompleteUpload"`, beErr: noSuchUpload, gated: true},
+		{name: "no such upload: s3:GetObject alone", actions: `"s3:GetObject"`, beErr: noSuchUpload, allowed: true},
+		{name: "no such upload: s3:GetObjectVersion alone", actions: `"s3:GetObjectVersion"`, beErr: noSuchUpload, allowed: true},
+		{name: "missing part: s3:GetObject alone", actions: `"s3:GetObject"`, status: types.MultipartUploadStatusInProgress, beErr: noSuchPart},
+		{name: "missing part: s3:GetObject and s3:GetIncompleteUpload", actions: `["s3:GetObject","s3:GetIncompleteUpload"]`, status: types.MultipartUploadStatusInProgress, beErr: noSuchPart, allowed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := fmt.Sprintf(`{"Effect":"Allow","Principal":{"AWS":"user"},"Action":%s,"Resource":"arn:aws:s3:::bucket/object"}`, tt.actions)
+			if tt.deny != "" {
+				policy += fmt.Sprintf(`,{"Effect":"Deny","Principal":{"AWS":"user"},"Action":%s,"Resource":"arn:aws:s3:::bucket/object"}`, tt.deny)
+			}
+			policy = fmt.Sprintf(`{"Statement":[%s]}`, policy)
+
+			body := &closeTracker{Reader: strings.NewReader("")}
+			be := &BackendMock{
+				GetPartFunc: func(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error) {
+					if errors.Is(tt.beErr, noSuchUpload) {
+						return nil, tt.beErr
+					}
+					return &s3.GetPartOutput{
+						MultipartUploadStatus: tt.status,
+						VersionId:             utils.GetStringPtr(tt.versionId),
+						Body:                  body,
+					}, tt.beErr
+				},
+				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
+					return []byte(policy), nil
+				},
+				NormalizeObjectKeyFunc: func(bucket, object string) string {
+					return object
+				},
+			}
+
+			ctrl := S3ApiController{
+				be: be,
+			}
+
+			app := fiber.New()
+			app.Get("/:bucket/*", func(ctx fiber.Ctx) error {
+				for key, local := range accessDeniedLocals {
+					key.Set(ctx, local)
+				}
+
+				res, err := ctrl.GetPart(ctx)
+				assert.Len(t, be.GetBucketPolicyCalls(), 1, "the actions are evaluated in one go")
+				if tt.gated {
+					assert.Empty(t, be.GetPartCalls(), "the backend was asked about a part the caller can't read")
+				} else {
+					assert.Len(t, be.GetPartCalls(), 1)
+				}
+
+				switch {
+				case tt.allowed && tt.beErr != nil:
+					assert.EqualValues(t, tt.beErr, err)
+				case tt.allowed:
+					assert.NoError(t, err)
+					assert.Equal(t, http.StatusOK, res.MetaOpts.Status)
+				default:
+					var apiErr s3err.APIError
+					if assert.ErrorAs(t, err, &apiErr) {
+						assert.Equal(t, "AccessDenied", apiErr.Code)
+						assert.Equal(t, http.StatusForbidden, apiErr.HTTPStatusCode)
+					}
+					assert.Equal(t, &Response{MetaOpts: &MetaOptions{BucketOwner: "root"}}, res)
+					// a denied part is never sent, so its file is released here
+					if !tt.gated && !errors.Is(tt.beErr, noSuchUpload) {
+						assert.True(t, body.closed, "the body of a denied part was left open")
+					}
+				}
+				return nil
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/bucket/object?part&partNumber=1&uploadId="+uploadId, nil)
+			_, err := app.Test(req)
+			assert.NoError(t, err)
 		})
 	}
 }

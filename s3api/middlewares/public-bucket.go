@@ -118,6 +118,11 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 				}
 				actions = auth.ObjectUploadActions(tagging, string(objLock.LegalHoldStatus), string(objLock.ObjectLockMode), "")
 			}
+		case metrics.ActionGetPart:
+			// The actions a part is read with depend on its upload, which
+			// isn't looked up until the request is authorized: an anonymous
+			// request needs all of them.
+			actions = []auth.Action{auth.GetObjectAction, auth.GetObjectVersionAction, auth.GetIncompleteUploadAction}
 		}
 
 		err := auth.VerifyPublicAccess(ctx, be, actions, permission, bucket, object)

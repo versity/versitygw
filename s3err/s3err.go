@@ -107,6 +107,9 @@ const (
 	ErrNoSuchBucket
 	ErrNoSuchKey
 	ErrNoSuchUpload
+	ErrNoSuchPartUpload
+	ErrNoSuchPart
+	ErrGetPartNonConsecutiveParts
 	ErrInvalidBucketName
 	ErrInvalidDigest
 	ErrBadDigest
@@ -327,6 +330,21 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "NoSuchUpload",
 		Description:    "The specified multipart upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.",
 		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPartUpload: {
+		Code:           "NoSuchUpload",
+		Description:    "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or deleted.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPart: {
+		Code:           "NoSuchPart",
+		Description:    "The specified part does not exist.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrGetPartNonConsecutiveParts: {
+		Code:           "UnsupportedOperation",
+		Description:    "GetPart is not supported for this object because its multipart upload was completed with non-consecutive part numbers. Use GetObject instead.",
+		HTTPStatusCode: http.StatusMethodNotAllowed,
 	},
 	ErrInternalError: {
 		Code:           "InternalError",
@@ -968,6 +986,15 @@ func GetInvalidChecksumHeaderErr(header string) APIError {
 	}
 }
 
+// Returns the error for a request missing a required query parameter
+func GetMissingQueryParamErr(param string) APIError {
+	return APIError{
+		Code:           "InvalidRequest",
+		Description:    fmt.Sprintf("Missing required query parameter for this request: %v.", param),
+		HTTPStatusCode: http.StatusBadRequest,
+	}
+}
+
 func GetInvalidTrailingChecksumHeaderErr(header string) APIError {
 	return APIError{
 		Code:           "InvalidRequest",
@@ -1178,6 +1205,7 @@ const (
 	ResourceTypeService      ResourceType = "SERVICE"
 	ResourceTypeBucketPolicy ResourceType = "BUCKETPOLICY"
 	ResourceTypeUpload       ResourceType = "UPLOAD"
+	ResourceTypePart         ResourceType = "PART"
 	ResourceTypeTorrent      ResourceType = "TORRENT"
 	ResourceTypeDeleteMarker ResourceType = "DeleteMarker"
 )

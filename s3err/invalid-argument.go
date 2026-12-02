@@ -81,6 +81,8 @@ const (
 	InvalidArgBucketRegionEndpoint
 	InvalidArgEmptyETag
 	InvalidArgEncodingType
+	InvalidArgRange
+	InvalidArgChecksumMode
 )
 
 var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
@@ -109,7 +111,7 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 		ArgumentName: "x-amz-object-attributes",
 	},
 	InvalidArgPartNumber: {
-		Description:  "Part number must be an integer between 1 and 10000, inclusive.",
+		Description:  "Part number must be an integer between 1 and 10000, inclusive",
 		ArgumentName: "partNumber",
 	},
 	InvalidArgCompleteMpPartNumber: {
@@ -167,6 +169,14 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 	InvalidArgEncodingType: {
 		Description:  "Invalid Encoding Method specified in Request",
 		ArgumentName: "encoding-type",
+	},
+	InvalidArgRange: {
+		Description:  "The requested range is not valid.",
+		ArgumentName: "range",
+	},
+	InvalidArgChecksumMode: {
+		Description:  "Value for x-amz-checksum-mode is invalid.",
+		ArgumentName: "x-amz-checksum-mode",
 	},
 	InvalidArgCopySource: {
 		Description:  "You can only specify a copy source header for copy requests.",
@@ -386,6 +396,26 @@ func GetInvalidArgumentErr(code InvalidArgErrorCode, value string) InvalidArgume
 	err := invalidArgErrResponses[code]
 	err.ArgumentValue = value
 	return err
+}
+
+// GetUnsupportedHeaderErr is returned for a request header the action
+// doesn't take
+func GetUnsupportedHeaderErr(header, value string) InvalidArgumentError {
+	return InvalidArgumentError{
+		ArgumentName:  header,
+		ArgumentValue: value,
+		Description:   fmt.Sprintf("%s header is not supported for this operation.", header),
+	}
+}
+
+// GetUnsupportedQueryParamErr is returned for a query parameter the action
+// doesn't take
+func GetUnsupportedQueryParamErr(param, value string) InvalidArgumentError {
+	return InvalidArgumentError{
+		ArgumentName:  param,
+		ArgumentValue: value,
+		Description:   fmt.Sprintf("%s query parameter is not supported for this operation.", param),
+	}
 }
 
 func GetInvalidArgMaxLimiter(name, value string) InvalidArgumentError {
