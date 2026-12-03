@@ -131,6 +131,7 @@ const (
 	ErrMalformedXML
 	ErrMalformedCredentialDate
 	ErrExpiredPresignRequest
+	ErrPresignRequestNotYetValid
 	ErrSignatureDoesNotMatch
 	ErrContentSHA256Mismatch
 	ErrInvalidSHA256PayloadUsage
@@ -195,6 +196,7 @@ const (
 	ErrInvalidRedirectLocation
 	ErrBothReplaceKeyAndPrefix
 	ErrMaxMessageLengthExceeded
+	ErrRequestBodyTooLarge
 	ErrNotModified
 	ErrInvalidLocationConstraint
 	ErrMalformedTrailer
@@ -216,6 +218,7 @@ const (
 	ErrNoSpaceLeftOnDevice
 	ErrReservedObjectKey
 	ErrExcludedObjectKey
+	ErrOutsideSymlinkObjectKey
 
 	// Admin api errors
 	ErrAdminAccessDenied
@@ -420,7 +423,12 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	},
 	ErrExpiredPresignRequest: {
 		Code:           "AccessDenied",
-		Description:    "Request has expired.",
+		Description:    "Request has expired",
+		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrPresignRequestNotYetValid: {
+		Code:           "AccessDenied",
+		Description:    "Request is not yet valid",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrInvalidAccessKeyID: {
@@ -743,6 +751,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Your request was too big.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
+	ErrRequestBodyTooLarge: {
+		Code:           "RequestBodyTooLarge",
+		Description:    "The request body was too large.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrNotModified: {
 		Code:           "NotModified",
 		Description:    "Not Modified",
@@ -839,6 +852,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "ReservedObjectKey",
 		Description:    "Object keys in a directory excluded from object listings are reserved.",
 		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrOutsideSymlinkObjectKey: {
+		Code:           "AccessDenied",
+		Description:    "The object key resolves through a symbolic link that leads outside of the bucket.",
+		HTTPStatusCode: http.StatusForbidden,
 	},
 
 	// Admin api errors
@@ -1149,6 +1167,7 @@ const (
 	ResourceTypeBucketPolicy ResourceType = "BUCKETPOLICY"
 	ResourceTypeUpload       ResourceType = "UPLOAD"
 	ResourceTypeTorrent      ResourceType = "TORRENT"
+	ResourceTypeDeleteMarker ResourceType = "DeleteMarker"
 )
 
 func ObjectDeleteError(key, versionId *string, err error) types.Error {
