@@ -263,25 +263,87 @@ func PostObject_signature_mismatch(s *S3Conf) error {
 	})
 }
 
+// PostObject_expired_due_to_date covers how old a form's x-amz-date may be.
+// As in S3, a form signed up to 7 days ago is accepted and one signed
+// earlier is refused as expired. S3 checks the date only once the signature
+// checks out, so a form that old with a bad signature gets
+// SignatureDoesNotMatch instead.
 func PostObject_expired_due_to_date(s *S3Conf) error {
 	testName := "PostObject_expired_due_to_date"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
-		// any x-amz-date older than 1 hour are considered as invalid
-		// and an expired policy is returned
-		expiredDate := time.Now().UTC().Add(-1 * time.Hour).Add(-1 * time.Minute)
+		const week = 7 * 24 * time.Hour
+		for _, tc := range []struct {
+			name    string
+			age     time.Duration
+			expired bool
+		}{
+			{"signed two hours ago", 2 * time.Hour, false},
+			{"signed just under 7 days ago", week - time.Minute, false},
+			{"signed over 7 days ago", week + time.Minute, true},
+		} {
+			resp, err := sendPostObject(PostRequestConfig{
+				bucket:      bucket,
+				key:         "test-object",
+				s3Conf:      s,
+				fileContent: []byte("data"),
+				date:        time.Now().UTC().Add(-tc.age),
+			})
+			if err != nil {
+				return err
+			}
+			if tc.expired {
+				err = checkHTTPResponseApiErr(resp, s3err.InvalidPolicyDocument.PolicyExpired())
+			} else {
+				err = checkPostObjectSuccess(resp)
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
 
-		resp, err := sendPostObject(PostRequestConfig{
+		const signature = "incorrect_signature"
+		req, fields, err := newPostObjectRequest(PostRequestConfig{
 			bucket:      bucket,
 			key:         "test-object",
 			s3Conf:      s,
 			fileContent: []byte("data"),
-			date:        expiredDate,
+			date:        time.Now().UTC().Add(-week - time.Minute),
+			extraFields: map[string]string{
+				"x-amz-signature": signature,
+			},
 		})
 		if err != nil {
 			return err
 		}
-
-		return checkHTTPResponseApiErr(resp, s3err.InvalidPolicyDocument.PolicyExpired())
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		// A POST form signs its policy, not a canonical request, so the
+		// error has none for checkHTTPResponseApiErr to find.
+		expected := s3err.GetSignatureDoesNotMatchErr(s.awsID, fields["policy"], signature, hexBytes(fields["policy"]), "", "")
+		if resp.StatusCode != expected.HTTPStatusCode {
+			return fmt.Errorf("signed over 7 days ago with a bad signature: expected response status code to be %v, instead got %v: %s",
+				expected.HTTPStatusCode, resp.StatusCode, body)
+		}
+		var errResp APIErrorResponse
+		if err := xml.Unmarshal(body, &errResp); err != nil {
+			return err
+		}
+		if err := compareS3ApiErrFields(
+			compareErrField("Code", expected.Code, errResp.Code),
+			compareErrField("AWSAccessKeyId", expected.AWSAccessKeyId, errResp.AWSAccessKeyId),
+			compareErrField("StringToSign", expected.StringToSign, errResp.StringToSign),
+			compareErrField("SignatureProvided", expected.SignatureProvided, errResp.SignatureProvided),
+		); err != nil {
+			return fmt.Errorf("signed over 7 days ago with a bad signature: %w", err)
+		}
+		return nil
 	})
 }
 

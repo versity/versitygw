@@ -24,6 +24,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -77,6 +78,10 @@ type Posix struct {
 	// bucketlinks is a flag to enable symlinks to directories at the top
 	// level gateway directory to be treated as buckets the same as directories
 	bucketlinks bool
+
+	// outsideLinks follows the symlinks in a bucket that lead outside of the
+	// bucket directory, instead of rejecting the object keys through them
+	outsideLinks bool
 
 	// bucket versioning directory path
 	versioningDir string
@@ -252,6 +257,18 @@ type PosixOpts struct {
 	ChownGID bool
 	// BucketLinks enables symlinks to directories to be treated as buckets
 	BucketLinks bool
+	// AllowOutsideSymlinks follows the symlinks in a bucket wherever they
+	// lead. By default a symlink is followed only while it stays in its
+	// bucket directory, with BucketLinks the directory the bucket links to:
+	// an object key that resolves through a symlink with an absolute target,
+	// one that climbs out of the bucket with "..", or a symlink loop is
+	// rejected with AccessDenied, and the listings leave these symlinks out.
+	// The gateway doesn't create symlinks, so this only matters when the
+	// root directory is also written to outside of the gateway. Whoever can
+	// create a symlink there can, with this option, read, replace and delete
+	// through the gateway any file the gateway process can, in another
+	// bucket or anywhere else on the host.
+	AllowOutsideSymlinks bool
 	// AbsolutePaths makes the backend address every bucket and object by an
 	// absolute path under the root directory instead of changing the
 	// process working directory to the root and using relative paths. Use it
@@ -318,7 +335,10 @@ type PosixOpts struct {
 	ForceNoObjLockFile bool
 	// ObjectLockMode selects flock, fcntl, local, or none for conditional object
 	// publishes. An empty value defaults to flock. Local locking is only atomic
-	// within a single gateway process; none rejects conditional writes.
+	// within a single gateway process; none rejects conditional writes. With
+	// sidecar metadata and more than one gateway sharing the filesystem, the
+	// lock keeps an object's data and metadata in step: use flock or fcntl on
+	// a filesystem whose locks exclude across nodes.
 	ObjectLockMode ObjectLockMode
 	// EnableODirect enables best-effort O_DIRECT for object data reads/writes.
 	// Disabled by default.
@@ -411,10 +431,6 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		return nil, fmt.Errorf("get absolute path of %v: %w", rootdir, err)
 	}
 
-	if opts.SideCarDir != "" && strings.HasPrefix(opts.SideCarDir, rootdir) {
-		return nil, fmt.Errorf("sidecar directory cannot be inside the gateway root directory")
-	}
-
 	// A storer that keeps metadata on the object files (xattr) resolves
 	// bucket names the same way this backend does: relative to the working
 	// directory by default, under the absolute root with AbsolutePaths.
@@ -438,20 +454,20 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	}
 
 	var versioningdirAbs string
-	// Ensure the versioning directory isn't within the root directory
+	// Ensure the versioning directory is neither the root directory, inside it, nor contains it
 	if opts.VersioningDir != "" {
 		versioningdirAbs, err = validateSubDir(rootdirAbs, opts.VersioningDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid versioning directory: %w", err)
 		}
 	}
 
 	var sidecardirAbs string
-	// Ensure the sidecar directory isn't within the root directory
+	// Ensure the sidecar directory is neither the root directory, inside it, nor contains it
 	if opts.SideCarDir != "" {
 		sidecardirAbs, err = validateSubDir(rootdirAbs, opts.SideCarDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid sidecar directory: %w", err)
 		}
 	}
 
@@ -478,6 +494,14 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 
 	if sidecardirAbs != "" {
 		fmt.Println("Using sidecar directory for metadata:", sidecardirAbs)
+		// Sidecar metadata is stored at the object path before the object's
+		// data is published, so only the publish lock keeps an object's
+		// data and metadata in step.
+		if objectLockMode == ObjectLockModeLocal || objectLockMode == ObjectLockModeNone {
+			fmt.Printf("Warning: --sidecar with --object-lock-mode %v only serializes object publishes within this gateway: "+
+				"gateways sharing the filesystem can leave an object's data and metadata out of step, "+
+				"use flock or fcntl on a filesystem whose locks exclude across nodes\n", objectLockMode)
+		}
 	}
 
 	// A gateway that is not root can only chown a file to an account whose
@@ -521,6 +545,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		chownuid:             opts.ChownUID,
 		chowngid:             opts.ChownGID,
 		bucketlinks:          opts.BucketLinks,
+		outsideLinks:         opts.AllowOutsideSymlinks,
 		versioningDir:        versioningdirAbs,
 		newDirPerm:           newDirPerm,
 		newFilePerm:          newFilePerm,
@@ -623,11 +648,6 @@ func validateSubDir(root, dir string) (string, error) {
 			dir, err)
 	}
 
-	if isDirBelowRoot(root, absDir) {
-		return "", fmt.Errorf("the root directory %v contains the directory %v",
-			root, dir)
-	}
-
 	vDir, err := os.Stat(absDir)
 	if err != nil {
 		return "", fmt.Errorf("stat %q: %w", absDir, err)
@@ -637,25 +657,60 @@ func validateSubDir(root, dir string) (string, error) {
 		return "", fmt.Errorf("path %q is not a directory", absDir)
 	}
 
+	if err := CheckDirsNotNested(root, absDir); err != nil {
+		return "", err
+	}
+
 	return absDir, nil
 }
 
-func isDirBelowRoot(root, dir string) bool {
-	// Ensure the paths ends with a separator
-	if !strings.HasSuffix(root, string(filepath.Separator)) {
-		root += string(filepath.Separator)
+// ErrDirsNested is returned when the gateway root directory and an auxiliary
+// directory (sidecar or versioning) are the same, or one is inside the other.
+var ErrDirsNested = errors.New("must not be the same as, inside, or contain the root directory")
+
+// CheckDirsNotNested returns an error wrapping ErrDirsNested if root and dir
+// are equal or one contains the other. Both must exist, because symlinks are
+// resolved first so that a symlinked path segment cannot hide the nesting.
+func CheckDirsNotNested(root, dir string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("get absolute path of %v: %w", root, err)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("get absolute path of %v: %w", dir, err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return fmt.Errorf("resolve root directory %q: %w", absRoot, err)
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", absDir, err)
 	}
 
-	if !strings.HasSuffix(dir, string(filepath.Separator)) {
-		dir += string(filepath.Separator)
+	if isWithin(realDir, realRoot) || isWithin(realRoot, realDir) {
+		return fmt.Errorf("%v %w %v", dir, ErrDirsNested, root)
 	}
+	return nil
+}
 
-	// Ensure the root directory doesn't contain the directory
-	if strings.HasPrefix(dir, root) {
-		return true
+// isWithin reports whether child is parent or below it. Directories are compared
+// by file identity rather than by name, so that a different spelling of the same
+// directory (case-insensitive filesystem, bind mount) is still detected.
+func isWithin(child, parent string) bool {
+	pfi, err := os.Stat(parent)
+	if err != nil {
+		return false
 	}
-
-	return false
+	for d := child; ; d = filepath.Dir(d) {
+		if fi, err := os.Stat(d); err == nil && os.SameFile(fi, pfi) {
+			return true
+		}
+		if filepath.Dir(d) == d {
+			return false
+		}
+	}
 }
 
 func (p *Posix) Shutdown() {
@@ -718,8 +773,9 @@ func (p *Posix) validateVersionId(versionId string) error {
 }
 
 // ValidateObjectKey returns ReservedObjectKey if key can't name an object of
-// bucket. Backends built on Posix that add their own object entry points must
-// check keys with it before resolving them to paths.
+// bucket, and AccessDenied if it resolves through a symlink that leads
+// outside of bucket. Backends built on Posix that add their own object entry
+// points must check keys with it before resolving them to paths.
 func (p *Posix) ValidateObjectKey(bucket, key string) error {
 	return p.validateObjectName(bucket, p.encodeKey(key))
 }
@@ -737,6 +793,11 @@ func (p *Posix) ValidateObjectKey(bucket, key string) error {
 // and on ZFS the .zfs directory would otherwise expose snapshot contents
 // under keys that bucket policies on the live keys don't cover. A file with
 // an excluded name is still a valid object, as the listings report it.
+//
+// It returns AccessDenied if the path resolves through a symlink that leads
+// outside of the bucket directory, unless PosixOpts.AllowOutsideSymlinks is
+// set. The file the key names is then not in the bucket: it may belong to
+// another bucket, or be any file on the host the gateway process can open.
 func (p *Posix) validateObjectName(bucket, object string) error {
 	rel, err := filepath.Rel(p.BucketPath(bucket), p.ObjectPath(bucket, object))
 	if err != nil {
@@ -749,6 +810,9 @@ func (p *Posix) validateObjectName(bucket, object string) error {
 	}
 	if p.inExcludedDir(rel, strings.HasSuffix(object, "/")) {
 		return s3err.GetAPIError(s3err.ErrExcludedObjectKey)
+	}
+	if !p.resolvesInBucket(bucket, rel) {
+		return s3err.GetAPIError(s3err.ErrOutsideSymlinkObjectKey)
 	}
 	return nil
 }
@@ -1505,15 +1569,6 @@ func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 	return nil
 }
 
-func isRemovableAttr(attr string) bool {
-	switch attr {
-	case objectLegalHoldKey, objectRetentionKey:
-		return true
-	default:
-		return false
-	}
-}
-
 // dirObjectAttrs are the attributes that make up the state of a directory
 // object. The directory is kept across versions and is also the parent of
 // other objects, so it may carry attributes that don't belong to the object:
@@ -1654,7 +1709,7 @@ func (p *Posix) clearDirObjectAttrs(bucket, key string) error {
 }
 
 // Creates a new copy(version) of an object in the versioning directory
-func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account, removeAttributes bool) (versionPath string, err error) {
+func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account) (versionPath string, err error) {
 	sf, err := os.Open(p.ObjectPath(bucket, key))
 	if err != nil {
 		return "", err
@@ -1733,14 +1788,6 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 		err = p.meta.StoreAttribute(f.File(), versionPath, "", attr, data)
 		if err != nil {
 			return versionPath, fmt.Errorf("store %v attribute: %w", attr, err)
-		}
-
-		// remove object lock attributes in delete marker
-		if removeAttributes && isRemovableAttr(attr) {
-			err := p.meta.DeleteAttribute(bucket, key, attr)
-			if err != nil {
-				return versionPath, fmt.Errorf("remove %s attribute: %w", attr, err)
-			}
 		}
 	}
 
@@ -2320,7 +2367,7 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 
 	// set object tagging
 	if tags != nil {
-		err := p.storeObjectTags(bucket, filepath.Join(objdir, uploadID), tags)
+		err := p.storeObjectTags(nil, bucket, filepath.Join(objdir, uploadID), tags)
 		if err != nil {
 			// cleanup object if returning error
 			_ = p.removeUpload(bucket, object, uploadID)
@@ -4715,7 +4762,8 @@ func (p *Posix) checkPutPreconditions(bucket, object string, ifMatch, ifNoneMatc
 	}
 
 	// A delete marker as the current version leaves the key without an
-	// object, although the entry keeps the etag of the version it hides.
+	// object, although the directory of a directory object's delete marker
+	// keeps the etag of the version it hides.
 	isDel, err := p.isObjDeleteMarker(bucket, object)
 	if isDel || errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
 		return backend.EvaluateObjectPutPreconditions("", ifMatch, ifNoneMatch, false)
@@ -4753,7 +4801,8 @@ func (p *Posix) checkDeletePreconditions(bucket, object string, conds backend.Ob
 		return fmt.Errorf("stat object: %w", err)
 	}
 
-	// a delete marker keeps the etag of the version it hides
+	// the directory of a directory object's delete marker keeps the etag
+	// of the version it hides
 	isDel, err := p.isObjDeleteMarker(bucket, object)
 	if err != nil {
 		return err
@@ -4804,7 +4853,7 @@ func (p *Posix) snapshotObjVersion(bucket, key string, vStatus types.BucketVersi
 		isVersionIdMissing = len(vIdBytes) == 0
 	}
 	if !isVersionIdMissing {
-		_, err := p.createObjVersion(bucket, key, d.Size(), acct, false)
+		_, err := p.createObjVersion(bucket, key, d.Size(), acct)
 		if err != nil {
 			return fmt.Errorf("create object version: %w", err)
 		}
@@ -4823,7 +4872,15 @@ func (p *Posix) PutObject(ctx context.Context, po s3response.PutObjectInput) (s3
 	return p.PutObjectWithPostFunc(ctx, po, func(*os.File) error { return nil })
 }
 
-func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObjectInput, postprocess func(f *os.File) error) (_ s3response.PutObjectOutput, err error) {
+func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObjectInput, postprocess func(f *os.File) error) (s3response.PutObjectOutput, error) {
+	return p.putObject(ctx, po, nil, postprocess)
+}
+
+// putObject is PutObjectWithPostFunc, with copiedTags, when not nil, used as
+// the object's tags instead of po.Tagging. CopyObject passes the source
+// object's stored tags this way, so they are not validated again as if a
+// client had sent them.
+func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, copiedTags map[string]string, postprocess func(f *os.File) error) (_ s3response.PutObjectOutput, err error) {
 	defer backend.MapPermissionErr(&err)
 
 	if backend.HasSSEC(po.SSECustomerAlgorithm, po.SSECustomerKey, po.SSECustomerKeyMD5) {
@@ -4852,9 +4909,12 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 		return s3response.PutObjectOutput{}, err
 	}
 
-	tags, err := backend.ParseObjectTags(getString(po.Tagging))
-	if err != nil {
-		return s3response.PutObjectOutput{}, err
+	tags := copiedTags
+	if tags == nil {
+		tags, err = backend.ParseObjectTags(getString(po.Tagging))
+		if err != nil {
+			return s3response.PutObjectOutput{}, err
+		}
 	}
 
 	name := p.ObjectPath(*po.Bucket, object)
@@ -5065,6 +5125,12 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 
 		err = p.putObjectLockSettings(ctx, po)
 		if err != nil {
+			return s3response.PutObjectOutput{}, err
+		}
+
+		// A directory object has no staged file to carry these attributes
+		// before it is visible, so flush them here.
+		if err := p.syncObjectMeta(*po.Bucket, object); err != nil {
 			return s3response.PutObjectOutput{}, err
 		}
 
@@ -5323,28 +5389,19 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 		versionID = ""
 	}
 
+	// Tags and Object Lock settings go on the staged file, so that the object
+	// is published with them: stored by path after the link, a GET could see
+	// the new object without them, or a competing PUT's object could get
+	// them. A failure here publishes nothing, and link flushes the file, and
+	// with it these attributes.
+	err = p.storeStagedPutAttrs(f.File(), po, object, tags)
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
+	}
+
 	err = f.link()
 	if err != nil {
 		return s3response.PutObjectOutput{}, publishErr(name, err)
-	}
-
-	// Set object tagging
-	if tags != nil {
-		err := p.PutObjectTagging(withCtxNoSlot(ctx), *po.Bucket, *po.Key, "", tags)
-		if errors.Is(err, fs.ErrNotExist) {
-			return s3response.PutObjectOutput{
-				ETag:      etag,
-				VersionID: versionID,
-			}, nil
-		}
-		if err != nil {
-			return s3response.PutObjectOutput{}, err
-		}
-	}
-
-	err = p.putObjectLockSettings(ctx, po)
-	if err != nil {
-		return s3response.PutObjectOutput{}, err
 	}
 
 	return s3response.PutObjectOutput{
@@ -5391,12 +5448,78 @@ func publishErr(name string, err error) error {
 	return fmt.Errorf("link object in namespace: %w", err)
 }
 
+// objectLockSettings resolves the legal hold and retention a put asks for. A
+// put without Object Lock parameters of its own gets the retention of the
+// bucket's default rule. The retention is nil if there is none.
+func (p *Posix) objectLockSettings(po s3response.PutObjectInput) (legalHold bool, retention []byte, err error) {
+	legalHold = po.ObjectLockLegalHoldStatus == types.ObjectLockLegalHoldStatusOn
+	switch {
+	case po.ObjectLockMode != "":
+		retention, err = json.Marshal(types.ObjectLockRetention{
+			Mode:            types.ObjectLockRetentionMode(po.ObjectLockMode),
+			RetainUntilDate: po.ObjectLockRetainUntilDate,
+		})
+		if err != nil {
+			return false, nil, fmt.Errorf("parse object lock retention: %w", err)
+		}
+	case po.ObjectLockLegalHoldStatus == "":
+		retention, err = p.bucketDefaultRetention(*po.Bucket)
+		if err != nil {
+			return false, nil, err
+		}
+	}
+	return legalHold, retention, nil
+}
+
+// storeStagedPutAttrs stores the tags, legal hold and retention of a put on
+// the staged file, before it is published. It resolves the Object Lock
+// settings as putObjectLockSettings does for an object already in place, and
+// checks them before anything is stored, so a rejected put stores nothing.
+func (p *Posix) storeStagedPutAttrs(f *os.File, po s3response.PutObjectInput, object string, tags map[string]string) error {
+	legalHold, retention, err := p.objectLockSettings(po)
+	if err != nil {
+		return err
+	}
+	if legalHold || retention != nil {
+		err = p.isBucketObjectLockEnabled(*po.Bucket)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
+			return s3err.GetAPIError(s3err.ErrMissingObjectLockConfigurationNoSpaces)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	if tags != nil {
+		err = p.storeObjectTags(f, *po.Bucket, object, tags)
+		if err != nil {
+			return fmt.Errorf("set tags: %w", err)
+		}
+	}
+	if legalHold {
+		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectLegalHoldKey, []byte{1})
+		if err != nil {
+			return fmt.Errorf("set object legal hold: %w", err)
+		}
+	}
+	if retention != nil {
+		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectRetentionKey, retention)
+		if err != nil {
+			return fmt.Errorf("set object lock config: %w", err)
+		}
+	}
+	return nil
+}
+
 // putObjectLockSettings sets the legal hold and retention requested with
-// the put on the object that was just published. A put without Object Lock
-// parameters of its own gets the retention of the bucket's default rule.
+// the put on the object that was just published.
 func (p *Posix) putObjectLockSettings(ctx context.Context, po s3response.PutObjectInput) error {
-	// Set object legal hold
-	if po.ObjectLockLegalHoldStatus == types.ObjectLockLegalHoldStatusOn {
+	legalHold, retention, err := p.objectLockSettings(po)
+	if err != nil {
+		return err
+	}
+
+	if legalHold {
 		err := p.PutObjectLegalHold(withCtxNoSlot(ctx), *po.Bucket, *po.Key, "", true)
 		if err != nil {
 			if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
@@ -5406,24 +5529,6 @@ func (p *Posix) putObjectLockSettings(ctx context.Context, po s3response.PutObje
 		}
 	}
 
-	// Set object retention
-	var retention []byte
-	var err error
-	switch {
-	case po.ObjectLockMode != "":
-		retention, err = json.Marshal(types.ObjectLockRetention{
-			Mode:            types.ObjectLockRetentionMode(po.ObjectLockMode),
-			RetainUntilDate: po.ObjectLockRetainUntilDate,
-		})
-		if err != nil {
-			return fmt.Errorf("parse object lock retention: %w", err)
-		}
-	case po.ObjectLockLegalHoldStatus == "":
-		retention, err = p.bucketDefaultRetention(*po.Bucket)
-		if err != nil {
-			return err
-		}
-	}
 	if retention == nil {
 		return nil
 	}
@@ -5502,7 +5607,15 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 	if p.versioningEnabled() && vStatus != "" {
 		if getString(input.VersionId) == "" {
-			err := p.checkDeletePreconditions(bucket, object, conds)
+			// the delete marker replaces the current version at the object
+			// path: serialize with competing writers to the same key
+			unlock, err := p.lockObjectPublish(ctx, bucket, object)
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
+
+			err = p.checkDeletePreconditions(bucket, object, conds)
 			if err != nil {
 				return nil, err
 			}
@@ -5544,40 +5657,40 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				vId = []byte(nullVersionId)
 			}
 
-			// Creates a new object version in the versioning directory
+			// Creates a new object version in the versioning directory. The
+			// version keeps its object lock settings until it's replaced by
+			// the delete marker, which has none.
 			if p.isBucketVersioningEnabled(vStatus) || string(vId) != nullVersionId {
-				_, err = p.createObjVersion(bucket, object, fi.Size(), acct, true)
+				_, err = p.createObjVersion(bucket, object, fi.Size(), acct)
 				if err != nil {
 					return nil, err
 				}
 			}
 
-			// Mark the object as a delete marker
-			err = p.meta.StoreAttribute(nil, bucket, object, deleteMarkerKey, []byte{})
-			if err != nil {
-				return nil, fmt.Errorf("set delete marker: %w", err)
-			}
-
 			versionId := nullVersionId
 			if p.isBucketVersioningEnabled(vStatus) {
-				// Generate & set a unique versionId for the delete marker
+				// Generate a unique versionId for the delete marker
 				versionId = ulid.Make().String()
-				err = p.meta.StoreAttribute(nil, bucket, object, versionIdKey, []byte(versionId))
-				if err != nil {
-					return nil, fmt.Errorf("set versionId: %w", err)
-				}
-			} else {
-				err = p.meta.DeleteAttribute(bucket, object, versionIdKey)
-				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-					return nil, fmt.Errorf("delete versionId: %w", err)
-				}
 			}
 
-			// The delete marker is last modified when it's created, not
-			// when the version it hides was. Setting the time needs the
-			// entry to be owned by the gateway, otherwise it's left as is.
-			now := time.Now()
-			_ = os.Chtimes(objpath, now, now)
+			if isDir {
+				err = p.markDeleteMarker(bucket, object, versionId)
+			} else {
+				err = p.publishDeleteMarker(bucket, object, versionId, acct)
+				if isErrNameTooLong(err) || isErrFileInUse(err) {
+					// The version's file can't be replaced on Linux when its
+					// name leaves no room for the temporary name an
+					// overwrite takes, or on Windows while it's open for
+					// reading. The file is made the delete marker then,
+					// which keeps the version's data.
+					log.Printf("WARNING: delete marker of %v/%v keeps the version's data, it can't replace the version's file: %v",
+						bucket, object, err)
+					err = p.markDeleteMarker(bucket, object, versionId)
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
 
 			return &s3.DeleteObjectOutput{
 				DeleteMarker: getBoolPtr(true),
@@ -5854,6 +5967,108 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 	p.removeParents(bucket, object)
 
 	return &s3.DeleteObjectOutput{}, nil
+}
+
+// publishDeleteMarker publishes the delete marker versionId of the file key
+// object in place of its current version, which the caller has archived if
+// it is kept. A delete marker holds no data: it is a new empty file, so the
+// space of the version it replaces is released, and reads of that version
+// already in progress finish with it, as they do when an object is
+// overwritten.
+func (p *Posix) publishDeleteMarker(bucket, object, versionId string, acct auth.Account) error {
+	f, err := p.openObjectTmpFile(bucket, object, 0, acct, skipFalloc, odirectNotAllowed)
+	if err != nil {
+		return fmt.Errorf("open tmp file: %w", err)
+	}
+	defer f.cleanup()
+
+	keep := []string{deleteMarkerKey}
+	if versionId != nullVersionId {
+		keep = append(keep, versionIdKey)
+	}
+
+	// path-based metadata still holds the attributes of the replaced
+	// version, which the delete marker doesn't have
+	err = p.meta.ReplaceObject(bucket, object, keep)
+	if err != nil {
+		return fmt.Errorf("remove replaced version attributes: %w", err)
+	}
+
+	// Path-based metadata is stored at the object path right away, while the
+	// file waits for its publish: the delete marker's attributes are stored
+	// right before it, so that they're out of step with the file at the
+	// path for as short a time as possible.
+	err = p.meta.StoreAttribute(f.File(), bucket, object, deleteMarkerKey, []byte{})
+	if err != nil {
+		return fmt.Errorf("set delete marker: %w", err)
+	}
+	if versionId != nullVersionId {
+		err = p.meta.StoreAttribute(f.File(), bucket, object, versionIdKey, []byte(versionId))
+		if err != nil {
+			return fmt.Errorf("set versionId: %w", err)
+		}
+	}
+
+	err = linkDeleteMarker(f)
+	if err != nil {
+		return fmt.Errorf("link delete marker: %w", err)
+	}
+
+	// A publish that the publish lock doesn't exclude, such as one of
+	// another gateway sharing the filesystem, can leave the delete
+	// marker's file at the object path with another object's attributes.
+	_, dmErr := p.meta.RetrieveAttribute(nil, bucket, object, deleteMarkerKey)
+	vId, vErr := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
+	if errors.Is(vErr, meta.ErrNoSuchKey) {
+		vId, vErr = []byte(nullVersionId), nil
+	}
+	if dmErr != nil || vErr != nil || string(vId) != versionId {
+		return fmt.Errorf("delete marker %v of %v/%v lost its attributes to a concurrent publish: delete marker: %v, versionId %q: %v",
+			versionId, bucket, object, dmErr, vId, vErr)
+	}
+	return nil
+}
+
+// linkDeleteMarker publishes the file of a delete marker, a variable so that
+// tests can make it fail
+var linkDeleteMarker = (*tmpfile).link
+
+// markDeleteMarker makes the entry at the path of object the delete marker
+// versionId in place, keeping what the entry holds: the directory of a
+// directory object, which is kept across versions and holds no data, or the
+// file of a version that couldn't be replaced with an empty one.
+func (p *Posix) markDeleteMarker(bucket, object, versionId string) error {
+	err := p.meta.StoreAttribute(nil, bucket, object, deleteMarkerKey, []byte{})
+	if err != nil {
+		return fmt.Errorf("set delete marker: %w", err)
+	}
+
+	if versionId != nullVersionId {
+		err = p.meta.StoreAttribute(nil, bucket, object, versionIdKey, []byte(versionId))
+		if err != nil {
+			return fmt.Errorf("set versionId: %w", err)
+		}
+	} else {
+		err = p.meta.DeleteAttribute(bucket, object, versionIdKey)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return fmt.Errorf("delete versionId: %w", err)
+		}
+	}
+
+	// a delete marker has no object lock settings
+	for _, attr := range []string{objectLegalHoldKey, objectRetentionKey} {
+		err = p.meta.DeleteAttribute(bucket, object, attr)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return fmt.Errorf("remove %v attribute: %w", attr, err)
+		}
+	}
+
+	// The delete marker is last modified when it's created, not when the
+	// version it hides was. Setting the time needs the entry to be owned
+	// by the gateway, otherwise it's left as is.
+	now := time.Now()
+	_ = os.Chtimes(p.ObjectPath(bucket, object), now, now)
+	return nil
 }
 
 // newestObjVersionId returns the id of the newest version, other than the
@@ -6142,7 +6357,7 @@ func (p *Posix) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput)
 // HeadObject have not read when they evaluate the preconditions: the tag
 // count, and with partNumber the parts count of a multipart object.
 func (p *Posix) notModifiedCounts(f *os.File, bucket, object, versionId string, partNumber *int32) (tagCount, partsCount *int32, err error) {
-	tags, err := p.getAttrTags(bucket, object, versionId)
+	tags, err := p.getAttrTags(f, bucket, object, versionId)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -6467,7 +6682,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 		objMeta := p.loadObjectMetaProperties(nil, bucket, object, &fid)
 
 		var tagCount *int32
-		tags, err := p.getAttrTags(bucket, object, requestedVersionId)
+		tags, err := p.getAttrTags(f, bucket, object, requestedVersionId)
 		if err != nil {
 			return nil, err
 		}
@@ -6591,7 +6806,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 	objMeta := p.loadObjectMetaProperties(f, bucket, object, &fi)
 
 	var tagCount *int32
-	tags, err := p.getAttrTags(bucket, object, requestedVersionId)
+	tags, err := p.getAttrTags(f, bucket, object, requestedVersionId)
 	if err != nil {
 		return nil, err
 	}
@@ -6899,7 +7114,7 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 	}
 
 	var tagCount *int32
-	tags, err := p.getAttrTags(bucket, object, versionId)
+	tags, err := p.getAttrTags(nil, bucket, object, versionId)
 	if err != nil {
 		return nil, err
 	}
@@ -7427,6 +7642,12 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		if err != nil {
 			return s3response.CopyObjectOutput{}, err
 		}
+
+		// The object is rewritten in place, so nothing flushes these
+		// attributes before it is acknowledged.
+		if err := p.syncObjectMeta(dstBucket, dstObject); err != nil {
+			return s3response.CopyObjectOutput{}, err
+		}
 	} else {
 		contentLength := srcSize
 
@@ -7472,7 +7693,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 
 		// load and pass the source object meta properties, if metadata directive is "COPY"
 		if input.MetadataDirective != types.MetadataDirectiveReplace {
-			metaProps := p.loadObjectMetaProperties(nil, srcBucket, srcObject, &fi)
+			metaProps := p.loadObjectMetaProperties(f, srcBucket, srcObject, &fi)
 			putObjectInput.ContentEncoding = metaProps.ContentEncoding
 			putObjectInput.ContentDisposition = metaProps.ContentDisposition
 			putObjectInput.ContentLanguage = metaProps.ContentLanguage
@@ -7487,30 +7708,25 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			putObjectInput.Tagging = input.Tagging
 		}
 
-		// read the source tagging before the destination is written, as a
-		// self copy replaces the source object's metadata
-		var srcTagging []byte
-		var hasSrcTagging bool
+		// read the tags of the opened source before the destination is
+		// written, as a self copy replaces the source object's metadata, and
+		// pass them to PutObject so the destination is published with them
+		var srcTags map[string]string
 		if input.TaggingDirective == types.TaggingDirectiveCopy {
-			tagging, err := p.meta.RetrieveAttribute(nil, srcBucket, srcObject, tagHdr)
+			tagging, err := p.meta.RetrieveAttribute(f, srcBucket, srcObject, tagHdr)
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 				return s3response.CopyObjectOutput{}, fmt.Errorf("get source object tagging: %w", err)
 			}
-			srcTagging, hasSrcTagging = tagging, err == nil
+			if err == nil {
+				if err := json.Unmarshal(tagging, &srcTags); err != nil {
+					return s3response.CopyObjectOutput{}, fmt.Errorf("unmarshal source object tagging: %w", err)
+				}
+			}
 		}
 
-		res, err := p.PutObject(withCtxNoSlot(ctx), putObjectInput)
+		res, err := p.putObject(ctx, putObjectInput, srcTags, func(*os.File) error { return nil })
 		if err != nil {
 			return s3response.CopyObjectOutput{}, err
-		}
-
-		// the source tagging is stored after the destination object creation,
-		// if tagging directive is "COPY"
-		if hasSrcTagging {
-			err := p.meta.StoreAttribute(nil, dstBucket, dstObject, tagHdr, srcTagging)
-			if err != nil {
-				return s3response.CopyObjectOutput{}, fmt.Errorf("set destination object tagging: %w", err)
-			}
 		}
 
 		etag = res.ETag
@@ -7930,7 +8146,7 @@ func (p *Posix) GetBucketTagging(ctx context.Context, bucket string) (map[string
 		return nil, err
 	}
 
-	tags, err := p.getAttrTags(bucket, "", "")
+	tags, err := p.getAttrTags(nil, bucket, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -7984,13 +8200,13 @@ func (p *Posix) GetObjectTagging(ctx context.Context, bucket, object, versionId 
 		return nil, err
 	}
 
-	return p.getAttrTags(bucket, object, versionId)
+	return p.getAttrTags(nil, bucket, object, versionId)
 }
 
-func (p *Posix) getAttrTags(bucket, object, versionId string) (map[string]string, error) {
+func (p *Posix) getAttrTags(f *os.File, bucket, object, versionId string) (map[string]string, error) {
 	tags := make(map[string]string)
-	b, err := p.meta.RetrieveAttribute(nil, bucket, object, tagHdr)
-	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+	b, err := p.meta.RetrieveAttribute(f, bucket, object, tagHdr)
+	if IsEntryGone(err) {
 		if versionId != "" {
 			return nil, s3err.GetNoSuchVersionErr(object, versionId)
 		}
@@ -8073,7 +8289,7 @@ func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId 
 		return nil
 	}
 
-	err = p.storeObjectTags(bucket, object, tags)
+	err = p.storeObjectTags(nil, bucket, object, tags)
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 		if versionId != "" {
 			return s3err.GetNoSuchVersionErr(object, versionId)
@@ -8087,14 +8303,15 @@ func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId 
 	return nil
 }
 
-// storeObjectTags stores tags as the tagging attribute of bucket/object
-func (p *Posix) storeObjectTags(bucket, object string, tags map[string]string) error {
+// storeObjectTags stores tags as the tagging attribute of bucket/object, on
+// f when it is not nil
+func (p *Posix) storeObjectTags(f *os.File, bucket, object string, tags map[string]string) error {
 	b, err := json.Marshal(tags)
 	if err != nil {
 		return fmt.Errorf("marshal tags: %w", err)
 	}
 
-	return p.meta.StoreAttribute(nil, bucket, object, tagHdr, b)
+	return p.meta.StoreAttribute(f, bucket, object, tagHdr, b)
 }
 
 func (p *Posix) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) error {

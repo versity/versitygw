@@ -83,6 +83,12 @@ move interfaces as well as support for tiered filesystems.`,
 				EnvVars:     []string{"VGW_BUCKET_LINKS"},
 				Destination: &bucketlinks,
 			},
+			&cli.BoolFlag{
+				Name:        "allow-outside-symlinks",
+				Usage:       "follow symlinks in a bucket that lead outside of the bucket directory, instead of rejecting the object keys through them (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
+				EnvVars:     []string{"VGW_ALLOW_OUTSIDE_SYMLINKS"},
+				Destination: &allowOutsideSymlinks,
+			},
 			&cli.StringFlag{
 				Name:        "versioning-dir",
 				Usage:       "the directory path to enable bucket versioning",
@@ -181,6 +187,7 @@ func runScoutfs(ctx *cli.Context) error {
 	opts.ChownUID = chownuid
 	opts.ChownGID = chowngid
 	opts.BucketLinks = bucketlinks
+	opts.AllowOutsideSymlinks = allowOutsideSymlinks
 	opts.DisableNoArchive = disableNoArchive
 	opts.VersioningDir = versioningDir
 	opts.ValidateBucketNames = DisableStrictBucketNames

@@ -16,9 +16,13 @@ package integration
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -354,6 +358,116 @@ func ListBucketsAccessible_prefix_scoped_grant(s *S3Conf) error {
 		_, err = userClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &teamFolder})
 		cancel()
 		return expectAccessDenied(err)
+	})
+}
+
+// ListBucketsAccessible_signature_scoped_grant covers policies conditioned
+// on how a request is signed. A caller may sign its ListObjects request
+// differently from its ListBuckets one, so however ListBuckets is signed,
+// an Allow limited to presigned URLs still shows a bucket and a Deny of
+// all but header-signed requests doesn't hide one.
+func ListBucketsAccessible_signature_scoped_grant(s *S3Conf) error {
+	testName := "ListBucketsAccessible_signature_scoped_grant"
+	return actionHandlerNoSetup(s, testName, func(s3client *s3.Client, _ string) (err error) {
+		buckets, cleanup, err := scopeBuckets(s, 2)
+		defer func() { err = errors.Join(err, cleanup()) }()
+		if err != nil {
+			return err
+		}
+		presignedOnly, headerOnly := buckets[0], buckets[1]
+
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		principal := fmt.Sprintf(`{"AWS": %s}`, quoted(testuser.access))
+
+		// The user may list the bucket with fresh presigned URLs only.
+		policy := fmt.Sprintf(`{"Statement": [{"Effect": "Allow", "Principal": %s, "Action": "s3:ListBucket", "Resource": %s,
+			"Condition": {"StringEquals": {"s3:authType": "REST-QUERY-STRING"}, "NumericLessThan": {"s3:signatureAge": "600000"}}}]}`,
+			principal, quotedBucketArn(presignedOnly))
+		if err := putBucketPolicy(s3client, presignedOnly, policy); err != nil {
+			return err
+		}
+		// The user may list the bucket with header-signed requests only.
+		policy = fmt.Sprintf(`{"Statement": [
+			{"Effect": "Allow", "Principal": %[1]s, "Action": "s3:ListBucket", "Resource": %[2]s},
+			{"Effect": "Deny", "Principal": "*", "Action": "s3:ListBucket", "Resource": %[2]s,
+			 "Condition": {"StringNotEquals": {"s3:authType": "REST-HEADER"}}}
+		]}`, principal, quotedBucketArn(headerOnly))
+		if err := putBucketPolicy(s3client, headerOnly, policy); err != nil {
+			return err
+		}
+
+		presignedGet := func(path string) (*http.Response, error) {
+			req, err := createPresignedReq(http.MethodGet, s.endpoint, path,
+				testuser.access, testuser.secret, s.awsRegion, time.Now(), nil)
+			if err != nil {
+				return nil, err
+			}
+			return s.httpClient.Do(req)
+		}
+
+		userClient := s.getUserClient(testuser)
+		if err := expectListed(userClient, testuser.access, buckets, buckets); err != nil {
+			return fmt.Errorf("header-signed ListBuckets: %w", err)
+		}
+
+		resp, err := presignedGet("")
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("presigned ListBuckets: expected the response status code to be %v, instead got %v: %s",
+				http.StatusOK, resp.StatusCode, body)
+		}
+		var listed struct {
+			Names []string `xml:"Buckets>Bucket>Name"`
+		}
+		if err := xml.Unmarshal(body, &listed); err != nil {
+			return fmt.Errorf("presigned ListBuckets: %w", err)
+		}
+		got := slices.DeleteFunc(listed.Names, func(name string) bool { return !slices.Contains(buckets, name) })
+		if !slices.Equal(got, buckets) {
+			return fmt.Errorf("presigned ListBuckets: expected the listed buckets to be %v, instead got %v", buckets, got)
+		}
+
+		// The grants work the way the listings assumed they do.
+		resp, err = presignedGet(presignedOnly)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("presigned ListObjects on %s: expected the response status code to be %v, instead got %v",
+				presignedOnly, http.StatusOK, resp.StatusCode)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = userClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &presignedOnly})
+		cancel()
+		if err := expectAccessDenied(err); err != nil {
+			return fmt.Errorf("header-signed ListObjects on %s: %w", presignedOnly, err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = userClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &headerOnly})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("header-signed ListObjects on %s: %w", headerOnly, err)
+		}
+		resp, err = presignedGet(headerOnly)
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, wantExplicitResourceDeny(testuser.access, "s3:ListBucket", bucketArn(headerOnly))); err != nil {
+			return fmt.Errorf("presigned ListObjects on %s: %w", headerOnly, err)
+		}
+		return nil
 	})
 }
 
