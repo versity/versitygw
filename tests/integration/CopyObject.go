@@ -1325,6 +1325,14 @@ func CopyObject_conditional_reads(s *S3Conf) error {
 	})
 }
 
+func CopyObject_conditional_reads_date_formats(s *S3Conf) error {
+	testName := "CopyObject_conditional_reads_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return testCopySourceDateFormats(s, s3client, bucket,
+			fmt.Sprintf("%s/dst-obj", bucket))
+	})
+}
+
 func CopyObject_conditional_writes(s *S3Conf) error {
 	testName := "CopyObject_conditional_writes"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

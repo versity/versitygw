@@ -707,3 +707,37 @@ func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
 		}
 	}
 }
+
+// A zero x-amz-if-match-size or a year-0001 x-amz-if-match-* date is a
+// condition the upstream fails unless the object matches it, so it is
+// forwarded like any other value.
+func TestDeleteObjectForwardsZeroPreconditions(t *testing.T) {
+	p, capture := newCaptureProxy(t)
+	capture.respStatus = http.StatusNoContent
+
+	_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket:                  aws.String("bucket"),
+		Key:                     aws.String("key"),
+		IfMatchLastModifiedTime: &time.Time{},
+		IfMatchSize:             aws.Int64(0),
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"Mon, 01 Jan 0001 00:00:00 GMT"},
+		capture.header.Values("X-Amz-If-Match-Last-Modified-Time"))
+	assert.Equal(t, []string{"0"}, capture.header.Values("X-Amz-If-Match-Size"))
+}
+
+func TestAbortMultipartUploadForwardsZeroInitiatedTime(t *testing.T) {
+	p, capture := newCaptureProxy(t)
+	capture.respStatus = http.StatusNoContent
+
+	err := p.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+		Bucket:               aws.String("bucket"),
+		Key:                  aws.String("key"),
+		UploadId:             aws.String("upload-id"),
+		IfMatchInitiatedTime: &time.Time{},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"Mon, 01 Jan 0001 00:00:00 GMT"},
+		capture.header.Values("X-Amz-If-Match-Initiated-Time"))
+}

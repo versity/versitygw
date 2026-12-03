@@ -15,11 +15,15 @@
 package utils
 
 import (
+	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/s3err"
+	"github.com/versity/versitygw/s3response"
 )
 
 // ConditionalHeaders holds the conditional header values
@@ -73,6 +77,18 @@ func ParsePreconditionMatchHeaders(ctx fiber.Ctx, opts ...preconditionOpt) (*str
 	return GetStringPtr(ifMatch), GetStringPtr(ifNoneMatch)
 }
 
+// httpDateLayouts are the date formats S3 parses in the If-Modified-Since and
+// If-Unmodified-Since headers: the three HTTP-date forms (IMF-fixdate,
+// RFC 850 and asctime) and the IMF-fixdate with a UTC zone or a numeric
+// offset. Any other value, an RFC 3339 date included, is ignored.
+var httpDateLayouts = []string{
+	"Mon, _2 Jan 2006 15:04:05 GMT",
+	"Mon, _2 Jan 2006 15:04:05 UTC",
+	"Mon, _2 Jan 2006 15:04:05 -0700",
+	"Monday, 02-Jan-06 15:04:05 GMT",
+	time.ANSIC,
+}
+
 // ParsePreconditionDateHeaders parses the "If-Modified-Since" and "If-Unmodified-Since"
 // headers from fiber context to *time.Time
 func ParsePreconditionDateHeaders(ctx fiber.Ctx, opts ...preconditionOpt) (*time.Time, *time.Time) {
@@ -88,36 +104,24 @@ func ParsePreconditionDateHeaders(ctx fiber.Ctx, opts ...preconditionOpt) (*time
 	ifModSince := ctx.Get(prefix + "If-Modified-Since")
 	ifUnmodSince := ctx.Get(prefix + "If-Unmodified-Since")
 
-	ifModSinceParsed := ParsePreconditionDateHeader(ifModSince)
-	ifUnmodSinceParsed := ParsePreconditionDateHeader(ifUnmodSince)
-
-	return ifModSinceParsed, ifUnmodSinceParsed
+	return parseHTTPDate(ifModSince), parseHTTPDate(ifUnmodSince)
 }
 
-// ParsePreconditionDateHeader tries to parse the given date string as
-// - RFC1123
-// - RFC3339
-// both are valid
-func ParsePreconditionDateHeader(date string) *time.Time {
+// parseHTTPDate parses an If-Modified-Since or If-Unmodified-Since date.
+// It returns nil for a value that isn't an HTTP-date, for a date before the
+// Unix epoch and for a date later than the current time, as S3 ignores all
+// three.
+func parseHTTPDate(date string) *time.Time {
 	if date == "" {
 		return nil
 	}
-	// try to parse as RFC1123
-	parsed, err := time.Parse(time.RFC1123, date)
-	if err == nil {
-		// ignore future dates
-		if parsed.After(time.Now()) {
-			return nil
+
+	for _, layout := range httpDateLayouts {
+		parsed, err := time.Parse(layout, date)
+		if err != nil {
+			continue
 		}
-
-		return &parsed
-	}
-
-	// try to parse as RFC3339
-	parsed, err = time.Parse(time.RFC3339, date)
-	if err == nil {
-		// ignore future dates
-		if parsed.After(time.Now()) {
+		if parsed.Before(time.Unix(0, 0)) || parsed.After(time.Now()) {
 			return nil
 		}
 
@@ -127,20 +131,47 @@ func ParsePreconditionDateHeader(date string) *time.Time {
 	return nil
 }
 
-// ParseIfMatchSize parses the 'x-amz-if-match-size' to *int64
-// if parsing fails, returns nil
-func ParseIfMatchSize(ctx fiber.Ctx) *int64 {
-	ifMatchSizeHdr := ctx.Get("x-amz-if-match-size")
-	if ifMatchSizeHdr == "" {
-		return nil
-	}
-	ifMatchSize, err := strconv.ParseInt(ifMatchSizeHdr, 10, 64)
-	if err != nil {
-		debuglogger.Logf("failed to parse 'x-amz-if-match-size': %s", ifMatchSizeHdr)
-		return nil
+// ParseIfMatchTimeHeader parses the x-amz-if-match-last-modified-time or
+// x-amz-if-match-initiated-time header. An absent header gives nil. A present
+// one, empty included, that isn't a date fails the request with Invalid
+// Date. A future date is kept: it can't match, so its precondition fails.
+func ParseIfMatchTimeHeader(ctx fiber.Ctx, header string) (*time.Time, error) {
+	values := ctx.Request().Header.PeekAll(header)
+	if len(values) == 0 {
+		return nil, nil
 	}
 
-	return &ifMatchSize
+	parsed, err := s3response.ParseIfMatchTime(string(values[0]))
+	if err != nil {
+		debuglogger.Logf("invalid %s: %q", header, values[0])
+		return nil, s3err.GetAPIError(s3err.ErrInvalidDate)
+	}
+
+	return &parsed, nil
+}
+
+// ParseIfMatchSize parses the x-amz-if-match-size header. An absent header
+// gives nil. A present one, empty included, that isn't an unsigned 64-bit
+// decimal, with one optional leading '+', fails the request with Invalid
+// Size: a '-' does, even in "-0". A size above math.MaxInt64 is kept as
+// math.MaxInt64: no object is that large, so its precondition fails.
+func ParseIfMatchSize(ctx fiber.Ctx) (*int64, error) {
+	values := ctx.Request().Header.PeekAll("X-Amz-If-Match-Size")
+	if len(values) == 0 {
+		return nil, nil
+	}
+
+	size, err := strconv.ParseUint(strings.TrimPrefix(string(values[0]), "+"), 10, 64)
+	if err != nil {
+		debuglogger.Logf("invalid x-amz-if-match-size: %q", values[0])
+		return nil, s3err.GetAPIError(s3err.ErrInvalidSize)
+	}
+
+	ifMatchSize := int64(math.MaxInt64)
+	if size <= math.MaxInt64 {
+		ifMatchSize = int64(size)
+	}
+	return &ifMatchSize, nil
 }
 
 func TrimQuotes(str string) string {
