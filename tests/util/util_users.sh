@@ -269,6 +269,23 @@ list_users_direct() {
   return 0
 }
 
+list_users_direct_v2() {
+  log 6 "list_users_direct"
+  # AWS_ENDPOINT_URL of s3.amazonaws.com doesn't work here
+  if ! users=$(send_command aws --profile="$AWS_PROFILE" --endpoint-url=https://iam.amazonaws.com iam list-users 2>&1); then
+    log 2 "error listing users via direct s3 call: $users"
+    return 1
+  fi
+  if ! users_list=$(echo "$users" | jq -r ".Users[].UserName" 2>&1); then
+    log 2 "error parsing users array: $users_list"
+    return 1
+  fi
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+  done <<< "$users_list"
+  return 0
+}
+
 list_users() {
   log 6 "list_users"
   if [[ $DIRECT == "true" ]]; then
@@ -285,6 +302,24 @@ list_users() {
   return 0
 }
 
+list_users_v2() {
+  local response
+
+  if [[ $DIRECT == "true" ]]; then
+    if ! response=$(list_users_direct_v2 2>&1); then
+      log 2 "error listing users via direct s3 call: $response"
+      return 1
+    fi
+    return 0
+  fi
+  if ! response=$(list_users_versitygw_v2 2>&1); then
+    log 2 "error listing versitygw users: $response"
+    return 1
+  fi
+  printf '%s\n' "$response"
+  return 0
+}
+
 list_users_versitygw() {
   log 6 "list_users_versitygw"
   users=$(send_command "$VERSITY_EXE" admin --allow-insecure --access "$AWS_ACCESS_KEY_ID" --region "$AWS_REGION" --secret "$AWS_SECRET_ACCESS_KEY" --endpoint-url "$AWS_ENDPOINT_URL" list-users 2>&1) || local list_result=$?
@@ -297,6 +332,46 @@ list_users_versitygw() {
     parsed_users+=("$line")
   done < <(awk 'NR>2 {print $1}' <<< "$users")
   export parsed_users
+  return 0
+}
+
+list_users_versitygw_v2() {
+  log 6 "list_users_versitygw"
+  users=$(send_command "$VERSITY_EXE" admin --allow-insecure --access "$AWS_ACCESS_KEY_ID" --region "$AWS_REGION" --secret "$AWS_SECRET_ACCESS_KEY" --endpoint-url "$AWS_ENDPOINT_URL" list-users 2>&1) || local list_result=$?
+  if [[ $list_result -ne 0 ]]; then
+    log 2 "error listing users: $users"
+    return 1
+  fi
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+  done < <(awk 'NR>2 {print $1}' <<< "$users")
+  return 0
+}
+
+delete_users_if_they_exist() {
+  if ! check_param_count_gt "usernames" 1 $#; then
+    return 1
+  fi
+  local username_array=("$@") response users
+  local -A usernames
+  declare -A usernames
+
+  for username in "${username_array[@]}"; do
+    log 5 "input username: $username"
+    usernames["$username"]="true"
+  done
+  if ! response=$(list_users_v2 2>&1); then
+    log 2 "error getting users list: $response"
+    return 1
+  fi
+  mapfile -t users <<< "$response"
+  for user in "${users[@]}"; do
+    log 5 "user to delete: $user"
+    if [ -v "usernames[$user]" ] && ! delete_user "$user"; then
+      log 2 "error deleting user '$user'"
+      return 1
+    fi
+  done
   return 0
 }
 

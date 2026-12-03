@@ -15,6 +15,7 @@
 # under the License.
 
 source ./tests/commands/list_buckets.sh
+source ./tests/drivers/time.sh
 
 start_versity_process() {
   if ! check_param_count_gt "versity app index, command array" 2 $#; then
@@ -61,9 +62,11 @@ build_run_and_log_command() {
   "${full_command[@]}" >> "$log_file" 2>&1 &
 
   pid="$!"
+  record_single_event_time "$TIME_LOG_FUNCTION_IDX" "versitygw" "$TIME_LOG_START_IDX"
   if ! verify_process_started "$process_number" "$pid" "$log_file"; then
     return 1
   fi
+  record_single_event_time "$TIME_LOG_FUNCTION_IDX" "versitygw" "$TIME_LOG_END_IDX"
 
   echo "$pid"
   return 0
@@ -88,18 +91,20 @@ verify_process_started() {
   local app_id="$1" pid="$2" log_file="$3"
   local check_result process_running="false" proc_state params endpoint_url
 
-  for ((check_num=1; check_num<=3; check_num++)); do
-    sleep 1
+  for ((check_num=1; check_num<=100; check_num++)); do
+    sleep 0.1
     if [ "$process_running" == "false" ] && check_result=$(kill -0 "$pid" 2>&1); then
       process_running="true"
     fi
+    log 5 "check result: $check_result"
     if [ "$process_running" == "true" ]; then
       proc_state=$(ps -p "$pid" -o state= 2>/dev/null | tr -d ' ')
+      log 5 "proc state: $proc_state"
       if [ "$app_id" == 2 ]; then
         endpoint_url="$(get_app_two_endpoint_url)"
         params="AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID_TWO AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY_TWO AWS_ENDPOINT_URL=$endpoint_url"
       fi
-      if [ "$proc_state" != "Z" ] && list_buckets_rest "$params" "" >/dev/null; then
+      if [ "$proc_state" != "Z" ] && list_buckets_rest "$params" "" >/dev/null 2>&1; then
         return 0
       fi
     fi

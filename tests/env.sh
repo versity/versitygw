@@ -503,9 +503,6 @@ teardown_logs() {
   local response teardown_result=0
 
   log 5 "tearing down logs"
-  if [[ $LOG_LEVEL -ge 4 ]] || [[ -n "$TIME_LOG" ]]; then
-    teardown_time_log || teardown_result=$?
-  fi
   if [[ -f "${TEST_LOG_FILE}.${TEST_ID}" ]]; then
     echo "********************************** END TEST LOG **********************************" >> "${TEST_LOG_FILE}.${TEST_ID}"
   fi
@@ -525,6 +522,9 @@ teardown_logs() {
     cat "${TEST_LOG_FILE}.${TEST_ID}"
   fi
   main_log_cleanup || teardown_result=$?
+  if [[ $LOG_LEVEL -ge 4 ]] || [[ -n "$TIME_LOG" ]]; then
+    teardown_time_log || teardown_result=$?
+  fi
   return $teardown_result
 }
 
@@ -540,6 +540,7 @@ teardown_time_log() {
       return 1
     fi
   fi
+  record_multiple_event_times "$TIME_LOG_PHASE_IDX" "teardown" "$TIME_LOG_END_IDX" "$TIME_LOG_TEST_IDX" "$TEST_ID" "$TIME_LOG_END_IDX"
   return 0
 }
 
