@@ -16,6 +16,7 @@
 
 source ./tests/env.sh
 source ./tests/drivers/delete_bucket/delete_bucket_rest.sh
+source ./tests/drivers/time.sh
 
 setup_env() {
   TEST_ID=$(date +"%Y%m%d-%H%M%S")
@@ -25,6 +26,11 @@ setup_env() {
   export TEST_ID
 
   source_config_file
+
+  if [[ -n "$TIME_LOG" ]]; then
+    START_TIME=$(date +%s)
+    export START_TIME
+  fi
 
   if ! setup_test_logging; then
     echo "error setting up test logging" >&2
@@ -37,10 +43,6 @@ setup_env() {
 
   if [ -n "$BATS_TEST_NAME" ]; then
     log 4 "Running test $BATS_TEST_NAME"
-  fi
-  if [[ $LOG_LEVEL -ge 5 ]] || [[ -n "$TIME_LOG" ]]; then
-    START_TIME=$(date +%s)
-    export START_TIME
   fi
 
   if ! check_env_vars; then
@@ -65,7 +67,7 @@ setup_versitygw() {
   fi
 
   if [ "$RUN_USERS" == "true" ] && [ "$SKIP_USERS_TESTS" != "true" ]; then
-    if ! static_user_v1_cleanup; then
+    if ! static_user_v1_cleanup_v2; then
       log 2 "error cleaning up v1 static users"
       return 1
     fi
@@ -113,8 +115,54 @@ setup_clients() {
   return 0
 }
 
+fast_teardown() {
+  local folder other pid status=0 working_folder home_folder
+  local -a folders=()
+  if [[ ( "$BACKEND" != "posix" ) && ( "$BACKEND" != "s3ToPosix" ) ]] || [ "$RUN_VERSITYGW" != "true" ] || [ -z "$LOCAL_FOLDER" ]; then
+    log 2 "fast teardown requires versitygw, a locally managed POSIX backend, and LOCAL_FOLDER"
+    return 1
+  fi
+  for pid in "${VERSITYGW_PID_1:-}" "${VERSITYGW_PID_2:-}"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      log 2 "stop versitygw process '$pid' before fast teardown"
+      return 1
+    fi
+  done
+  working_folder=$(pwd -P) || return 1
+  home_folder=$(cd -- "$HOME" && pwd -P) || return 1
+  for folder in "$LOCAL_FOLDER" "${VERSIONING_DIR:-}" "${USERS_FOLDER:-}"; do
+    [ -n "$folder" ] || continue
+    if [ ! -d "$folder" ] || [ -L "$folder" ]; then
+      log 2 "fast teardown requires a real directory: '$folder'"
+      return 1
+    fi
+    folder=$(cd -- "$folder" && pwd -P) || return 1
+    if [ "$folder" == "/" ] || [[ "$working_folder/" == "$folder/"* || "$home_folder/" == "$folder/"* ]]; then
+      log 2 "refusing fast teardown of unsafe directory '$folder'"
+      return 1
+    fi
+    for other in "${folders[@]}"; do
+      if [[ "$folder/" == "$other/"* || "$other/" == "$folder/"* ]]; then
+        log 2 "fast teardown requires separate, non-overlapping directories"
+        return 1
+      fi
+    done
+    folders+=("$folder")
+  done
+  for folder in "${folders[@]}"; do
+    if ! find "$folder" -mindepth 1 -delete; then
+      log 2 "error deleting contents of '$folder' during fast teardown"
+      status=1
+    fi
+  done
+  return "$status"
+}
+
 teardown_common() {
   local response proc_status_one proc_status_two teardown_status=0
+  if [ -n "$TIME_LOG" ]; then
+    record_multiple_event_times "$TIME_LOG_PHASE_IDX" "main" "$TIME_LOG_END_IDX" "$TIME_LOG_PHASE_IDX" "teardown" "$TIME_LOG_START_IDX"
+  fi
 
   response=$(check_versity_process_status)
   read -r proc_status_one proc_status_two <<< "$response"
@@ -122,7 +170,7 @@ teardown_common() {
   log 5 "proc status one: '$proc_status_one'"
   log 5 "proc status two: '$proc_status_two'"
   if [ "$proc_status_one" == "none" ] || [[ ( "$proc_status_one" == "running" ) && (( "$proc_status_two" == "none") || ( "$proc_status_two" == "running")) ]]; then
-    if ! bucket_and_user_cleanup; then
+    if [ "$FAST_TEARDOWN" != "true" ] && ! bucket_and_user_cleanup; then
       log 3 "bucket and user cleanup not properly done"
       teardown_status=1
     fi
@@ -131,24 +179,31 @@ teardown_common() {
     if ! stop_versity_process "$VERSITYGW_PID_1"; then
       log 3 "unable to properly stop versitygw process"
       teardown_status=1
+    else
+      unset VERSITYGW_PID_1
     fi
   fi
   if [ "$proc_status_two" == "running" ]; then
     if ! stop_versity_process "$VERSITYGW_PID_2"; then
       log 3 "unable to properly stop second versity process"
       teardown_status=1
+    else
+      unset VERSITYGW_PID_2
     fi
+  fi
+  if [ "$DELETE_BUCKETS_AFTER_TEST" == "true" ] && [ "$FAST_TEARDOWN" == "true" ]; then
+    fast_teardown || teardown_status=1
   fi
   # for docker failures
   if [ "${BATS_TEST_STATUS:-0}" -ne 0 ] && [ -n "$TEST_LOG_FILE" ]; then
     log 2 "test log file location: '${TEST_LOG_FILE}.${TEST_ID}'"
   fi
-  if ! teardown_logs; then
-    log 3 "log file teardown error"
-    teardown_status=1
-  fi
   if ! remove_test_file_folder_if_desired; then
     log 3 "test file folder cleanup error"
+    teardown_status=1
+  fi
+  if ! teardown_logs; then
+    log 3 "log file teardown error"
     teardown_status=1
   fi
   return $teardown_status
@@ -177,13 +232,27 @@ static_user_v1_cleanup() {
   return 0
 }
 
+static_user_v1_cleanup_v2() {
+  local -a usernames
+  if [ -n "$USERNAME_ONE" ]; then
+    usernames+=("$USERNAME_ONE")
+  fi
+  if [ -n "$USERNAME_TWO" ]; then
+    usernames+=("$USERNAME_TWO")
+  fi
+  if ! delete_users_if_they_exist "${usernames[@]}"; then
+    return 1
+  fi
+  return 0
+}
+
 bucket_and_user_cleanup() {
   log 4 "********** BEGIN TEARDOWN **********"
   if [ "$DELETE_BUCKETS_AFTER_TEST" != "false" ] && ! cleanup_buckets; then
     log 3 "error cleaning up buckets after test"
   fi
   if [ "$SKIP_USERS_TESTS" != "true" ] && [ "$RUN_USERS" == "true" ]; then
-    if ! static_user_v1_cleanup; then
+    if ! static_user_v1_cleanup_v2; then
       log 3 "error cleaning up v1 static users"
       return 1
     fi
