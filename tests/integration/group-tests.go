@@ -544,6 +544,8 @@ func TestUploadPart(ts *TestState) {
 		ts.Run(UploadPart_no_checksum_with_full_object_checksum_type)
 		ts.Run(UploadPart_no_checksum_with_composite_checksum_type)
 		ts.Run(UploadPart_with_checksums_success)
+		ts.Run(UploadPart_concurrent_abort)
+		ts.Run(UploadPart_concurrent_complete)
 	}
 	ts.Run(UploadPart_success)
 	ts.Run(UploadPart_plain_body_with_decoded_length)
@@ -3336,6 +3338,8 @@ func GetIntTests() IntTests {
 		"PutObject_aborted_plain_body":                                                     PutObject_aborted_plain_body,
 		"PutObject_plain_body_with_decoded_length":                                         PutObject_plain_body_with_decoded_length,
 		"UploadPart_plain_body_with_decoded_length":                                        UploadPart_plain_body_with_decoded_length,
+		"UploadPart_concurrent_abort":                                                      UploadPart_concurrent_abort,
+		"UploadPart_concurrent_complete":                                                   UploadPart_concurrent_complete,
 		"PutObject_plain_stores_aws_chunked_content_encoding":                              PutObject_plain_stores_aws_chunked_content_encoding,
 		"PutObject_unsigned_payload_with_aws_chunked_content_encoding":                     PutObject_unsigned_payload_with_aws_chunked_content_encoding,
 		"PutObject_tagging":                                                                PutObject_tagging,
