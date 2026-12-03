@@ -117,6 +117,43 @@ setup_clients() {
   return 0
 }
 
+fast_teardown() {
+  local folder other status=0 working_folder home_folder
+  local -a folders=()
+  if [ "$BACKEND" != "posix" ] || [ "$RUN_VERSITYGW" != "true" ] || [ -z "$LOCAL_FOLDER" ]; then
+    log 2 "fast teardown requires a locally managed POSIX backend and LOCAL_FOLDER"
+    return 1
+  fi
+  working_folder=$(pwd -P) || return 1
+  home_folder=$(cd -- "$HOME" && pwd -P) || return 1
+  for folder in "$LOCAL_FOLDER" "${VERSIONING_DIR:-}" "${USERS_FOLDER:-}"; do
+    [ -n "$folder" ] || continue
+    if [ ! -d "$folder" ] || [ -L "$folder" ]; then
+      log 2 "fast teardown requires a real directory: '$folder'"
+      return 1
+    fi
+    folder=$(cd -- "$folder" && pwd -P) || return 1
+    if [ "$folder" == "/" ] || [[ "$working_folder/" == "$folder/"* || "$home_folder/" == "$folder/"* ]]; then
+      log 2 "refusing fast teardown of unsafe directory '$folder'"
+      return 1
+    fi
+    for other in "${folders[@]}"; do
+      if [[ "$folder/" == "$other/"* || "$other/" == "$folder/"* ]]; then
+        log 2 "fast teardown requires separate, non-overlapping directories"
+        return 1
+      fi
+    done
+    folders+=("$folder")
+  done
+  for folder in "${folders[@]}"; do
+    if ! find "$folder" -mindepth 1 -delete; then
+      log 2 "error deleting contents of '$folder' during fast teardown"
+      status=1
+    fi
+  done
+  return "$status"
+}
+
 teardown_common() {
   local response proc_status_one proc_status_two teardown_status=0
   if [ -n "$TIME_LOG" ]; then
@@ -129,7 +166,7 @@ teardown_common() {
   log 5 "proc status one: '$proc_status_one'"
   log 5 "proc status two: '$proc_status_two'"
   if [ "$proc_status_one" == "none" ] || [[ ( "$proc_status_one" == "running" ) && (( "$proc_status_two" == "none") || ( "$proc_status_two" == "running")) ]]; then
-    if ! bucket_and_user_cleanup; then
+    if [ "$FAST_TEARDOWN" != "true" ] && ! bucket_and_user_cleanup; then
       log 3 "bucket and user cleanup not properly done"
       teardown_status=1
     fi
@@ -145,6 +182,9 @@ teardown_common() {
       log 3 "unable to properly stop second versity process"
       teardown_status=1
     fi
+  fi
+  if [ "$FAST_TEARDOWN" == "true" ]; then
+    fast_teardown || teardown_status=1
   fi
   # for docker failures
   if [ "${BATS_TEST_STATUS:-0}" -ne 0 ] && [ -n "$TEST_LOG_FILE" ]; then

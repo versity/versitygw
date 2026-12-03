@@ -61,6 +61,8 @@ The bats tests have tag headers to allow the test user to easily find tests that
 
 ### Static Bucket Mode
 
+The `fast_teardown` helper in `tests/setup_common.sh` is available for disposable, locally managed POSIX data after the gateway is stopped. It deletes all contents (including hidden entries) of `LOCAL_FOLDER`, and of `VERSIONING_DIR` and `USERS_FOLDER` when configured, while preserving those directories. It rejects protected paths, symlink roots, overlapping directories, and tracked gateway processes that are still running. Use only dedicated test directories; this bypasses S3 deletion semantics and removes bucket/user state. It is not enabled or called by the normal teardown flow.
+
 To preserve buckets while running tests, set `RECREATE_BUCKETS` to `false`.  Two utility functions are included, if needed, to create, and delete buckets for this:  `tests/setup_static.sh` and `tests/remove_static.sh`.  Note that this creates a bucket with object lock enabled, and some tests may fail if the bucket being tested doesn't have object lock enabled.
 
 ### S3 Backend

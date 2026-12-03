@@ -53,6 +53,47 @@ source ./tests/setup_unit.sh
   done
 }
 
+@test "fast teardown - deletes contents but preserves directories and symlink targets" {
+  local BACKEND=posix RUN_VERSITYGW=true VERSITYGW_PID_1= VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR="$BATS_TEST_TMPDIR/versions"
+  local USERS_FOLDER="$BATS_TEST_TMPDIR/users" folder
+  mkdir -p "$BATS_TEST_TMPDIR/outside"
+  touch "$BATS_TEST_TMPDIR/outside/keep"
+  for folder in "$LOCAL_FOLDER" "$VERSIONING_DIR" "$USERS_FOLDER"; do
+    mkdir -p "$folder/nested" "$folder/.hidden-dir"
+    touch "$folder/file" "$folder/.hidden" "$folder/nested/file" "$folder/.hidden-dir/file"
+    ln -s "$BATS_TEST_TMPDIR/outside" "$folder/link"
+  done
+
+  run fast_teardown
+  assert_success
+
+  for folder in "$LOCAL_FOLDER" "$VERSIONING_DIR" "$USERS_FOLDER"; do
+    assert [ -d "$folder" ]
+    run find "$folder" -mindepth 1 -print
+    assert_success
+    assert_output ""
+  done
+  assert [ -f "$BATS_TEST_TMPDIR/outside/keep" ]
+}
+
+# tags: unit
+@test "fast teardown - validates all folders before deleting anything" {
+  local BACKEND=posix RUN_VERSITYGW=true VERSITYGW_PID_1= VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR USERS_FOLDER= unsafe
+  mkdir -p "$LOCAL_FOLDER"
+  touch "$LOCAL_FOLDER/keep"
+  mkdir -p "$LOCAL_FOLDER/versions"
+  ln -s "$LOCAL_FOLDER" "$BATS_TEST_TMPDIR/link"
+
+  for unsafe in / "$PWD" "$HOME" "$BATS_TEST_TMPDIR/missing" "$BATS_TEST_TMPDIR/link" "$LOCAL_FOLDER/versions"; do
+    VERSIONING_DIR="$unsafe"
+    run fast_teardown
+    assert_failure 1
+    assert [ -f "$LOCAL_FOLDER/keep" ]
+  done
+}
+
 # tags: unit
 @test "docker host log path - defaults to the standard container mount" {
   unset TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER
@@ -65,6 +106,38 @@ source ./tests/setup_unit.sh
   assert_success
   assert_output -p "will assume /home/tester/log"
   assert_output -p "Failure log info written to '/host/logs/test.log'"
+}
+
+@test "fast teardown - refuses a running gateway" {
+  local BACKEND=posix RUN_VERSITYGW=true VERSITYGW_PID_1="$$" VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR= USERS_FOLDER=
+  mkdir -p "$LOCAL_FOLDER"
+  touch "$LOCAL_FOLDER/keep"
+
+  run fast_teardown
+  assert_failure 1
+  assert_output -p "before fast teardown"
+  assert [ -f "$LOCAL_FOLDER/keep" ]
+}
+
+# tags: unit
+@test "fast teardown - rejects non-POSIX backends and reports deletion failure" {
+  local BACKEND=s3 RUN_VERSITYGW=true VERSITYGW_PID_1= VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR= USERS_FOLDER=
+  mkdir -p "$LOCAL_FOLDER"
+  touch "$LOCAL_FOLDER/keep"
+
+  run fast_teardown
+  assert_failure 1
+  assert [ -f "$LOCAL_FOLDER/keep" ]
+
+  BACKEND=posix
+  find() { return 1; }
+  run fast_teardown
+  unset -f find
+  assert_failure 1
+  assert_output -p "error deleting contents"
+  assert [ -f "$LOCAL_FOLDER/keep" ]
 }
 
 # tags: unit

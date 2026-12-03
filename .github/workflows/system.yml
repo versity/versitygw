@@ -126,6 +126,7 @@ jobs:
           WEBSITE_DOMAIN: localhost
           WEBSITE: :8071
           VERSITY_LOG_FILE: /home/tester/test-files/versity.log
+          FAST_TEARDOWN: true
         run: |
           cat > /home/tester/test-files/.env <<EOF
           IAM_TYPE=$IAM_TYPE
