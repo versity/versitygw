@@ -16,6 +16,7 @@
 
 source ./tests/env.sh
 source ./tests/drivers/delete_bucket/delete_bucket_rest.sh
+source ./tests/drivers/time.sh
 
 setup_env() {
   TEST_ID=$(date +"%Y%m%d-%H%M%S")
@@ -25,6 +26,12 @@ setup_env() {
   export TEST_ID
 
   source_config_file
+
+  if [[ -n "$TIME_LOG" ]]; then
+    START_TIME=$(date +%s)
+    echo "start time: $(monotonic_ns)" >> "$TIME_LOG"
+    export START_TIME
+  fi
 
   if ! setup_test_logging; then
     echo "error setting up test logging" >&2
@@ -38,10 +45,7 @@ setup_env() {
   if [ -n "$BATS_TEST_NAME" ]; then
     log 4 "Running test $BATS_TEST_NAME"
   fi
-  if [[ $LOG_LEVEL -ge 5 ]] || [[ -n "$TIME_LOG" ]]; then
-    START_TIME=$(date +%s)
-    export START_TIME
-  fi
+  log 4 "setup start time: $(monotonic_ns)"
 
   if ! check_env_vars; then
     log 1 "error checking env vars"
@@ -115,6 +119,9 @@ setup_clients() {
 
 teardown_common() {
   local response proc_status_one proc_status_two teardown_status=0
+  if [ -n "$TIME_LOG" ]; then
+    echo "begin teardown: $(monotonic_ns)" >> "$TIME_LOG"
+  fi
 
   response=$(check_versity_process_status)
   read -r proc_status_one proc_status_two <<< "$response"
@@ -143,12 +150,12 @@ teardown_common() {
   if [ "${BATS_TEST_STATUS:-0}" -ne 0 ] && [ -n "$TEST_LOG_FILE" ]; then
     log 2 "test log file location: '${TEST_LOG_FILE}.${TEST_ID}'"
   fi
-  if ! teardown_logs; then
-    log 3 "log file teardown error"
-    teardown_status=1
-  fi
   if ! remove_test_file_folder_if_desired; then
     log 3 "test file folder cleanup error"
+    teardown_status=1
+  fi
+  if ! teardown_logs; then
+    log 3 "log file teardown error"
     teardown_status=1
   fi
   return $teardown_status

@@ -110,7 +110,7 @@ jobs:
           USERNAME_TWO: OPQRSTU
           PASSWORD_TWO: 8901234
           TEST_FILE_FOLDER: /home/tester/test-files/versity-gwtest-files
-          REMOVE_TEST_FILE_FOLDER: true
+          REMOVE_TEST_FILE_FOLDER: false
           VERSIONING_DIR: /home/tester/test-files/versioning
           COMMAND_LOG: /home/tester/test-files/command.log
           TEST_LOG_FILE: /home/tester/test-files/test.log
