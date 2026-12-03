@@ -216,15 +216,29 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 	if s.metaBucket != "" {
 		data, err := s.getMetaBucketObjData(ctx, *input.Bucket, metaPrefixAcl, true)
 		if err == nil {
-			acl, err := auth.ParseACL(data)
+			// the meta objects outlive the bucket when the cleanup after
+			// DeleteBucket was missed, or the bucket was deleted upstream:
+			// remove them so the name can be reused
+			gone, err := s.bucketGone(ctx, *input.Bucket)
 			if err != nil {
-				return err
+				return handleError(err)
 			}
+			if gone {
+				err = s.deleteBucketMeta(ctx, *input.Bucket)
+				if err != nil {
+					return handleError(err)
+				}
+			} else {
+				acl, err := auth.ParseACL(data)
+				if err != nil {
+					return err
+				}
 
-			if acl.Owner == acct.Access {
-				return s3err.GetBucketErr(s3err.ErrBucketAlreadyOwnedByYou, *input.Bucket)
+				if acl.Owner == acct.Access {
+					return s3err.GetBucketErr(s3err.ErrBucketAlreadyOwnedByYou, *input.Bucket)
+				}
+				return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, *input.Bucket)
 			}
-			return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, *input.Bucket)
 		}
 	}
 
@@ -272,7 +286,12 @@ func (s *S3Proxy) DeleteBucket(ctx context.Context, bucket string) error {
 	_, err := s.client.DeleteBucket(ctx, &s3.DeleteBucketInput{
 		Bucket: &bucket,
 	})
-	return handleError(err)
+	if err != nil {
+		return handleError(err)
+	}
+	// only after the upstream delete succeeded, so a failed delete
+	// (e.g. BucketNotEmpty) keeps the bucket's acl and configuration
+	return handleError(s.deleteBucketMeta(ctx, bucket))
 }
 
 func (s *S3Proxy) PutBucketOwnershipControls(ctx context.Context, bucket string, ownership types.ObjectOwnership) error {
@@ -1850,6 +1869,43 @@ func (s *S3Proxy) bucketExists(ctx context.Context, bucket string) bool {
 		Bucket: &bucket,
 	})
 	return err == nil
+}
+
+// deleteBucketMeta removes all of the bucket's objects from the meta bucket,
+// ignoring the ones that don't exist
+func (s *S3Proxy) deleteBucketMeta(ctx context.Context, bucket string) error {
+	if s.metaBucket == "" {
+		return nil
+	}
+
+	for _, prefix := range []metaPrefix{metaPrefixAcl, metaPrefixPolicy, metaPrefixCors, metaPrefixWebsite} {
+		key := getMetaKey(bucket, prefix)
+		_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: &s.metaBucket,
+			Key:    &key,
+		})
+		if err != nil && !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// bucketGone reports whether the upstream HeadBucket answers 404 for the
+// bucket. Any other HeadBucket error is returned.
+func (s *S3Proxy) bucketGone(ctx context.Context, bucket string) (bool, error) {
+	_, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{
+		Bucket: &bucket,
+	})
+	if err == nil {
+		return false, nil
+	}
+	var re *awshttp.ResponseError
+	if errors.As(err, &re) && re.HTTPStatusCode() == http.StatusNotFound {
+		return true, nil
+	}
+	return false, err
 }
 
 func (s *S3Proxy) putMetaBucketObj(ctx context.Context, bucket string, data []byte, prefix metaPrefix) error {
