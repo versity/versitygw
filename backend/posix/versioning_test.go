@@ -18,15 +18,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/versity/versitygw/backend/meta"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -196,4 +199,104 @@ func TestLiveObjVersionIdObjectRemoved(t *testing.T) {
 		_, err := p.liveObjVersionId(context.Background(), nil, "bucket", key)
 		assert.ErrorIs(t, err, s3err.GetAPIError(s3err.ErrNoSuchKey), key)
 	}
+}
+
+// TestVersionDirNotDir covers reading a version directory that fails with
+// ENOTDIR, which some shared filesystems return when another client removes
+// the directory. A regular file in place of the directory produces the same
+// error. Listing handles it like a missing version directory. The paths that
+// change the version history only do so once the directory is really gone,
+// here it's still on disk, so they fail without changing the versions.
+func TestVersionDirNotDir(t *testing.T) {
+	setup := func(t *testing.T, key string) (*Posix, string, string) {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		p, err := New(t.TempDir(), meta.XattrMeta{}, PosixOpts{
+			ValidateBucketNames: true,
+			VersioningDir:       t.TempDir(),
+		})
+		require.NoError(t, err)
+		createTestBucket(t, p, "bucket")
+		require.NoError(t, p.PutBucketVersioning(context.Background(), "bucket", types.BucketVersioningStatusEnabled))
+
+		var body string
+		if !strings.HasSuffix(key, "/") {
+			body = "data"
+		}
+		out, err := p.PutObject(context.Background(), s3response.PutObjectInput{
+			Bucket:        aws.String("bucket"),
+			Key:           aws.String(key),
+			Body:          strings.NewReader(body),
+			ContentLength: aws.Int64(int64(len(body))),
+		})
+		require.NoError(t, err)
+
+		versionPath := p.genObjVersionPath("bucket", p.encodeKey(key))
+		require.NoError(t, os.RemoveAll(versionPath))
+		require.NoError(t, os.MkdirAll(filepath.Dir(versionPath), 0o755))
+		require.NoError(t, os.WriteFile(versionPath, nil, 0o644))
+
+		return p, versionPath, out.VersionID
+	}
+
+	t.Run("list object versions", func(t *testing.T) {
+		p, _, versionId := setup(t, "obj")
+
+		res, err := p.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{
+			Bucket:  aws.String("bucket"),
+			MaxKeys: aws.Int32(1000),
+		})
+		require.NoError(t, err)
+		// same result as with no version directory
+		for _, v := range res.Versions {
+			assert.Equal(t, versionId, aws.ToString(v.VersionId))
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"delete object version", "obj"},
+		{"delete directory object version", "dir/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, versionPath, versionId := setup(t, tc.key)
+
+			_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket:    aws.String("bucket"),
+				Key:       aws.String(tc.key),
+				VersionId: aws.String(versionId),
+			})
+			assert.ErrorIs(t, err, syscall.ENOTDIR)
+			assert.FileExists(t, versionPath)
+		})
+	}
+
+	t.Run("newest object version id", func(t *testing.T) {
+		_, versionPath, _ := setup(t, "obj")
+
+		_, err := newestObjVersionId(versionPath)
+		assert.ErrorIs(t, err, syscall.ENOTDIR)
+	})
+
+	t.Run("version dir gone", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := filepath.Join(dir, "missing")
+		for _, tc := range []struct {
+			name string
+			path string
+			err  error
+			gone bool
+		}{
+			{"not exist", missing, fs.ErrNotExist, true},
+			{"not a directory, removed", missing, syscall.ENOTDIR, true},
+			{"stale, removed", missing, syscall.ESTALE, true},
+			{"not a directory, still there", dir, syscall.ENOTDIR, false},
+			{"stale, still there", dir, syscall.ESTALE, false},
+			{"other error", missing, syscall.EIO, false},
+		} {
+			assert.Equal(t, tc.gone, versionDirGone(tc.path, tc.err), tc.name)
+		}
+	})
 }

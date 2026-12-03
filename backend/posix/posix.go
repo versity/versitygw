@@ -2045,7 +2045,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 		// List all the versions of the object in the versioning directory
 		versionPath := p.genObjVersionPath(bucket, p.encodeKey(key))
 		dirEnts, err := os.ReadDir(versionPath)
-		if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+		if IsEntryGone(err) {
 			return result(false), nil
 		}
 		if err != nil {
@@ -2062,7 +2062,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 		var nullObjDelMarker *s3response.DeleteMarkerEntry
 		var nullPos nullVersionPos
 		nf, err := os.Stat(filepath.Join(versionPath, nullVersionId))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil && !IsEntryGone(err) {
 			return nil, err
 		}
 		if err == nil {
@@ -2156,7 +2156,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			}
 
 			f, err := dEntry.Info()
-			if errors.Is(err, fs.ErrNotExist) {
+			if IsEntryGone(err) {
 				continue
 			}
 			if err != nil {
@@ -2183,7 +2183,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			}
 
 			etagBytes, err := p.meta.RetrieveAttribute(nil, versionPath, versionId, etagkey)
-			if errors.Is(err, fs.ErrNotExist) {
+			if IsEntryGone(err) {
 				return nil, backend.ErrSkipObj
 			}
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
@@ -5644,7 +5644,7 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				}
 
 				ents, err := os.ReadDir(versionPath)
-				if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+				if err != nil && versionDirGone(versionPath, err) {
 					if err := p.meta.DeleteAttributes(bucket, object); err != nil &&
 						!errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
 						return nil, fmt.Errorf("delete object attributes: %w", err)
@@ -5863,7 +5863,7 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 // creation order.
 func newestObjVersionId(versionPath string) (string, error) {
 	ents, err := os.ReadDir(versionPath)
-	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+	if err != nil && versionDirGone(versionPath, err) {
 		return "", nil
 	}
 	if err != nil {
@@ -5962,8 +5962,12 @@ func (p *Posix) deleteDirObjectLatestVersion(bucket, key string) error {
 	versionPath := p.genObjVersionPath(bucket, key)
 
 	ents, err := os.ReadDir(versionPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && !isErrNotDir(err) {
-		return fmt.Errorf("read version dir: %w", err)
+	if err != nil {
+		if !versionDirGone(versionPath, err) {
+			return fmt.Errorf("read version dir: %w", err)
+		}
+		// os.ReadDir can return the entries it read before the error
+		ents = nil
 	}
 
 	if len(ents) == 0 {
@@ -7605,6 +7609,24 @@ func (p *Posix) ListObjectsParametrized(ctx context.Context, input *s3.ListObjec
 		MaxKeys:        &maxkeys,
 		Name:           &bucket,
 	}, nil
+}
+
+// versionDirGone reports whether err from reading the version directory at
+// versionPath means that the directory was removed. A shared filesystem can
+// return ENOTDIR or ESTALE while another node removes the directory, which
+// may also happen for an rmdir that fails because versions remain. For those
+// errors the directory only counts as gone once an Lstat no longer finds it,
+// so that the paths that change the version history never treat a version
+// directory that still holds versions as empty.
+func versionDirGone(versionPath string, err error) bool {
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if !IsEntryGone(err) {
+		return false
+	}
+	_, err = os.Lstat(versionPath)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // IsEntryGone reports whether err from reading a listed entry means the
