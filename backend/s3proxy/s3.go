@@ -32,6 +32,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/internal/novaluesclient"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -866,6 +867,9 @@ func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 // checkSourceBucketOwner verifies x-amz-source-expected-bucket-owner against the
 // gateway ACL of the copy source bucket. The value names a gateway account, which
 // means nothing to the upstream service, so callers must not forward it.
+// Unlike POSIX, this check runs before the upstream sees the request, so a wrong
+// owner returns AccessDenied where POSIX would report NoSuchBucket (or, for
+// UploadPartCopy, NoSuchUpload).
 func (s *S3Proxy) checkSourceBucketOwner(ctx context.Context, copySource, expected *string) error {
 	if expected == nil || *expected == "" {
 		return nil
@@ -885,7 +889,7 @@ func (s *S3Proxy) checkSourceBucketOwner(ctx context.Context, copySource, expect
 		return err
 	}
 	if acl.Owner == "" {
-		if rootAccessKey, ok := ctx.Value("root-access-key").(string); ok {
+		if rootAccessKey, ok := ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string); ok {
 			acl.Owner = rootAccessKey
 		}
 	}
@@ -937,8 +941,6 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 		input.SSECustomerKeyMD5 = nil
 	}
 
-	// Unlike POSIX, this check can return AccessDenied before the upstream
-	// service reports NoSuchUpload or NoSuchBucket.
 	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
 		return s3response.CopyPartResult{}, err
 	}

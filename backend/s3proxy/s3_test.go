@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 )
@@ -667,7 +668,8 @@ func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
 		},
 	}
 
-	ctx := context.WithValue(context.Background(), "root-access-key", "user")
+	//lint:ignore SA1029 the backend reads fiber locals by their string key from the fasthttp RequestCtx
+	ctx := context.WithValue(context.Background(), string(httpctx.ContextKeyRootAccessKey), "user")
 	for name, copyFn := range copies {
 		for _, acl := range []struct {
 			name, metaBucket, json string
@@ -687,7 +689,9 @@ func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
 						HTTPClient:   upstream,
 					})
 					p, err := NewWithClient(ctx, client, acl.metaBucket)
-					assert.NoError(t, err)
+					if err != nil {
+						t.Fatalf("NewWithClient: %v", err)
+					}
 
 					err = copyFn(ctx, p, owner)
 					if owner != "user" {
