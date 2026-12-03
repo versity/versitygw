@@ -232,6 +232,7 @@ const (
 	partCrc64nvme       = "part-crc64nvme"
 	mpMetaKey           = "mp-metadata"
 	mpObjectLockKey     = "mp-object-lock"
+	mpInitiatorKey      = "mp-initiator"
 
 	nullVersionId = "null"
 
@@ -2300,6 +2301,11 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 	}
 	defer release()
 
+	acct, ok := ctx.Value("account").(auth.Account)
+	if !ok {
+		acct = auth.Account{}
+	}
+
 	if mpu.Key == nil {
 		return s3response.InitiateMultipartUploadResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
@@ -2390,6 +2396,14 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 		// cleanup object if returning error
 		_ = p.removeUpload(bucket, object, uploadID)
 		return s3response.InitiateMultipartUploadResult{}, err
+	}
+
+	// store the initiating account to report it as the upload initiator
+	err = p.meta.StoreAttribute(nil, bucket, filepath.Join(objdir, uploadID), mpInitiatorKey, []byte(acct.Access))
+	if err != nil {
+		// cleanup object if returning error
+		_ = p.removeUpload(bucket, object, uploadID)
+		return s3response.InitiateMultipartUploadResult{}, fmt.Errorf("store mp initiator: %w", err)
 	}
 
 	// set object legal hold
@@ -3776,6 +3790,16 @@ func (p *Posix) ListMultipartUploads(ctx context.Context, mpu *s3.ListMultipartU
 		return lmu, err
 	}
 
+	// all uploads in the bucket are owned by the bucket owner
+	aclJSON, err := p.meta.RetrieveAttribute(nil, bucket, "", aclkey)
+	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+		return lmu, fmt.Errorf("get bucket acl: %w", err)
+	}
+	acl, err := auth.ParseACL(aclJSON)
+	if err != nil {
+		return lmu, err
+	}
+
 	// ignore readdir error and use the empty list returned
 	objs, _ := os.ReadDir(p.ObjectPath(bucket, MetaTmpMultipartDir))
 
@@ -3827,9 +3851,21 @@ func (p *Posix) ListMultipartUploads(ctx context.Context, mpu *s3.ListMultipartU
 				return lmu, fmt.Errorf("get mp checksum: %w", err)
 			}
 
+			initiator, err := p.meta.RetrieveAttribute(nil, bucket, filepath.Join(MetaTmpMultipartDir, obj.Name(), uploadID), mpInitiatorKey)
+			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+				return lmu, fmt.Errorf("get mp initiator: %w", err)
+			}
+
 			uploads = append(uploads, s3response.Upload{
-				Key:               objectName,
-				UploadID:          uploadID,
+				Key:      objectName,
+				UploadID: uploadID,
+				Initiator: s3response.Initiator{
+					ID:          string(initiator),
+					DisplayName: string(initiator),
+				},
+				Owner: s3response.Owner{
+					ID: acl.Owner,
+				},
 				StorageClass:      types.StorageClassStandard,
 				Initiated:         fi.ModTime(),
 				ChecksumAlgorithm: checksum.Algorithm,
