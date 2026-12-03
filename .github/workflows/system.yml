@@ -171,6 +171,7 @@ jobs:
           WEBSITE_DOMAIN=$WEBSITE_DOMAIN
           WEBSITE=$WEBSITE
           VERSITY_LOG_FILE=$VERSITY_LOG_FILE
+          FAST_TEARDOWN=$FAST_TEARDOWN
           EOF
           sudo chown tester:tester /home/tester/test-files/.env
           sudo chmod 600 /home/tester/test-files/.env
