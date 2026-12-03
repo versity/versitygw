@@ -65,10 +65,15 @@ static_user_versitygw_setup() {
 
 # bats setup function
 setup() {
-  local response
+  local start_timestamp response
+  start_timestamp=$(monotonic_sec)
 
   if ! setup_env; then
     log 1 "error setting up env"
+    return 1
+  fi
+  if ! setup_time_logging_if_enabled "$start_timestamp" "$TIME_LOG_LEVEL"; then
+    log 1 "error setting up time logging"
     return 1
   fi
 
@@ -81,6 +86,8 @@ setup() {
     log 1 "error setting up clients"
     return 1
   fi
+  record_multiple_event_times "$TIME_LOG_PHASE_IDX" "setup" "$TIME_LOG_END_IDX" "$TIME_LOG_PHASE_IDX" "main" "$TIME_LOG_START_IDX"
+  return 0
 }
 
 # bats teardown function
