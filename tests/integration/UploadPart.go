@@ -24,8 +24,10 @@ import (
 	"hash"
 	"hash/crc32"
 	"hash/crc64"
+	"io"
 	"math/bits"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -982,4 +984,289 @@ func UploadPart_default_retention_checksum_required(s *S3Conf) error {
 
 		return nil
 	}, withLock())
+}
+
+type uploadPartHTTPResult struct {
+	resp *http.Response
+	err  error
+}
+
+type streamingUploadPart struct {
+	pw     *io.PipeWriter
+	cancel context.CancelFunc
+	resCh  <-chan uploadPartHTTPResult
+	waited bool
+}
+
+// wait does not cancel the request context: the caller reads and closes the
+// response body, and cleanup releases the context.
+func (u *streamingUploadPart) wait() uploadPartHTTPResult {
+	u.waited = true
+	return <-u.resCh
+}
+
+func (u *streamingUploadPart) cleanup() {
+	_ = u.pw.Close()
+	u.cancel()
+	if !u.waited {
+		res := <-u.resCh
+		if res.resp != nil && res.resp.Body != nil {
+			_ = res.resp.Body.Close()
+		}
+		u.waited = true
+	}
+}
+
+func startStreamingUploadPart(s *S3Conf, bucket, obj, uploadID string, partNumber int, totalLen int64) (*streamingUploadPart, error) {
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	target := fmt.Sprintf("%s?uploadId=%s&partNumber=%d",
+		constructObjectLocation(s.endpoint, bucket, obj, s.hostStyle), url.QueryEscape(uploadID), partNumber)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, pr)
+	if err != nil {
+		cancel()
+		pr.Close()
+		pw.Close()
+		return nil, fmt.Errorf("create upload part request: %w", err)
+	}
+	req.ContentLength = totalLen
+	req.Header.Set("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+
+	signer := v4.NewSigner()
+	if err := signer.SignHTTP(req.Context(),
+		aws.Credentials{AccessKeyID: s.awsID, SecretAccessKey: s.awsSecret},
+		req, "UNSIGNED-PAYLOAD", "s3", s.awsRegion, time.Now()); err != nil {
+		cancel()
+		pr.Close()
+		pw.Close()
+		return nil, fmt.Errorf("sign upload part request: %w", err)
+	}
+
+	resCh := make(chan uploadPartHTTPResult, 1)
+	go func() {
+		resp, err := s.httpClient.Do(req)
+		resCh <- uploadPartHTTPResult{resp: resp, err: err}
+	}()
+
+	return &streamingUploadPart{
+		pw:     pw,
+		cancel: cancel,
+		resCh:  resCh,
+	}, nil
+}
+
+// UploadPart_concurrent_abort streams a part body and aborts the multipart
+// upload mid-stream, verifying the in-flight UploadPart returns NoSuchUpload
+// and does not resurrect the aborted upload.
+func UploadPart_concurrent_abort(s *S3Conf) error {
+	testName := "UploadPart_concurrent_abort"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "concurrent-abort-obj"
+		upload, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		const chunkSize = 1024 * 1024
+		chunk := bytes.Repeat([]byte("a"), chunkSize)
+
+		up, err := startStreamingUploadPart(s, bucket, obj, *upload.UploadId, 1, 2*chunkSize)
+		if err != nil {
+			return err
+		}
+		defer up.cleanup()
+
+		if _, err := up.pw.Write(chunk); err != nil {
+			return fmt.Errorf("write first part chunk: %w", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: upload.UploadId,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("abort multipart upload: %w", err)
+		}
+
+		_, _ = up.pw.Write(chunk)
+		_ = up.pw.Close()
+
+		res := up.wait()
+		if res.err != nil {
+			return fmt.Errorf("send upload part request: %w", res.err)
+		}
+		if res.resp != nil && res.resp.Body != nil {
+			defer res.resp.Body.Close()
+		}
+		if err := checkHTTPResponseApiErr(res.resp, s3err.GetNoSuchUploadErr(*upload.UploadId)); err != nil {
+			return fmt.Errorf("upload part response after abort: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: upload.UploadId,
+		})
+		cancel()
+		if err := checkApiErr(err, s3err.GetNoSuchUploadErr(*upload.UploadId)); err != nil {
+			return fmt.Errorf("list parts after abort: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: upload.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{{
+					PartNumber: getPtr(int32(1)),
+					ETag:       getPtr("\"00000000000000000000000000000000\""),
+				}},
+			},
+		})
+		cancel()
+		if err := checkApiErr(err, s3err.GetNoSuchUploadErr(*upload.UploadId)); err != nil {
+			return fmt.Errorf("complete after abort: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		listOut, err := s3client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("list multipart uploads: %w", err)
+		}
+		for _, u := range listOut.Uploads {
+			if u.UploadId != nil && *u.UploadId == *upload.UploadId {
+				return fmt.Errorf("aborted upload %s still appears in ListMultipartUploads", *upload.UploadId)
+			}
+		}
+
+		return nil
+	})
+}
+
+// UploadPart_concurrent_complete streams part 2 while completing the upload
+// with part 1, verifying part 2 returns NoSuchUpload, the upload is not
+// resurrected, and the completed object matches part 1.
+func UploadPart_concurrent_complete(s *S3Conf) error {
+	testName := "UploadPart_concurrent_complete"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "concurrent-complete-obj"
+		upload, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		part1Data := []byte("part-one-completed-payload")
+		part1Num := int32(1)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		part1Out, err := s3client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			UploadId:   upload.UploadId,
+			PartNumber: &part1Num,
+			Body:       bytes.NewReader(part1Data),
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("upload part 1: %w", err)
+		}
+
+		const chunkSize = 1024 * 1024
+		chunk := bytes.Repeat([]byte("b"), chunkSize)
+
+		up, err := startStreamingUploadPart(s, bucket, obj, *upload.UploadId, 2, 2*chunkSize)
+		if err != nil {
+			return err
+		}
+		defer up.cleanup()
+
+		if _, err := up.pw.Write(chunk); err != nil {
+			return fmt.Errorf("write first chunk of part 2: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: upload.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{{
+					PartNumber: &part1Num,
+					ETag:       part1Out.ETag,
+				}},
+			},
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("complete multipart upload: %w", err)
+		}
+
+		_, _ = up.pw.Write(chunk)
+		_ = up.pw.Close()
+
+		res := up.wait()
+		if res.err != nil {
+			return fmt.Errorf("send upload part 2 request: %w", res.err)
+		}
+		if res.resp != nil && res.resp.Body != nil {
+			defer res.resp.Body.Close()
+		}
+		if err := checkHTTPResponseApiErr(res.resp, s3err.GetNoSuchUploadErr(*upload.UploadId)); err != nil {
+			return fmt.Errorf("upload part 2 response after complete: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: upload.UploadId,
+		})
+		cancel()
+		if err := checkApiErr(err, s3err.GetNoSuchUploadErr(*upload.UploadId)); err != nil {
+			return fmt.Errorf("list parts after complete: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		listOut, err := s3client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("list multipart uploads: %w", err)
+		}
+		for _, u := range listOut.Uploads {
+			if u.UploadId != nil && *u.UploadId == *upload.UploadId {
+				return fmt.Errorf("completed upload %s still appears in ListMultipartUploads", *upload.UploadId)
+			}
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		getOut, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+		})
+		if err != nil {
+			cancel()
+			return fmt.Errorf("get completed object: %w", err)
+		}
+		got, readErr := io.ReadAll(getOut.Body)
+		getOut.Body.Close()
+		cancel()
+		if readErr != nil {
+			return fmt.Errorf("read completed object: %w", readErr)
+		}
+		if !bytes.Equal(part1Data, got) {
+			return fmt.Errorf("completed object body mismatch: got %q, want %q", got, part1Data)
+		}
+
+		return nil
+	})
 }

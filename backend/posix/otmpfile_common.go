@@ -199,6 +199,9 @@ func (tmp *tmpfile) setModTime(t time.Time) {
 	tmp.modTime = t
 }
 
+// setNoRecreateDir tells link() not to recreate missing parent directories on
+// publish. Multipart part uploads use this so linking a part cannot resurrect
+// an upload directory that a concurrent abort or completion retired.
 func (tmp *tmpfile) setNoRecreateDir() {
 	tmp.noRecreateDir = true
 }
