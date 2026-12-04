@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	smithytime "github.com/aws/smithy-go/time"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -327,7 +326,7 @@ func (d *DeleteObjects) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) e
 			if strings.TrimSpace(*o.LastModifiedTime) == "" {
 				return s3err.GetAPIError(s3err.ErrMalformedXML)
 			}
-			lmt, err := parseLastModifiedTime(*o.LastModifiedTime)
+			lmt, err := ParseIfMatchTime(*o.LastModifiedTime)
 			if err != nil && dateErr == nil {
 				dateErr = s3err.GetInvalidDateAttributeErr(*o.LastModifiedTime)
 			}
@@ -342,16 +341,6 @@ func (d *DeleteObjects) UnmarshalXML(dec *xml.Decoder, start xml.StartElement) e
 	d.Objects = objects
 	d.Quiet = p.Quiet
 	return nil
-}
-
-// parseLastModifiedTime accepts the HTTP date forms and, like S3, a numeric
-// zone offset in place of GMT.
-func parseLastModifiedTime(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	if t, err := smithytime.ParseHTTPDate(s); err == nil {
-		return t, nil
-	}
-	return time.Parse(time.RFC1123Z, s)
 }
 
 type DeleteResult struct {

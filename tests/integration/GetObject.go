@@ -402,6 +402,11 @@ func GetObject_conditional_reads(s *S3Conf) error {
 
 		before := time.Now().AddDate(0, 0, -3)
 		after := time.Now()
+		// a date in the future is ignored
+		future := time.Now().AddDate(0, 0, 3)
+		// so is a date before the Unix epoch
+		epoch := time.Unix(0, 0)
+		preEpoch := time.Unix(-1, 0)
 		etag := obj.res.ETag
 		etagTrimmed := strings.Trim(*etag, `"`)
 
@@ -572,6 +577,15 @@ func GetObject_conditional_reads(s *S3Conf) error {
 			// if-modified-since and if-unmodified-since equal to Last-Modified
 			{nil, nil, &lastModified, nil, errMod},
 			{nil, nil, nil, &lastModified, nil},
+
+			// a future if-modified-since is ignored
+			{nil, nil, &future, nil, nil},
+			{etag, nil, &future, nil, nil},
+			{nil, etag, &future, nil, errMod},
+
+			// an if-unmodified-since before the Unix epoch is ignored
+			{nil, nil, nil, &preEpoch, nil},
+			{nil, nil, nil, &epoch, errCond},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.GetObject(ctx, &s3.GetObjectInput{
@@ -598,6 +612,66 @@ func GetObject_conditional_reads(s *S3Conf) error {
 					if err := checkNotModifiedValidators(err, *etag, lastModified); err != nil {
 						return fmt.Errorf("test case %d failed: %w", i, err)
 					}
+				}
+			}
+		}
+
+		return nil
+	})
+}
+
+func GetObject_conditional_reads_date_formats(s *S3Conf) error {
+	testName := "GetObject_conditional_reads_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		key := "my-obj"
+		_, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &key,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		head, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &key,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		lastModified := *head.LastModified
+
+		for _, format := range conditionalReadDateFormats {
+			for _, test := range []struct {
+				header string
+				date   time.Time
+				err    s3err.APIError
+			}{
+				{"If-Modified-Since", lastModified, s3err.GetAPIError(s3err.ErrNotModified)},
+				{"If-Unmodified-Since", lastModified.Add(-time.Second), s3err.GetAPIError(s3err.ErrPreconditionFailed)},
+			} {
+				value := format.format(test.date)
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				res, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+					Bucket: &bucket,
+					Key:    &key,
+				}, withRequestHeader(test.header, value))
+				cancel()
+				if err == nil {
+					res.Body.Close()
+				}
+
+				if !format.parsed {
+					if err != nil {
+						return fmt.Errorf("%s %s %q: expected the date to be ignored, instead got %w",
+							format.name, test.header, value, err)
+					}
+					continue
+				}
+				if err := checkApiErr(err, test.err); err != nil {
+					return fmt.Errorf("%s %s %q: %w", format.name, test.header, value, err)
 				}
 			}
 		}

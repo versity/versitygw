@@ -622,9 +622,6 @@ func (s *S3Proxy) AbortMultipartUpload(ctx context.Context, input *s3.AbortMulti
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
 	}
-	if input.IfMatchInitiatedTime != nil && (*input.IfMatchInitiatedTime).Equal(defTime) {
-		input.IfMatchInitiatedTime = nil
-	}
 	_, err := s.client.AbortMultipartUpload(ctx, input)
 	return handleError(err)
 }
@@ -1640,12 +1637,6 @@ func (s *S3Proxy) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput)
 	}
 	if input.IfMatch != nil && *input.IfMatch == "" {
 		input.IfMatch = nil
-	}
-	if input.IfMatchLastModifiedTime != nil && (*input.IfMatchLastModifiedTime).Equal(defTime) {
-		input.IfMatchLastModifiedTime = nil
-	}
-	if input.IfMatchSize != nil && *input.IfMatchSize == 0 {
-		input.IfMatchSize = nil
 	}
 	if input.MFA != nil && *input.MFA == "" {
 		input.MFA = nil
