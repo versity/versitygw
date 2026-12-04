@@ -47,6 +47,7 @@ export RUN_USERS=true
 
   run head_bucket_rest "$bucket_name"
   assert_success
+  return 1
 }
 
 # tags: curl,minimal-request,GetBucketTagging

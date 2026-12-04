@@ -81,6 +81,10 @@ setup() {
     log 1 "error setting up clients"
     return 1
   fi
+  if [ -n "$TIME_LOG" ]; then
+    echo "setup end time: $(monotonic_ns)" >> "$TIME_LOG"
+  fi
+  return 0
 }
 
 # bats teardown function
