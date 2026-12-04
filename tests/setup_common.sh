@@ -120,8 +120,8 @@ setup_clients() {
 fast_teardown() {
   local folder other status=0 working_folder home_folder
   local -a folders=()
-  if [ "$BACKEND" != "posix" ] || [ "$RUN_VERSITYGW" != "true" ] || [ -z "$LOCAL_FOLDER" ]; then
-    log 2 "fast teardown requires a locally managed POSIX backend and LOCAL_FOLDER"
+  if [[ ( "$BACKEND" != "posix" ) && ( "$BACKEND" != "s3ToPosix" ) ]] || [ "$RUN_VERSITYGW" != "true" ] || [ -z "$LOCAL_FOLDER" ]; then
+    log 2 "fast teardown requires versitygw, a locally managed POSIX backend, and LOCAL_FOLDER"
     return 1
   fi
   working_folder=$(pwd -P) || return 1
