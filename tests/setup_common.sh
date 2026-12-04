@@ -183,7 +183,7 @@ teardown_common() {
       teardown_status=1
     fi
   fi
-  if [ "$FAST_TEARDOWN" == "true" ]; then
+  if [ "$DELETE_BUCKETS_AFTER_TEST" == "true" ] && [ "$FAST_TEARDOWN" == "true" ]; then
     fast_teardown || teardown_status=1
   fi
   # for docker failures
