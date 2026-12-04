@@ -816,6 +816,20 @@ func UploadPartCopy_conditional_reads(s *S3Conf) error {
 	})
 }
 
+func UploadPartCopy_conditional_reads_date_formats(s *S3Conf) error {
+	testName := "UploadPartCopy_conditional_reads_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		mpKey := "mp-key"
+		mp, err := createMp(s3client, bucket, mpKey)
+		if err != nil {
+			return err
+		}
+
+		return testCopySourceDateFormats(s, s3client, bucket,
+			fmt.Sprintf("%s/%s?partNumber=1&uploadId=%s", bucket, mpKey, *mp.UploadId))
+	})
+}
+
 func UploadPartCopy_should_copy_the_checksum(s *S3Conf) error {
 	testName := "UploadPartCopy_should_copy_the_checksum"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

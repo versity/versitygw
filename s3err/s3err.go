@@ -145,6 +145,8 @@ const (
 	ErrGetUploadsWithKey
 	ErrVersionsWithKey
 	ErrCopySourceDeleteMarker
+	ErrInvalidDate
+	ErrInvalidSize
 	ErrInvalidRequest
 	ErrAuthNotSetup
 	ErrNotImplemented
@@ -494,6 +496,16 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrCopySourceDeleteMarker: {
 		Code:           "InvalidRequest",
 		Description:    "The source of a copy request may not specifically refer to a delete marker by version id.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidDate: {
+		Code:           "InvalidRequest",
+		Description:    "Invalid Date",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidSize: {
+		Code:           "InvalidRequest",
+		Description:    "Invalid Size",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrInvalidRequest: {

@@ -1783,6 +1783,9 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 	after := time.Now()
 	// a date in the future is ignored
 	future := time.Now().AddDate(0, 0, 3)
+	// so is a date before the Unix epoch
+	epoch := time.Unix(0, 0)
+	preEpoch := time.Unix(-1, 0)
 	etag := obj.res.ETag
 	etagTrimmed := strings.Trim(*etag, `"`)
 
@@ -1963,6 +1966,10 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		{nil, nil, &future, nil, nil},
 		{etag, nil, &future, nil, nil},
 		{nil, etag, &future, nil, errIfNoneMatch},
+
+		// an if-unmodified-since before the Unix epoch is ignored
+		{nil, nil, nil, &preEpoch, nil},
+		{nil, nil, nil, &epoch, errIfUnmodSince},
 	} {
 		headers := map[string]string{
 			"X-Amz-Copy-Source": fmt.Sprintf("%s/%s", bucket, key),
@@ -5555,4 +5562,173 @@ func checkNotHTTPResponseApiErr(resp *http.Response, unexpected s3err.S3Error) e
 	}
 
 	return nil
+}
+
+// httpDateFormat writes a date in one format, and tells whether S3 parses
+// that format in the header the date is sent in.
+type httpDateFormat struct {
+	name   string
+	format func(time.Time) string
+	parsed bool
+}
+
+// conditionalReadDateFormats are the If-Modified-Since and
+// If-Unmodified-Since date formats: the three HTTP-date forms and the
+// IMF-fixdate with a UTC zone or a numeric offset are parsed, an RFC 3339
+// date and a value that isn't a date are ignored, so the precondition
+// doesn't apply.
+var conditionalReadDateFormats = []httpDateFormat{
+	{"IMF-fixdate", func(t time.Time) string { return t.UTC().Format(http.TimeFormat) }, true},
+	{"RFC 850", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05 GMT") }, true},
+	{"asctime", func(t time.Time) string { return t.UTC().Format(time.ANSIC) }, true},
+	{"IMF-fixdate UTC zone", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 2006 15:04:05 UTC") }, true},
+	{"IMF-fixdate numeric offset", func(t time.Time) string { return t.In(time.FixedZone("", 3600)).Format(time.RFC1123Z) }, true},
+	{"RFC 3339", func(t time.Time) string { return t.UTC().Format(time.RFC3339) }, false},
+	{"not a date", func(time.Time) string { return "not-a-date" }, false},
+}
+
+// testCopySourceDateFormats copies to path with an
+// x-amz-copy-source-if-modified-since equal to the source Last-Modified and
+// an x-amz-copy-source-if-unmodified-since a second before it, in each of
+// the conditionalReadDateFormats. A parsed date fails the copy, an ignored
+// one lets it through.
+func testCopySourceDateFormats(s *S3Conf, s3client *s3.Client, bucket, path string) error {
+	key := "my-obj"
+	_, err := putObjectWithData(10, &s3.PutObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	}, s3client)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	head, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	lastModified := *head.LastModified
+
+	for _, format := range conditionalReadDateFormats {
+		for _, test := range []struct {
+			header string
+			date   time.Time
+			err    s3err.S3Error
+		}{
+			{"X-Amz-Copy-Source-If-Modified-Since", lastModified,
+				s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfModifiedSince)},
+			{"X-Amz-Copy-Source-If-Unmodified-Since", lastModified.Add(-time.Second),
+				s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfUnmodifiedSince)},
+		} {
+			value := format.format(test.date)
+			req, err := createSignedReq(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+				"s3", s.awsRegion, "", nil, time.Now(), map[string]string{
+					"X-Amz-Copy-Source": fmt.Sprintf("%s/%s", bucket, key),
+					test.header:         value,
+				})
+			if err != nil {
+				return err
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return err
+			}
+
+			if format.parsed {
+				if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+					return fmt.Errorf("%s %s %q: %w", format.name, test.header, value, err)
+				}
+				continue
+			}
+
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("%s %s %q: expected the date to be ignored, instead got %v: %s",
+					format.name, test.header, value, resp.StatusCode, body)
+			}
+		}
+	}
+
+	return nil
+}
+
+// ifMatchTimeResult is what S3 makes of an x-amz-if-match-*-time date.
+type ifMatchTimeResult int
+
+const (
+	// ifMatchTimeExact parses to the instant written.
+	ifMatchTimeExact ifMatchTimeResult = iota
+	// ifMatchTimeYearAsWritten parses with its two-digit year read as
+	// written, so the date never matches and its precondition fails.
+	ifMatchTimeYearAsWritten
+	// ifMatchTimeInvalid fails the request with Invalid Date.
+	ifMatchTimeInvalid
+)
+
+// ifMatchTimeFormat writes an x-amz-if-match-*-time date in one format.
+type ifMatchTimeFormat struct {
+	name   string
+	format func(time.Time) string
+	result ifMatchTimeResult
+}
+
+// ifMatchTimeDateFormats are x-amz-if-match-last-modified-time and
+// x-amz-if-match-initiated-time date formats, as S3 reads them: RFC 2822
+// dates with names in any case, RFC 822 zones and comments, full day and
+// month names with a GMT or Z zone, RFC 850 and asctime dates.
+var ifMatchTimeDateFormats = []ifMatchTimeFormat{
+	{"IMF-fixdate", func(t time.Time) string { return t.UTC().Format(http.TimeFormat) }, ifMatchTimeExact},
+	{"RFC 850", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"asctime", func(t time.Time) string { return t.UTC().Format(time.ANSIC) }, ifMatchTimeExact},
+	{"IMF-fixdate lowercase", func(t time.Time) string { return strings.ToLower(t.UTC().Format(http.TimeFormat)) }, ifMatchTimeExact},
+	{"IMF-fixdate numeric offset", func(t time.Time) string { return t.In(time.FixedZone("", 3600)).Format(time.RFC1123Z) }, ifMatchTimeExact},
+	{"IMF-fixdate PST zone", func(t time.Time) string {
+		return t.In(time.FixedZone("PST", -8*3600)).Format("Mon, 02 Jan 2006 15:04:05 MST")
+	}, ifMatchTimeExact},
+	{"IMF-fixdate lowercase EDT zone", func(t time.Time) string {
+		return strings.ToLower(t.In(time.FixedZone("EDT", -4*3600)).Format("Mon, 02 Jan 2006 15:04:05 MST"))
+	}, ifMatchTimeExact},
+	{"IMF-fixdate two-digit year", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate no weekday", func(t time.Time) string { return t.UTC().Format("02 Jan 2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate full weekday", func(t time.Time) string { return t.UTC().Format("Monday, 02 Jan 2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate full month", func(t time.Time) string { return t.UTC().Format("Mon, 02 January 2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate comment", func(t time.Time) string { return t.UTC().Format(http.TimeFormat) + " (comment)" }, ifMatchTimeExact},
+	{"IMF-fixdate repeated spaces", func(t time.Time) string { return t.UTC().Format("Mon,  02  Jan  2006  15:04:05  GMT") }, ifMatchTimeExact},
+	{"RFC 850 four-digit year", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 abbreviated weekday", func(t time.Time) string { return t.UTC().Format("Mon, 02-Jan-06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 one-digit day", func(t time.Time) string { return t.UTC().Format("Monday, 2-Jan-06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 no comma", func(t time.Time) string { return t.UTC().Format("Monday 02-Jan-2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 Z zone", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-2006 15:04:05 Z") }, ifMatchTimeExact},
+	{"asctime lowercase", func(t time.Time) string { return strings.ToLower(t.UTC().Format(time.ANSIC)) }, ifMatchTimeExact},
+	{"asctime full names", func(t time.Time) string { return t.UTC().Format("Monday January _2 15:04:05 2006") }, ifMatchTimeExact},
+	{"IMF-fixdate full weekday two-digit year", func(t time.Time) string {
+		return t.UTC().Format("Monday, 02 Jan 06 15:04:05 GMT")
+	}, ifMatchTimeYearAsWritten},
+	{"RFC 850 Z zone two-digit year", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05 Z") }, ifMatchTimeYearAsWritten},
+	{"asctime two-digit year", func(t time.Time) string { return t.UTC().Format("Mon Jan _2 15:04:05 06") }, ifMatchTimeYearAsWritten},
+	{"IMF-fixdate UTC zone", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 2006 15:04:05 UTC") }, ifMatchTimeInvalid},
+	{"IMF-fixdate wrong weekday", func(t time.Time) string {
+		return t.UTC().Add(24*time.Hour).Format("Mon") + t.UTC().Format(", 02 Jan 2006 15:04:05 GMT")
+	}, ifMatchTimeInvalid},
+	{"IMF-fixdate comment before the zone", func(t time.Time) string {
+		return t.UTC().Format("Mon, 02 Jan 2006 15:04:05") + " (comment) GMT"
+	}, ifMatchTimeInvalid},
+	{"IMF-fixdate full weekday PST zone", func(t time.Time) string {
+		return t.In(time.FixedZone("PST", -8*3600)).Format("Monday, 02 Jan 2006 15:04:05 MST")
+	}, ifMatchTimeInvalid},
+	{"RFC 850 PST zone", func(t time.Time) string {
+		return t.In(time.FixedZone("PST", -8*3600)).Format("Monday, 02-Jan-06 15:04:05 MST")
+	}, ifMatchTimeInvalid},
+	{"RFC 850 lowercase gmt", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05") + " gmt" }, ifMatchTimeInvalid},
+	{"RFC 3339", func(t time.Time) string { return t.UTC().Format(time.RFC3339) }, ifMatchTimeInvalid},
+	{"not a date", func(time.Time) string { return "not-a-date" }, ifMatchTimeInvalid},
+	{"empty", func(time.Time) string { return "" }, ifMatchTimeInvalid},
 }
