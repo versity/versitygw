@@ -67,8 +67,9 @@ func IsArnShaped(value string) bool {
 }
 
 // NewSession builds a session of role with freshly generated credentials,
-// valid for durationSeconds from now. It is not stored.
-func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now time.Time, durationSeconds int32) (types.Session, error) {
+// valid for durationSeconds from now, whose session token is at least
+// minTokenSize characters long. It is not stored.
+func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now time.Time, durationSeconds, minTokenSize int32) (types.Session, error) {
 	accessKeyID, err := GenerateTempAccessKeyID()
 	if err != nil {
 		return types.Session{}, err
@@ -77,7 +78,7 @@ func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now tim
 	if err != nil {
 		return types.Session{}, err
 	}
-	sessionToken, err := GenerateSessionToken()
+	sessionToken, err := GenerateSessionToken(minTokenSize)
 	if err != nil {
 		return types.Session{}, err
 	}

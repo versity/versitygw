@@ -69,13 +69,20 @@ func (r *AssumeRoleResponse) SetRequestID(requestID string) {
 	r.ResponseMetadata.RequestID = requestID
 }
 
+// AssumeRoleResult and AssumeRoleWithWebIdentityResult keep the element
+// order of STS's own responses. Both always carry the three token size
+// fields, whether or not a session policy was passed.
 type AssumeRoleResult struct {
 	AssumedRoleUser AssumedRoleUser
 	Credentials     Credentials
-	// PackedPolicySize is a percentage indicating how close the request's
-	// session policy came to its size quota; nil, and therefore omitted,
-	// when no session Policy parameter was supplied.
-	PackedPolicySize *int64 `xml:",omitempty"`
+	// PackedPolicySize is deprecated, and STS reports in it the same value
+	// as in SessionTokenUtilization.
+	PackedPolicySize int32
+	// SessionTokenSize is the length of Credentials.SessionToken in bytes.
+	SessionTokenSize int32
+	// SessionTokenUtilization is the percentage, rounded down, of the
+	// maximum session token size that Credentials.SessionToken takes.
+	SessionTokenUtilization int32
 }
 
 type AssumeRoleWithWebIdentityResponse struct {
@@ -89,15 +96,17 @@ func (r *AssumeRoleWithWebIdentityResponse) SetRequestID(requestID string) {
 }
 
 type AssumeRoleWithWebIdentityResult struct {
-	Audience                    string `xml:",omitempty"`
-	AssumedRoleUser             AssumedRoleUser
-	Provider                    string
-	Credentials                 Credentials
+	Audience        string `xml:",omitempty"`
+	AssumedRoleUser AssumedRoleUser
+	Provider        string
+	Credentials     Credentials
+	// PackedPolicySize, SessionTokenSize and SessionTokenUtilization are as
+	// in AssumeRoleResult. STS puts SubjectFromWebIdentityToken between
+	// the deprecated field and the other two.
+	PackedPolicySize            int32
 	SubjectFromWebIdentityToken string
-	// PackedPolicySize is a percentage indicating how close the request's
-	// session policy came to its size quota; nil (and therefore omitted,
-	// matching AWS) when no session Policy parameter was supplied.
-	PackedPolicySize *int64 `xml:",omitempty"`
+	SessionTokenSize            int32
+	SessionTokenUtilization     int32
 }
 
 type GetCallerIdentityResponse struct {
