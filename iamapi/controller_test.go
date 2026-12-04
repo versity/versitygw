@@ -3823,23 +3823,32 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
 		return signed
 	}
 
-	assume := func(t *testing.T, token, sessionName string) *http.Response {
+	assumeWith := func(t *testing.T, token, sessionName string, extra url.Values) *http.Response {
 		t.Helper()
-		return doSTSAction(t, server, url.Values{
+		params := url.Values{
 			"Action":           {"AssumeRoleWithWebIdentity"},
 			"RoleArn":          {"arn:aws:iam::000000000000:role/spire-role"},
 			"RoleSessionName":  {sessionName},
 			"WebIdentityToken": {token},
-		})
+		}
+		for key, values := range extra {
+			params[key] = values
+		}
+		return doSTSAction(t, server, params)
+	}
+	assume := func(t *testing.T, token, sessionName string) *http.Response {
+		t.Helper()
+		return assumeWith(t, token, sessionName, nil)
 	}
 
 	t.Run("correctly signed token is accepted", func(t *testing.T) {
 		resp := assume(t, signedToken(t, key, "spiffe://example.org/ns/default/sa/versitygw"), "spire-session")
+		body := readBody(t, resp)
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, body)
 		}
 		var out iamtypes.AssumeRoleWithWebIdentityResponse
-		unmarshalXML(t, readBody(t, resp), &out)
+		unmarshalXML(t, body, &out)
 		if out.Result.SubjectFromWebIdentityToken != "spiffe://example.org/ns/default/sa/versitygw" {
 			t.Errorf("SubjectFromWebIdentityToken = %q", out.Result.SubjectFromWebIdentityToken)
 		}
@@ -3848,6 +3857,37 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
 		}
 		if out.Result.Credentials.SessionToken == "" || out.Result.Credentials.AccessKeyId == "" {
 			t.Errorf("no session credentials returned: %+v", out.Result.Credentials)
+		}
+		// STS puts SubjectFromWebIdentityToken between the deprecated
+		// PackedPolicySize and the other two token size fields.
+		tokenSizes := regexp.MustCompile(`</Credentials>\s*<PackedPolicySize>\d+</PackedPolicySize>\s*` +
+			`<SubjectFromWebIdentityToken>[^<]*</SubjectFromWebIdentityToken>\s*` +
+			`<SessionTokenSize>\d+</SessionTokenSize>\s*<SessionTokenUtilization>\d+</SessionTokenUtilization>\s*</AssumeRoleWithWebIdentityResult>`)
+		if !tokenSizes.MatchString(body) {
+			t.Errorf("token size fields missing or out of order: %s", body)
+		}
+		requireTokenSizeFields(t, out.Result.Credentials.SessionToken,
+			out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
+	})
+
+	t.Run("MinimumSessionTokenSize pads the session token", func(t *testing.T) {
+		resp := assumeWith(t, signedToken(t, key, "padded"), "padded-session", url.Values{"MinimumSessionTokenSize": {"3001"}})
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, body)
+		}
+		var out iamtypes.AssumeRoleWithWebIdentityResponse
+		unmarshalXML(t, body, &out)
+		creds := out.Result.Credentials
+		if len(creds.SessionToken) != 3004 {
+			t.Fatalf("session token is %d bytes, want 3004", len(creds.SessionToken))
+		}
+		requireTokenSizeFields(t, creds.SessionToken,
+			out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
+		resp = doSignedSTSAction(t, server, creds.AccessKeyId, creds.SecretAccessKey, creds.SessionToken,
+			url.Values{"Action": {"GetCallerIdentity"}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GetCallerIdentity with the padded token: status = %d, body=%s", resp.StatusCode, readBody(t, resp))
 		}
 	})
 
@@ -4249,6 +4289,76 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityValidationErrors(t *testing.T)
 			wantErrType: "Sender",
 			wantCode:    "ValidationError",
 			wantMessage: "1 validation error detected: Value at 'webIdentityToken' failed to satisfy constraint: Member must have length greater than or equal to 4",
+		},
+		{
+			name: "MinimumSessionTokenSize above the maximum",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"4097"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '4097' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name: "MinimumSessionTokenSize below zero",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"-1"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '-1' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value greater than or equal to 0",
+		},
+		{
+			name: "MinimumSessionTokenSize that is not a number",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"abc"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "MalformedInput",
+		},
+		{
+			name: "empty MinimumSessionTokenSize",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {""}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "MalformedInput",
+			wantMessage: "missing value for decimal type",
+		},
+		{
+			name: "a malformed MinimumSessionTokenSize is reported before any constraint",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"a"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"abc"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "MalformedInput",
+		},
+		{
+			name: "MinimumSessionTokenSize's range is reported after the other parameters'",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"5000"}, "DurationSeconds": {"100"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '100' at 'durationSeconds' failed to satisfy constraint: Member must have value greater than or equal to 900",
+		},
+		{
+			name: "MinimumSessionTokenSize's range is reported before a malformed session policy",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"5000"}, "Policy": {"not json"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '5000' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name: "MinimumSessionTokenSize's range is reported before the token is parsed",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {"not-a-real-jwt-token"}, "MinimumSessionTokenSize": {"5000"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '5000' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
 		},
 		{
 			name:        "nonexistent role",

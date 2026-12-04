@@ -537,6 +537,10 @@ func MalformedInput() Error {
 	return newSenderError("MalformedInput", "", http.StatusBadRequest)
 }
 
+func MalformedInputMissingDecimal() Error {
+	return newSenderError("MalformedInput", "missing value for decimal type", http.StatusBadRequest)
+}
+
 func MalformedPolicyDocument(message string) Error {
 	return newSenderError("MalformedPolicyDocument", message, http.StatusBadRequest)
 }
@@ -690,6 +694,14 @@ func DurationSecondsTooLow(value string) Error {
 
 func DurationSecondsTooHigh(value string) Error {
 	return ValidationError(fmt.Sprintf("1 validation error detected: Value '%s' at 'durationSeconds' failed to satisfy constraint: Member must have value less than or equal to 43200", value))
+}
+
+func MinimumSessionTokenSizeTooLow(value int32) Error {
+	return ValidationError(fmt.Sprintf("1 validation error detected: Value '%d' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value greater than or equal to 0", value))
+}
+
+func MinimumSessionTokenSizeTooHigh(value int32) Error {
+	return ValidationError(fmt.Sprintf("1 validation error detected: Value '%d' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096", value))
 }
 
 func DurationExceedsMaxSessionDuration() Error {

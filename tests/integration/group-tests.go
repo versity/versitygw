@@ -1850,6 +1850,9 @@ func TestIAMAssumeRole(ts *TestState) {
 	ts.Run(IAMAssumeRole_mfa_not_supported)
 	ts.Run(IAMAssumeRole_success)
 	ts.Run(IAMAssumeRole_response_wire_shape)
+	ts.Run(IAMAssumeRole_session_token_size_fields)
+	ts.Run(IAMAssumeRole_minimum_session_token_size)
+	ts.Run(IAMAssumeRole_minimum_session_token_size_invalid)
 	ts.Run(IAMAssumeRole_presigned_url)
 	ts.Run(IAMAssumeRole_unresolved_role_arn)
 	ts.Run(IAMAssumeRole_account_trust_requires_identity_policy)
@@ -1892,6 +1895,7 @@ func TestIAMAssumeRoleWithWebIdentity(ts *TestState) {
 	ts.Run(IAMAssumeRoleWithWebIdentity_provider_id_rejected)
 	ts.Run(IAMAssumeRoleWithWebIdentity_session_policy_too_large)
 	ts.Run(IAMAssumeRoleWithWebIdentity_session_policy_invalid)
+	ts.Run(IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid)
 	ts.Run(IAMAssumeRoleWithWebIdentity_oaud_condition_matches)
 	ts.Run(IAMAssumeRoleWithWebIdentity_oaud_condition_mismatch)
 	ts.Run(IAMAssumeRoleWithWebIdentity_issuer_trailing_slash_mismatch)
@@ -2060,6 +2064,7 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_bucket_policy_deny_overrides_role_allow)
 	ts.Run(S3IAMSession_missing_and_wrong_security_token)
 	ts.Run(S3IAMSession_presigned_url_with_session_credentials)
+	ts.Run(S3IAMSession_padded_session_token)
 	ts.Run(S3IAMSession_deleted_role_denies)
 	ts.Run(S3IAMSession_create_bucket_via_role_policy)
 	ts.Run(S3IAMSession_governance_bypass_via_role_policy)
@@ -2586,6 +2591,7 @@ func GetIntTests() IntTests {
 		"S3IAMSession_create_bucket_via_role_policy":                                       S3IAMSession_create_bucket_via_role_policy,
 		"S3IAMSession_deleted_role_denies":                                                 S3IAMSession_deleted_role_denies,
 		"S3IAMSession_presigned_url_with_session_credentials":                              S3IAMSession_presigned_url_with_session_credentials,
+		"S3IAMSession_padded_session_token":                                                S3IAMSession_padded_session_token,
 		"S3IAMSession_missing_and_wrong_security_token":                                    S3IAMSession_missing_and_wrong_security_token,
 		"S3IAMSession_bucket_policy_deny_overrides_role_allow":                             S3IAMSession_bucket_policy_deny_overrides_role_allow,
 		"S3IAMSession_session_policy_filters_bucket_policy_grant":                          S3IAMSession_session_policy_filters_bucket_policy_grant,
@@ -3101,6 +3107,9 @@ func GetIntTests() IntTests {
 		"IAMAssumeRole_mfa_not_supported":                                                  IAMAssumeRole_mfa_not_supported,
 		"IAMAssumeRole_success":                                                            IAMAssumeRole_success,
 		"IAMAssumeRole_response_wire_shape":                                                IAMAssumeRole_response_wire_shape,
+		"IAMAssumeRole_session_token_size_fields":                                          IAMAssumeRole_session_token_size_fields,
+		"IAMAssumeRole_minimum_session_token_size":                                         IAMAssumeRole_minimum_session_token_size,
+		"IAMAssumeRole_minimum_session_token_size_invalid":                                 IAMAssumeRole_minimum_session_token_size_invalid,
 		"IAMAssumeRole_presigned_url":                                                      IAMAssumeRole_presigned_url,
 		"IAMAssumeRole_unresolved_role_arn":                                                IAMAssumeRole_unresolved_role_arn,
 		"IAMAssumeRole_account_trust_requires_identity_policy":                             IAMAssumeRole_account_trust_requires_identity_policy,
@@ -3140,6 +3149,7 @@ func GetIntTests() IntTests {
 		"IAMAssumeRoleWithWebIdentity_provider_id_rejected":                                IAMAssumeRoleWithWebIdentity_provider_id_rejected,
 		"IAMAssumeRoleWithWebIdentity_session_policy_too_large":                            IAMAssumeRoleWithWebIdentity_session_policy_too_large,
 		"IAMAssumeRoleWithWebIdentity_session_policy_invalid":                              IAMAssumeRoleWithWebIdentity_session_policy_invalid,
+		"IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid":                  IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid,
 		"IAMAssumeRoleWithWebIdentity_oaud_condition_matches":                              IAMAssumeRoleWithWebIdentity_oaud_condition_matches,
 		"IAMAssumeRoleWithWebIdentity_oaud_condition_mismatch":                             IAMAssumeRoleWithWebIdentity_oaud_condition_mismatch,
 		"IAMAssumeRoleWithWebIdentity_issuer_trailing_slash_mismatch":                      IAMAssumeRoleWithWebIdentity_issuer_trailing_slash_mismatch,
