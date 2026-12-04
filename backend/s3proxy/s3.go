@@ -853,11 +853,19 @@ func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 		input.SSECustomerKeyMD5 = nil
 	}
 
-	// streaming backend is not seekable,
-	// use unsigned payload for streaming ops
-	output, err := s.client.UploadPart(ctx, input, s3.WithAPIOptions(
-		v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware,
-	))
+	optFns := []func(*s3.Options){
+		// streaming backend is not seekable,
+		// use unsigned payload for streaming ops
+		s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
+	}
+	if input.ChecksumAlgorithm == "" {
+		// no client checksum: don't add the SDK's default CRC32, so the
+		// upstream answers exactly as it would answer the client directly
+		optFns = append(optFns, func(o *s3.Options) {
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		})
+	}
+	output, err := s.client.UploadPart(ctx, input, optFns...)
 	return output, handleError(err)
 }
 
@@ -1078,8 +1086,16 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		}
 	}
 
-	// streaming backend is not seekable,
-	// use unsigned payload for streaming ops
+	optFns := []func(*s3.Options){
+		// streaming backend is not seekable,
+		// use unsigned payload for streaming ops
+		s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
+	}
+	if input.ChecksumAlgorithm == "" {
+		optFns = append(optFns, func(o *s3.Options) {
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		})
+	}
 	output, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:                    input.Bucket,
 		Key:                       input.Key,
@@ -1121,9 +1137,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		SSEKMSEncryptionContext:   input.SSEKMSEncryptionContext,
 		SSEKMSKeyId:               input.SSEKMSKeyId,
 		WebsiteRedirectLocation:   input.WebsiteRedirectLocation,
-	}, s3.WithAPIOptions(
-		v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware,
-	))
+	}, optFns...)
 	if err != nil {
 		return s3response.PutObjectOutput{}, handleError(err)
 	}
