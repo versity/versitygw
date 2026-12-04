@@ -1600,10 +1600,12 @@ func IAMAssumeRole_role_chaining_duration_limit(s *S3Conf) error {
 	})
 }
 
-// IAMAssumeRole_session_of_deleted_role verifies a session that has
-// outlived its role can assume no role at all, not even one whose trust
-// policy names every principal, and that recreating the role under the same
-// name does not hand its old sessions the trust the new one was given.
+// IAMAssumeRole_session_of_deleted_role verifies a session of a deleted role
+// can assume no role at all, not even one whose trust policy names every
+// principal: like AWS, STS no longer accepts the session's access key and
+// answers InvalidClientTokenId. Recreating the role under the same name does
+// not bring the session back, so it cannot pick up the trust the new role is
+// given either.
 func IAMAssumeRole_session_of_deleted_role(s *S3Conf) error {
 	testName := "IAMAssumeRole_session_of_deleted_role"
 	return iamActionHandler(s, testName, func(root *iam.Client) error {
@@ -1638,31 +1640,35 @@ func IAMAssumeRole_session_of_deleted_role(s *S3Conf) error {
 			return err
 		}
 		stale := roleSession(s, callerName, out)
-		wantOutcomes := func(when string, allowed bool) error {
-			for _, target := range []string{namesRole, everyone} {
+		targets := []string{namesRole, everyone}
+
+		for _, target := range targets {
+			_, err := assumeRoleAs(stale, &sts.AssumeRoleInput{RoleArn: aws.String(target)})
+			if err := wantAssumeRoleAllowed(stale, target, err); err != nil {
+				return fmt.Errorf("while the role exists: %w", err)
+			}
+		}
+		wantRejected := func(when string) error {
+			for _, target := range targets {
 				_, err := assumeRoleAs(stale, &sts.AssumeRoleInput{RoleArn: aws.String(target)})
-				if err := wantAssumeRoleOutcome(stale, target, allowed, err); err != nil {
-					return fmt.Errorf("%s: %w", when, err)
+				if err := checkIAMApiErr(err, iamerr.GetAPIError(iamerr.ErrInvalidClientTokenID)); err != nil {
+					return fmt.Errorf("%s: assume %s: %w", when, target, err)
 				}
 			}
 			return nil
 		}
 
-		if err := wantOutcomes("while the role exists", true); err != nil {
-			return err
-		}
-
 		if err := deleteIAMRole(root, callerName); err != nil {
 			return err
 		}
-		if err := wantOutcomes("after the role was deleted", false); err != nil {
+		if err := wantRejected("after the role was deleted"); err != nil {
 			return err
 		}
 
 		if _, err := createIAMRole(root, &iam.CreateRoleInput{RoleName: aws.String(callerName), AssumeRolePolicyDocument: aws.String(callerTrust)}); err != nil {
 			return err
 		}
-		return wantOutcomes("after the role was recreated", false)
+		return wantRejected("after the role was recreated")
 	})
 }
 

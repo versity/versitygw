@@ -468,7 +468,11 @@ func TestVerifyIAMPolicyResourceScopedAllowDeniesDifferentResource(t *testing.T)
 		"User: arn:aws:iam::000000000000:user/gina is not authorized to perform: iam:GetRole because no identity-based policy allows the iam:GetRole action")
 }
 
-func TestVerifyIAMPolicySessionDeniedWhenStoredRoleIDNoLongerMatches(t *testing.T) {
+// A session minted against an earlier role of the same name — one whose
+// RoleID no longer matches the role on record — does not authenticate, even
+// though the current role would allow the action: AWS does not hand a
+// recreated role's permissions to its predecessor's sessions.
+func TestVerifyIAMAuthRejectsSessionWhenStoredRoleIDNoLongerMatches(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 	session := createTestSession(t, server, "role-mismatch",
 		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetUser","Resource":"*"}]}`, "")
@@ -485,8 +489,7 @@ func TestVerifyIAMPolicySessionDeniedWhenStoredRoleIDNoLongerMatches(t *testing.
 
 	resp := doSignedIAMActionAs(t, server, stale.AccessKeyId, stale.SecretAccessKey, stale.SessionToken,
 		url.Values{"Action": {"GetUser"}, "UserName": {""}})
-	requireIAMError(t, resp, http.StatusForbidden, "Sender", "AccessDenied",
-		"User: arn:aws:sts::000000000000:assumed-role/role-mismatch/my-session is not authorized to perform: iam:GetUser because no identity-based policy allows the iam:GetUser action")
+	requireIAMError(t, resp, http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
 }
 
 func TestVerifyIAMPolicySessionPolicyCannotWidenRolePermissions(t *testing.T) {

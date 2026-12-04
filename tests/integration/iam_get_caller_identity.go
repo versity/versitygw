@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/versity/versitygw/iamapi/iamerr"
@@ -102,6 +103,95 @@ func IAMGetCallerIdentity_unknown_access_key(s *S3Conf) error {
 	return iamActionHandler(s, testName, func(_ *iam.Client) error {
 		_, err := getCallerIdentity(*s, "AKIAuNKNOWNACCESSKEYID", "does-not-matter")
 		return checkIAMApiErr(err, iamerr.GetAPIError(iamerr.ErrInvalidClientTokenID))
+	})
+}
+
+// IAMGetCallerIdentity_session_of_deleted_role verifies a session stops
+// authenticating once its role is deleted, as on AWS: even GetCallerIdentity,
+// which needs no permission at all, answers InvalidClientTokenId, and so does
+// every IAM action. The credential is rejected before its signature is
+// checked, so a wrong secret gets the same answer. Recreating the role under
+// the same name does not bring the session back, while a fresh session of
+// the new role works.
+func IAMGetCallerIdentity_session_of_deleted_role(s *S3Conf) error {
+	testName := "IAMGetCallerIdentity_session_of_deleted_role"
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		trust := trustAllowingAWS(user.arn)
+		roleName, roleArn, cleanupRole, err := newAssumableRole(root, trust)
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+
+		out, err := assumeRoleAs(user, &sts.AssumeRoleInput{RoleArn: aws.String(roleArn)})
+		if err != nil {
+			return err
+		}
+		stale := roleSession(s, roleName, out)
+
+		getCallerIdentityAs := func(secret string) (*sts.GetCallerIdentityOutput, error) {
+			return getCallerIdentityWithSessionCreds(stale.conf, stale.conf.awsID, secret, stale.sessionToken)
+		}
+		listRolesAs := func(secret string) error {
+			cfg := stale.conf.iamConfig()
+			cfg.Credentials = credentials.NewStaticCredentialsProvider(stale.conf.awsID, secret, stale.sessionToken)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := iam.NewFromConfig(cfg).ListRoles(ctx, &iam.ListRolesInput{})
+			return err
+		}
+
+		identity, err := getCallerIdentityAs(stale.conf.awsSecret)
+		if err != nil {
+			return fmt.Errorf("while the role exists: %w", err)
+		}
+		if got := aws.ToString(identity.Arn); got != stale.arn {
+			return fmt.Errorf("while the role exists: Arn = %q, want %q", got, stale.arn)
+		}
+
+		invalid := iamerr.GetAPIError(iamerr.ErrInvalidClientTokenID)
+		wantRejected := func(when string) error {
+			for name, secret := range map[string]string{"right secret": stale.conf.awsSecret, "wrong secret": "not-the-session-secret"} {
+				_, err := getCallerIdentityAs(secret)
+				if err := checkIAMApiErr(err, invalid); err != nil {
+					return fmt.Errorf("%s: GetCallerIdentity with the %s: %w", when, name, err)
+				}
+				if err := checkIAMApiErr(listRolesAs(secret), invalid); err != nil {
+					return fmt.Errorf("%s: ListRoles with the %s: %w", when, name, err)
+				}
+			}
+			return nil
+		}
+
+		if err := deleteIAMRole(root, roleName); err != nil {
+			return err
+		}
+		if err := wantRejected("after the role was deleted"); err != nil {
+			return err
+		}
+
+		if _, err := createIAMRole(root, &iam.CreateRoleInput{RoleName: aws.String(roleName), AssumeRolePolicyDocument: aws.String(trust)}); err != nil {
+			return err
+		}
+		if err := wantRejected("after the role was recreated"); err != nil {
+			return err
+		}
+
+		out, err = assumeRoleAs(user, &sts.AssumeRoleInput{RoleArn: aws.String(roleArn), RoleSessionName: aws.String("fresh")})
+		if err != nil {
+			return fmt.Errorf("assume the recreated role: %w", err)
+		}
+		fresh := roleSession(s, roleName, out)
+		if _, err := getCallerIdentityWithSessionCreds(fresh.conf, fresh.conf.awsID, fresh.conf.awsSecret, fresh.sessionToken); err != nil {
+			return fmt.Errorf("expected a session of the recreated role to authenticate: %w", err)
+		}
+		return nil
 	})
 }
 

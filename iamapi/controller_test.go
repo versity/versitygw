@@ -1668,10 +1668,9 @@ func TestIAMApiControllerRoleLastUsed(t *testing.T) {
 }
 
 // TestIAMApiControllerRoleLastUsedNotRecordedForReplacedRole confirms a
-// session that outlived its role does not attribute its own use to a
-// same-named replacement role: the session still authenticates (STS
-// credentials are self-contained), but the new role — which it was never
-// minted against — must still report as never used.
+// session of a deleted role does not attribute its use to a same-named
+// replacement role: the session no longer authenticates at all, and the new
+// role — which it was never minted against — still reports as never used.
 func TestIAMApiControllerRoleLastUsedNotRecordedForReplacedRole(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 	createTestRoleForTrust(t, server, "recreated-role", validTrustPolicy)
@@ -1703,9 +1702,7 @@ func TestIAMApiControllerRoleLastUsedNotRecordedForReplacedRole(t *testing.T) {
 
 	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
 		url.Values{"Action": {"GetCallerIdentity"}})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GetCallerIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
-	}
+	requireSTSError(t, resp, http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
 
 	if lastUsed := getRoleLastUsed(t, server, "recreated-role"); lastUsed == nil || lastUsed.LastUsedDate != nil {
 		t.Fatalf("replacement role RoleLastUsed = %#v, want the empty element", lastUsed)
@@ -4783,6 +4780,26 @@ func TestIAMApiControllerGetCallerIdentityWrongVersionIsInvalidAction(t *testing
 	requireSTSError(t, resp, http.StatusBadRequest, "Sender", "InvalidAction", "Could not find operation GetCallerIdentity for version "+iamAPIVersion)
 }
 
+// storeTestSessionAndRole stores session together with the role it names,
+// under the session's own RoleID and RoleArn: a session authenticates only
+// while the role it was minted against exists.
+func storeTestSessionAndRole(t *testing.T, server *IAMApiServer, session iamtypes.Session) {
+	t.Helper()
+	if _, err := server.store.CreateRole(context.Background(), iamtypes.Role{
+		Path:                     "/",
+		RoleName:                 session.RoleName,
+		RoleID:                   session.RoleID,
+		Arn:                      session.RoleArn,
+		CreateDate:               session.CreateDate,
+		AssumeRolePolicyDocument: validTrustPolicy,
+	}); err != nil {
+		t.Fatalf("CreateRole: %v", err)
+	}
+	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+}
+
 func TestIAMApiControllerGetCallerIdentityWithSession(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 
@@ -4798,9 +4815,7 @@ func TestIAMApiControllerGetCallerIdentityWithSession(t *testing.T) {
 		CreateDate:      now,
 		Expiration:      now.Add(time.Hour),
 	}
-	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
-		t.Fatalf("CreateSession: %v", err)
-	}
+	storeTestSessionAndRole(t, server, session)
 
 	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
 		url.Values{"Action": {"GetCallerIdentity"}})
@@ -4872,10 +4887,11 @@ func TestIAMApiControllerGetCallerIdentityWithExpiredSession(t *testing.T) {
 }
 
 // TestIAMApiControllerGetCallerIdentityWithSessionAfterRoleDeleted confirms
-// resolveSessionIdentity's documented behavior: a signature-valid, unexpired
-// session still authenticates and answers GetCallerIdentity even after its
-// assumed role has since been deleted — real STS credentials are
-// self-contained and don't re-check role existence on every call.
+// a session stops authenticating once its role is deleted, as on AWS: even
+// GetCallerIdentity, which needs no permission at all, answers
+// InvalidClientTokenId. That holds with a wrong secret too, since AWS
+// rejects the credential before checking its signature, and recreating the
+// role under the same name does not bring the session back.
 func TestIAMApiControllerGetCallerIdentityWithSessionAfterRoleDeleted(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 
@@ -4891,26 +4907,33 @@ func TestIAMApiControllerGetCallerIdentityWithSessionAfterRoleDeleted(t *testing
 		CreateDate:      now,
 		Expiration:      now.Add(time.Hour),
 	}
-	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
-		t.Fatalf("CreateSession: %v", err)
-	}
-	// Note: no CreateRole call — the role this session names never existed
-	// (or, equivalently, was deleted after the session was minted).
+	storeTestSessionAndRole(t, server, session)
 
-	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
-		url.Values{"Action": {"GetCallerIdentity"}})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GetCallerIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	getCallerIdentity := func(t *testing.T, secret string) *http.Response {
+		t.Helper()
+		return doSignedSTSAction(t, server, session.AccessKeyId, secret, session.SessionToken,
+			url.Values{"Action": {"GetCallerIdentity"}})
+	}
+	requireRejected := func(t *testing.T) {
+		t.Helper()
+		for name, secret := range map[string]string{"right secret": session.SecretAccessKey, "wrong secret": "wrongsecret"} {
+			t.Run(name, func(t *testing.T) {
+				requireSTSError(t, getCallerIdentity(t, secret), http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
+			})
+		}
 	}
 
-	var out iamtypes.GetCallerIdentityResponse
-	unmarshalXML(t, readBody(t, resp), &out)
-	if out.Result.Arn != "arn:aws:sts::000000000000:assumed-role/ephemeral-role/my-session" {
-		t.Fatalf("GetCallerIdentity session Arn = %q", out.Result.Arn)
+	if resp := getCallerIdentity(t, session.SecretAccessKey); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GetCallerIdentity before DeleteRole status = %d, body=%s", resp.StatusCode, readBody(t, resp))
 	}
-	if out.Result.UserId != "AROAtESTROLE987654321:my-session" {
-		t.Fatalf("GetCallerIdentity session UserId = %q", out.Result.UserId)
+
+	if resp := doIAMAction(t, server, url.Values{"Action": {"DeleteRole"}, "RoleName": {session.RoleName}}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("DeleteRole status = %d, body=%s", resp.StatusCode, readBody(t, resp))
 	}
+	t.Run("after the role was deleted", requireRejected)
+
+	createTestRoleForTrust(t, server, session.RoleName, validTrustPolicy)
+	t.Run("after the role was recreated", requireRejected)
 }
 
 // TestIAMApiControllerGetCallerIdentityIncorrectServiceScope confirms the
@@ -4977,9 +5000,7 @@ func TestIAMApiControllerGetCallerIdentityQueryAuthWithSessionToken(t *testing.T
 		CreateDate:      now,
 		Expiration:      now.Add(time.Hour),
 	}
-	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
-		t.Fatalf("CreateSession: %v", err)
-	}
+	storeTestSessionAndRole(t, server, session)
 
 	req := querySignedSTSRequest(t, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
 		"http://example.com/?Action=GetCallerIdentity&Version="+stsAPIVersion)
