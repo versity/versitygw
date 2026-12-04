@@ -429,6 +429,8 @@ func TestDeleteObjects(ts *TestState) {
 func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_non_existing_dst_bucket)
 	ts.Run(CopyObject_not_owned_source_bucket)
+	ts.Run(CopyObject_incorrect_expected_bucket_owner)
+	ts.Run(CopyObject_expected_bucket_owner)
 	ts.Run(CopyObject_copy_to_itself)
 	ts.Run(CopyObject_copy_to_itself_invalid_directive)
 	ts.Run(CopyObject_should_replace_tagging)
@@ -469,6 +471,7 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_success)
 	ts.Run(CopyObject_sse_c_invalid_copy_source_headers)
 	ts.Run(CopyObject_cross_bucket_server_side_copy)
+	ts.Run(CopyObject_source_bucket_expected_owner)
 	ts.Run(CopyObject_incorrect_source_bucket_expected_owner)
 	ts.Run(CopyObject_non_empty_body)
 }
@@ -544,6 +547,8 @@ func TestUploadPart(ts *TestState) {
 		ts.Run(UploadPart_no_checksum_with_full_object_checksum_type)
 		ts.Run(UploadPart_no_checksum_with_composite_checksum_type)
 		ts.Run(UploadPart_with_checksums_success)
+		ts.Run(UploadPart_concurrent_abort)
+		ts.Run(UploadPart_concurrent_complete)
 	}
 	ts.Run(UploadPart_success)
 	ts.Run(UploadPart_plain_body_with_decoded_length)
@@ -575,6 +580,7 @@ func TestUploadPartCopy(ts *TestState) {
 		ts.Run(UploadPartCopy_should_calculate_the_checksum)
 		ts.Run(UploadPartCopy_conditional_reads)
 	}
+	ts.Run(UploadPartCopy_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_incorrect_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_non_empty_body)
 }
@@ -3336,6 +3342,8 @@ func GetIntTests() IntTests {
 		"PutObject_aborted_plain_body":                                                     PutObject_aborted_plain_body,
 		"PutObject_plain_body_with_decoded_length":                                         PutObject_plain_body_with_decoded_length,
 		"UploadPart_plain_body_with_decoded_length":                                        UploadPart_plain_body_with_decoded_length,
+		"UploadPart_concurrent_abort":                                                      UploadPart_concurrent_abort,
+		"UploadPart_concurrent_complete":                                                   UploadPart_concurrent_complete,
 		"PutObject_plain_stores_aws_chunked_content_encoding":                              PutObject_plain_stores_aws_chunked_content_encoding,
 		"PutObject_unsigned_payload_with_aws_chunked_content_encoding":                     PutObject_unsigned_payload_with_aws_chunked_content_encoding,
 		"PutObject_tagging":                                                                PutObject_tagging,
@@ -3500,6 +3508,8 @@ func GetIntTests() IntTests {
 		"DeleteObjects_iam_all_locked":                                                     DeleteObjects_iam_all_locked,
 		"CopyObject_non_existing_dst_bucket":                                               CopyObject_non_existing_dst_bucket,
 		"CopyObject_not_owned_source_bucket":                                               CopyObject_not_owned_source_bucket,
+		"CopyObject_incorrect_expected_bucket_owner":                                       CopyObject_incorrect_expected_bucket_owner,
+		"CopyObject_expected_bucket_owner":                                                 CopyObject_expected_bucket_owner,
 		"CopyObject_copy_to_itself":                                                        CopyObject_copy_to_itself,
 		"CopyObject_copy_to_itself_invalid_directive":                                      CopyObject_copy_to_itself_invalid_directive,
 		"CopyObject_should_replace_tagging":                                                CopyObject_should_replace_tagging,
@@ -3535,6 +3545,7 @@ func GetIntTests() IntTests {
 		"CopyObject_with_special_characters":                                               CopyObject_with_special_characters,
 		"CopyObject_success":                                                               CopyObject_success,
 		"CopyObject_cross_bucket_server_side_copy":                                         CopyObject_cross_bucket_server_side_copy,
+		"CopyObject_source_bucket_expected_owner":                                          CopyObject_source_bucket_expected_owner,
 		"CopyObject_incorrect_source_bucket_expected_owner":                                CopyObject_incorrect_source_bucket_expected_owner,
 		"CopyObject_non_empty_body":                                                        CopyObject_non_empty_body,
 		"PutObjectTagging_non_existing_object":                                             PutObjectTagging_non_existing_object,
@@ -3611,6 +3622,7 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_greater_range_than_obj_size":                                       UploadPartCopy_greater_range_than_obj_size,
 		"UploadPartCopy_by_range_success":                                                  UploadPartCopy_by_range_success,
 		"UploadPartCopy_conditional_reads":                                                 UploadPartCopy_conditional_reads,
+		"UploadPartCopy_source_bucket_expected_owner":                                      UploadPartCopy_source_bucket_expected_owner,
 		"UploadPartCopy_incorrect_source_bucket_expected_owner":                            UploadPartCopy_incorrect_source_bucket_expected_owner,
 		"UploadPartCopy_non_empty_body":                                                    UploadPartCopy_non_empty_body,
 		"UploadPartCopy_should_copy_the_checksum":                                          UploadPartCopy_should_copy_the_checksum,

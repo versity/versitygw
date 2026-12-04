@@ -1033,8 +1033,15 @@ func UploadPartCopy_data_integrity_etag(s *S3Conf) error {
 	})
 }
 
+func UploadPartCopy_source_bucket_expected_owner(s *S3Conf) error {
+	return uploadPartCopySourceBucketExpectedOwner(s, "UploadPartCopy_source_bucket_expected_owner", s.awsID, nil)
+}
+
 func UploadPartCopy_incorrect_source_bucket_expected_owner(s *S3Conf) error {
-	testName := "UploadPartCopy_incorrect_source_bucket_expected_owner"
+	return uploadPartCopySourceBucketExpectedOwner(s, "UploadPartCopy_incorrect_source_bucket_expected_owner", "incorrect-owner", s3err.GetAPIError(s3err.ErrAccessDenied))
+}
+
+func uploadPartCopySourceBucketExpectedOwner(s *S3Conf, testName, owner string, expectedErr s3err.S3Error) error {
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcBucket := getBucketName()
 		err := setup(s, srcBucket)
@@ -1064,10 +1071,13 @@ func UploadPartCopy_incorrect_source_bucket_expected_owner(s *S3Conf) error {
 			CopySource:                getPtr(fmt.Sprintf("%v/%v", srcBucket, srcObj)),
 			UploadId:                  mp.UploadId,
 			PartNumber:                getPtr(int32(1)),
-			ExpectedSourceBucketOwner: getPtr("incorrect-owner"),
+			ExpectedSourceBucketOwner: &owner,
 		})
 		cancel()
-		return checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
+		if expectedErr == nil {
+			return err
+		}
+		return checkApiErr(err, expectedErr)
 	})
 }
 
