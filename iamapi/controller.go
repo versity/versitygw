@@ -1322,6 +1322,11 @@ func (c IAMApiController) ListOpenIDConnectProviderTags(ctx fiber.Ctx) (*Respons
 // shape, the root caller, the RoleArn's outline, MFA, authorization, the
 // requested duration, and last the session policy's grammar.
 func (c IAMApiController) AssumeRole(ctx fiber.Ctx) (*Response, error) {
+	minTokenSize, err := iamutil.ParseMinimumSessionTokenSize(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	rawRoleArn, ok := iamutil.RequestParam(ctx, "RoleArn")
 	if !ok || rawRoleArn == "" {
 		debuglogger.Logf("missing required AssumeRole parameter: RoleArn")
@@ -1366,6 +1371,9 @@ func (c IAMApiController) AssumeRole(ctx fiber.Ctx) (*Response, error) {
 		if err := policy.Validate("policy", sessionPolicy); err != nil {
 			return nil, err
 		}
+	}
+	if err := iamutil.ValidateMinimumSessionTokenSize(minTokenSize); err != nil {
+		return nil, err
 	}
 
 	// Each of these changes what the resulting session may do or how it is
@@ -1456,7 +1464,7 @@ func (c IAMApiController) AssumeRole(ctx fiber.Ctx) (*Response, error) {
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, now, durationSeconds)
+	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, now, durationSeconds, minTokenSize)
 	if err != nil {
 		return nil, err
 	}
@@ -1465,19 +1473,27 @@ func (c IAMApiController) AssumeRole(ctx fiber.Ctx) (*Response, error) {
 		return nil, err
 	}
 
+	utilization := iamutil.SessionTokenUtilization(session.SessionToken)
 	return &Response{Data: &types.AssumeRoleResponse{
 		Result: types.AssumeRoleResult{
 			AssumedRoleUser: types.AssumedRoleUser{
 				AssumedRoleId: role.RoleID + ":" + roleSessionName,
 				Arn:           iamutil.BuildAssumedRoleArn(iamutil.DefaultAccountID, role.RoleName, roleSessionName),
 			},
-			Credentials:      iamutil.SessionCredentials(session),
-			PackedPolicySize: iamutil.PackedPolicySize(sessionPolicy),
+			Credentials:             iamutil.SessionCredentials(session),
+			PackedPolicySize:        utilization,
+			SessionTokenSize:        int32(len(session.SessionToken)),
+			SessionTokenUtilization: utilization,
 		},
 	}}, nil
 }
 
 func (c IAMApiController) AssumeRoleWithWebIdentity(ctx fiber.Ctx) (*Response, error) {
+	minTokenSize, err := iamutil.ParseMinimumSessionTokenSize(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	rawRoleArn, ok := iamutil.RequestParam(ctx, "RoleArn")
 	if !ok || rawRoleArn == "" {
 		debuglogger.Logf("missing required AssumeRoleWithWebIdentity parameter: RoleArn")
@@ -1528,14 +1544,19 @@ func (c IAMApiController) AssumeRoleWithWebIdentity(ctx fiber.Ctx) (*Response, e
 	// identity-based permissions ∩ Session policy permissions, enforced by
 	// iammiddleware.VerifyIAMPolicy); it uses identity-policy grammar, not
 	// trust-policy grammar, same as PutUserPolicy/PutRolePolicy.
-	sessionPolicy, ok := iamutil.RequestParam(ctx, "Policy")
-	if ok && sessionPolicy != "" {
+	sessionPolicy, _ := iamutil.RequestParam(ctx, "Policy")
+	if sessionPolicy != "" {
 		if len(sessionPolicy) > policy.MaxSessionPolicyBytes {
 			return nil, iamerr.ValueTooLong("policy", policy.MaxSessionPolicyBytes)
 		}
 		if err := policy.Validate("policy", sessionPolicy); err != nil {
 			return nil, err
 		}
+	}
+	if err := iamutil.ValidateMinimumSessionTokenSize(minTokenSize); err != nil {
+		return nil, err
+	}
+	if sessionPolicy != "" {
 		if err := policy.Parse(sessionPolicy); err != nil {
 			return nil, err
 		}
@@ -1662,7 +1683,7 @@ func (c IAMApiController) AssumeRoleWithWebIdentity(ctx fiber.Ctx) (*Response, e
 		return nil, err
 	}
 
-	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, now, durationSeconds)
+	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, now, durationSeconds, minTokenSize)
 	if err != nil {
 		return nil, err
 	}
@@ -1674,6 +1695,7 @@ func (c IAMApiController) AssumeRoleWithWebIdentity(ctx fiber.Ctx) (*Response, e
 		return nil, err
 	}
 
+	utilization := iamutil.SessionTokenUtilization(session.SessionToken)
 	return &Response{Data: &types.AssumeRoleWithWebIdentityResponse{
 		Result: types.AssumeRoleWithWebIdentityResult{
 			Audience: audience,
@@ -1683,8 +1705,10 @@ func (c IAMApiController) AssumeRoleWithWebIdentity(ctx fiber.Ctx) (*Response, e
 			},
 			Provider:                    rawIssuer,
 			Credentials:                 iamutil.SessionCredentials(session),
+			PackedPolicySize:            utilization,
 			SubjectFromWebIdentityToken: subject,
-			PackedPolicySize:            iamutil.PackedPolicySize(sessionPolicy),
+			SessionTokenSize:            int32(len(session.SessionToken)),
+			SessionTokenUtilization:     utilization,
 		},
 	}}, nil
 }

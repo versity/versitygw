@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -464,8 +465,9 @@ func IAMAssumeRole_success(s *S3Conf) error {
 }
 
 // IAMAssumeRole_response_wire_shape verifies the raw response a client
-// parses: the STS namespace, the result's elements, PackedPolicySize only
-// when a session policy was passed, and the request id.
+// parses: the STS namespace, the result's elements, the three token size
+// fields after Credentials and in STS's order whether or not a session
+// policy was passed, and the request id.
 func IAMAssumeRole_response_wire_shape(s *S3Conf) error {
 	testName := "IAMAssumeRole_response_wire_shape"
 	return iamActionHandler(s, testName, func(root *iam.Client) error {
@@ -486,13 +488,14 @@ func IAMAssumeRole_response_wire_shape(s *S3Conf) error {
 		roleID := aws.ToString(roleOut.Role.RoleId)
 
 		sessionPolicy := policyDoc(accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: "*"})
+		tokenSizes := regexp.MustCompile(`</Credentials>\s*<PackedPolicySize>\d+</PackedPolicySize>\s*` +
+			`<SessionTokenSize>\d+</SessionTokenSize>\s*<SessionTokenUtilization>\d+</SessionTokenUtilization>\s*</AssumeRoleResult>`)
 		for _, tc := range []struct {
-			name       string
-			params     url.Values
-			wantPacked *int
+			name   string
+			params url.Values
 		}{
-			{"without a session policy", url.Values{}, nil},
-			{"with a session policy", url.Values{"Policy": {sessionPolicy}}, aws.Int(len(sessionPolicy) * 100 / 2048)},
+			{"without a session policy", url.Values{}},
+			{"with a session policy", url.Values{"Policy": {sessionPolicy}}},
 		} {
 			tc.params.Set("RoleArn", roleArn)
 			tc.params.Set("RoleSessionName", "wire-shape")
@@ -516,14 +519,171 @@ func IAMAssumeRole_response_wire_shape(s *S3Conf) error {
 			if _, err := time.Parse(time.RFC3339, creds.Expiration); err != nil {
 				return fmt.Errorf("%s: expected an RFC 3339 Expiration, instead got %q", tc.name, creds.Expiration)
 			}
-			switch {
-			case tc.wantPacked == nil && strings.Contains(raw, "PackedPolicySize"):
-				return fmt.Errorf("%s: expected no PackedPolicySize, instead got %s", tc.name, raw)
-			case tc.wantPacked != nil && (out.Result.PackedPolicySize == nil || *out.Result.PackedPolicySize != *tc.wantPacked):
-				return fmt.Errorf("%s: expected PackedPolicySize %d, instead got %v", tc.name, *tc.wantPacked, out.Result.PackedPolicySize)
+			if !tokenSizes.MatchString(raw) {
+				return fmt.Errorf("%s: expected PackedPolicySize, SessionTokenSize and SessionTokenUtilization after Credentials, instead got %s", tc.name, raw)
+			}
+			r := out.Result
+			if r.PackedPolicySize == nil || r.SessionTokenSize == nil || r.SessionTokenUtilization == nil {
+				return fmt.Errorf("%s: expected all three token size fields, instead got %s", tc.name, raw)
+			}
+			if err := checkTokenSizeFields(creds.SessionToken, int32(*r.PackedPolicySize), int32(*r.SessionTokenSize), int32(*r.SessionTokenUtilization)); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
 			}
 			if out.ResponseMetadata.RequestID == "" {
 				return fmt.Errorf("%s: expected a request id", tc.name)
+			}
+		}
+		return nil
+	})
+}
+
+// IAMAssumeRole_session_token_size_fields verifies the three token size
+// fields describe the session token whatever the session policy or session
+// name: SessionTokenSize is its length, and SessionTokenUtilization and the
+// deprecated PackedPolicySize are that length as a rounded-down percentage
+// of 4096. A session policy near its size limit is not reported as a share
+// of that limit.
+func IAMAssumeRole_session_token_size_fields(s *S3Conf) error {
+	testName := "IAMAssumeRole_session_token_size_fields"
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		_, roleArn, cleanupRole, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+
+		smallPolicy := policyDoc(accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: "*"})
+		var resources []string
+		for len(policyDoc(accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: resources})) < 1900 {
+			resources = append(resources, objectsArn("bucket-"+strings.ToLower(genRandString(20))))
+		}
+		largePolicy := policyDoc(accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: resources})
+
+		for _, tc := range []struct {
+			name  string
+			input *sts.AssumeRoleInput
+		}{
+			{"no session policy", &sts.AssumeRoleInput{}},
+			{"a small session policy", &sts.AssumeRoleInput{Policy: aws.String(smallPolicy)}},
+			{"a session policy near its size limit", &sts.AssumeRoleInput{Policy: aws.String(largePolicy)}},
+			{"the longest session name", &sts.AssumeRoleInput{RoleSessionName: aws.String(strings.Repeat("n", 64))}},
+		} {
+			tc.input.RoleArn = aws.String(roleArn)
+			out, err := assumeRoleAs(user, tc.input)
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			if err := checkAssumeRoleTokenSizes(out); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
+	})
+}
+
+// IAMAssumeRole_minimum_session_token_size verifies MinimumSessionTokenSize
+// pads the session token the way STS does: a size the token already reaches
+// changes nothing, a larger one gives a token of that size rounded up to a
+// multiple of 4, the token size fields describe the token returned, and a
+// padded token authenticates its session.
+func IAMAssumeRole_minimum_session_token_size(s *S3Conf) error {
+	testName := "IAMAssumeRole_minimum_session_token_size"
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		_, roleArn, cleanupRole, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+
+		base, err := assumeRoleAs(user, &sts.AssumeRoleInput{RoleArn: aws.String(roleArn)})
+		if err != nil {
+			return fmt.Errorf("AssumeRole without MinimumSessionTokenSize: %w", err)
+		}
+		natural := len(aws.ToString(base.Credentials.SessionToken))
+
+		for _, minSize := range []int32{0, 1, int32(natural), int32(natural) + 1, 1000, 1001, 1002, 1003, 2048, 4095, maxSessionTokenSize} {
+			out, err := assumeRoleAs(user, &sts.AssumeRoleInput{
+				RoleArn: aws.String(roleArn), MinimumSessionTokenSize: aws.Int32(minSize),
+			})
+			if err != nil {
+				return fmt.Errorf("MinimumSessionTokenSize %d: %w", minSize, err)
+			}
+			want := natural
+			if int(minSize) > natural {
+				want = (int(minSize) + 3) / 4 * 4
+			}
+			access := aws.ToString(out.Credentials.AccessKeyId)
+			secret := aws.ToString(out.Credentials.SecretAccessKey)
+			token := aws.ToString(out.Credentials.SessionToken)
+			if len(token) != want {
+				return fmt.Errorf("MinimumSessionTokenSize %d: expected a %d-byte session token, instead got %d bytes", minSize, want, len(token))
+			}
+			if err := checkAssumeRoleTokenSizes(out); err != nil {
+				return fmt.Errorf("MinimumSessionTokenSize %d: %w", minSize, err)
+			}
+
+			callerOut, err := getCallerIdentityWithSessionCreds(*s, access, secret, token)
+			if err != nil {
+				return fmt.Errorf("MinimumSessionTokenSize %d: GetCallerIdentity with the session credentials: %w", minSize, err)
+			}
+			if got, want := aws.ToString(callerOut.Arn), aws.ToString(out.AssumedRoleUser.Arn); got != want {
+				return fmt.Errorf("MinimumSessionTokenSize %d: expected GetCallerIdentity to report %q, instead got %q", minSize, want, got)
+			}
+		}
+		return nil
+	})
+}
+
+// IAMAssumeRole_minimum_session_token_size_invalid verifies the errors for a
+// MinimumSessionTokenSize that is not a 32-bit integer or is outside 0 to
+// 4096, and where they fall among other parameters' errors: a value that
+// does not parse beats every constraint, while the range is checked after
+// the other parameters'. All of them come before the caller is looked at,
+// so the root account, which may never assume a role, gets them too.
+func IAMAssumeRole_minimum_session_token_size_invalid(s *S3Conf) error {
+	testName := "IAMAssumeRole_minimum_session_token_size_invalid"
+	return iamActionHandler(s, testName, func(_ *iam.Client) error {
+		root := &s3IAMPrincipal{conf: *s}
+		for _, tc := range []struct {
+			name    string
+			params  url.Values
+			wantErr iamerr.Error
+		}{
+			{"above the maximum", url.Values{"MinimumSessionTokenSize": {"4097"}}, iamerr.MinimumSessionTokenSizeTooHigh(4097)},
+			{"below zero", url.Values{"MinimumSessionTokenSize": {"-1"}}, iamerr.MinimumSessionTokenSizeTooLow(-1)},
+			{"quoted as parsed", url.Values{"MinimumSessionTokenSize": {"+05000"}}, iamerr.MinimumSessionTokenSizeTooHigh(5000)},
+			{"the largest 32-bit integer", url.Values{"MinimumSessionTokenSize": {"2147483647"}}, iamerr.MinimumSessionTokenSizeTooHigh(2147483647)},
+			{"beyond 32 bits", url.Values{"MinimumSessionTokenSize": {"2147483648"}}, iamerr.MalformedInput()},
+			{"not a number", url.Values{"MinimumSessionTokenSize": {"abc"}}, iamerr.MalformedInput()},
+			{"not an integer", url.Values{"MinimumSessionTokenSize": {"1.5"}}, iamerr.MalformedInput()},
+			{"empty", url.Values{"MinimumSessionTokenSize": {""}}, iamerr.MalformedInputMissingDecimal()},
+			{"malformed, with a session name too short",
+				url.Values{"MinimumSessionTokenSize": {"abc"}, "RoleSessionName": {"a"}}, iamerr.MalformedInput()},
+			{"out of range, with a session name too short",
+				url.Values{"MinimumSessionTokenSize": {"5000"}, "RoleSessionName": {"a"}}, iamerr.ValueTooShort("roleSessionName", 2)},
+			{"out of range, with a duration too short",
+				url.Values{"MinimumSessionTokenSize": {"5000"}, "DurationSeconds": {"100"}}, iamerr.DurationSecondsTooLow("100")},
+		} {
+			tc.params.Set("RoleArn", roleArnFor("does-not-exist"))
+			if !tc.params.Has("RoleSessionName") {
+				tc.params.Set("RoleSessionName", "session1")
+			}
+			resp, err := sendAssumeRoleRaw(s, root, tc.params)
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			if err := checkSTSApiErr(resp, tc.wantErr); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
 			}
 		}
 		return nil
@@ -1837,24 +1997,32 @@ type assumeRoleXMLResponse struct {
 			SessionToken    string
 			Expiration      string
 		}
-		PackedPolicySize *int
+		PackedPolicySize        *int
+		SessionTokenSize        *int
+		SessionTokenUtilization *int
 	} `xml:"AssumeRoleResult"`
 	ResponseMetadata struct {
 		RequestID string `xml:"RequestId"`
 	}
 }
 
-// assumeRoleRaw sends an AssumeRole request with params, signed by caller,
-// and returns both the parsed response and its raw body.
-func assumeRoleRaw(s *S3Conf, caller *s3IAMPrincipal, params url.Values) (*assumeRoleXMLResponse, string, error) {
+// sendAssumeRoleRaw sends an AssumeRole request with params, signed by
+// caller, for parameter values an SDK client would never send.
+func sendAssumeRoleRaw(s *S3Conf, caller *s3IAMPrincipal, params url.Values) (*http.Response, error) {
 	params.Set("Action", "AssumeRole")
 	params.Set("Version", "2011-06-15")
 	req, err := createSignedReq(http.MethodPost, s.endpoint, "", caller.conf.awsID, caller.conf.awsSecret, "sts", iamAuthRegion, "",
 		[]byte(params.Encode()), time.Now().UTC(), map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	resp, err := s.httpClient.Do(req)
+	return s.httpClient.Do(req)
+}
+
+// assumeRoleRaw sends an AssumeRole request with params, signed by caller,
+// and returns both the parsed response and its raw body.
+func assumeRoleRaw(s *S3Conf, caller *s3IAMPrincipal, params url.Values) (*assumeRoleXMLResponse, string, error) {
+	resp, err := sendAssumeRoleRaw(s, caller, params)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1871,6 +2039,37 @@ func assumeRoleRaw(s *S3Conf, caller *s3IAMPrincipal, params url.Values) (*assum
 		return nil, "", fmt.Errorf("parse AssumeRole response: %w: %s", err, body)
 	}
 	return &out, string(body), nil
+}
+
+// maxSessionTokenSize is the largest session token STS issues, and the base
+// of SessionTokenUtilization.
+const maxSessionTokenSize = 4096
+
+// checkTokenSizeFields checks an AssumeRole or AssumeRoleWithWebIdentity
+// result's token size fields against the session token it carries: its
+// length, and that length as a rounded-down percentage of
+// maxSessionTokenSize in both SessionTokenUtilization and the deprecated
+// PackedPolicySize, as STS reports them.
+func checkTokenSizeFields(token string, packed, size, utilization int32) error {
+	wantSize := int32(len(token))
+	wantUtilization := wantSize * 100 / maxSessionTokenSize
+	if packed != wantUtilization || size != wantSize || utilization != wantUtilization {
+		return fmt.Errorf("expected PackedPolicySize, SessionTokenSize, SessionTokenUtilization %d, %d, %d, instead got %d, %d, %d",
+			wantUtilization, wantSize, wantUtilization, packed, size, utilization)
+	}
+	return nil
+}
+
+// checkAssumeRoleTokenSizes is checkTokenSizeFields for an SDK
+// AssumeRole output, whose fields are nil when the response lacks them.
+func checkAssumeRoleTokenSizes(out *sts.AssumeRoleOutput) error {
+	//lint:ignore SA1019 PackedPolicySize is deprecated, and STS still sends it.
+	packed := out.PackedPolicySize
+	if packed == nil || out.SessionTokenSize == nil || out.SessionTokenUtilization == nil {
+		return fmt.Errorf("expected PackedPolicySize, SessionTokenSize and SessionTokenUtilization, instead got %v, %v, %v",
+			packed, out.SessionTokenSize, out.SessionTokenUtilization)
+	}
+	return checkTokenSizeFields(aws.ToString(out.Credentials.SessionToken), *packed, *out.SessionTokenSize, *out.SessionTokenUtilization)
 }
 
 // sendPresigned sends a presigned request with no credentials of its own.
