@@ -32,6 +32,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/internal/novaluesclient"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -871,6 +872,42 @@ func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 	return output, handleError(err)
 }
 
+// checkSourceBucketOwner verifies x-amz-source-expected-bucket-owner against the
+// gateway ACL of the copy source bucket. The value names a gateway account, which
+// means nothing to the upstream service, so callers must not forward it.
+// Unlike POSIX, this check runs before the upstream sees the request, so a wrong
+// owner returns AccessDenied where POSIX would report NoSuchBucket (or, for
+// UploadPartCopy, NoSuchUpload).
+func (s *S3Proxy) checkSourceBucketOwner(ctx context.Context, copySource, expected *string) error {
+	if expected == nil || *expected == "" {
+		return nil
+	}
+
+	srcBucket, _, _, err := backend.ParseCopySource(backend.GetStringFromPtr(copySource))
+	if err != nil {
+		return err
+	}
+
+	data, err := s.getMetaBucketObjData(ctx, srcBucket, metaPrefixAcl, false)
+	if err != nil {
+		return handleError(err)
+	}
+	acl, err := auth.ParseACL(data)
+	if err != nil {
+		return err
+	}
+	if acl.Owner == "" {
+		if rootAccessKey, ok := ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string); ok {
+			acl.Owner = rootAccessKey
+		}
+	}
+	if acl.Owner != *expected {
+		return s3err.GetAPIError(s3err.ErrAccessDenied)
+	}
+
+	return nil
+}
+
 func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInput) (s3response.CopyPartResult, error) {
 	if *input.Bucket == s.metaBucket {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -902,9 +939,6 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
 	}
-	if input.ExpectedSourceBucketOwner != nil && *input.ExpectedSourceBucketOwner == "" {
-		input.ExpectedSourceBucketOwner = nil
-	}
 	if input.SSECustomerAlgorithm != nil && *input.SSECustomerAlgorithm == "" {
 		input.SSECustomerAlgorithm = nil
 	}
@@ -914,6 +948,11 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	if input.SSECustomerKeyMD5 != nil && *input.SSECustomerKeyMD5 == "" {
 		input.SSECustomerKeyMD5 = nil
 	}
+
+	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	input.ExpectedSourceBucketOwner = nil
 
 	output, err := s.client.UploadPartCopy(ctx, input)
 	if err != nil {
@@ -1372,12 +1411,6 @@ func (s *S3Proxy) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 	if input.CopySourceSSECustomerKeyMD5 != nil && *input.CopySourceSSECustomerKeyMD5 == "" {
 		input.CopySourceSSECustomerKeyMD5 = nil
 	}
-	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
-		input.ExpectedBucketOwner = nil
-	}
-	if input.ExpectedSourceBucketOwner != nil && *input.ExpectedSourceBucketOwner == "" {
-		input.ExpectedSourceBucketOwner = nil
-	}
 	if input.Expires != nil && *input.Expires == "" {
 		input.Expires = nil
 	}
@@ -1424,6 +1457,10 @@ func (s *S3Proxy) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 		input.WebsiteRedirectLocation = nil
 	}
 
+	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
+		return s3response.CopyObjectOutput{}, err
+	}
+
 	var expires *time.Time
 	if input.Expires != nil {
 		exp, err := time.Parse(time.RFC1123, *input.Expires)
@@ -1448,8 +1485,6 @@ func (s *S3Proxy) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			CopySourceSSECustomerAlgorithm: input.CopySourceSSECustomerAlgorithm,
 			CopySourceSSECustomerKey:       input.CopySourceSSECustomerKey,
 			CopySourceSSECustomerKeyMD5:    input.CopySourceSSECustomerKeyMD5,
-			ExpectedBucketOwner:            input.ExpectedBucketOwner,
-			ExpectedSourceBucketOwner:      input.ExpectedSourceBucketOwner,
 			Expires:                        expires,
 			GrantFullControl:               input.GrantFullControl,
 			GrantRead:                      input.GrantRead,

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"hash/crc64"
 	"io"
 	"strings"
 	"testing"
@@ -102,6 +103,25 @@ func TestUnsignedChunkReaderValidatesTrailingChecksum(t *testing.T) {
 	}
 	if string(out) != payload {
 		t.Fatalf("read data = %q, want %q", out, payload)
+	}
+	if reader.Checksum() != checksum {
+		t.Fatalf("checksum = %q, want %q", reader.Checksum(), checksum)
+	}
+}
+
+func TestUnsignedChunkReaderValidatesTrailingCRC64NVME(t *testing.T) {
+	payload := strings.Repeat("abcdefg", 100)
+	sum := crc64.Checksum([]byte(payload), crc64NVMETable)
+	checksum := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint64(nil, sum))
+	body := fmt.Sprintf("%x\r\n%s\r\n0\r\n%s:%s\r\n\r\n",
+		len(payload), payload, checksumTypeCrc64nvme, checksum)
+
+	reader, err := NewUnsignedChunkReader(strings.NewReader(body), checksumTypeCrc64nvme, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read all: %v", err)
 	}
 	if reader.Checksum() != checksum {
 		t.Fatalf("checksum = %q, want %q", reader.Checksum(), checksum)
