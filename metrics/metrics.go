@@ -224,7 +224,7 @@ func (m *manager) send(ctx fiber.Ctx, err error, action string, count int64, sta
 		m.increment("object_created_count", reqTags...)
 	case ActionUploadPart:
 		m.add("bytes_written", count, reqTags...)
-	case ActionGetObject:
+	case ActionGetObject, ActionGetPart:
 		m.add("bytes_read", count, reqTags...)
 	case ActionDeleteObject:
 		m.increment("object_removed_count", reqTags...)

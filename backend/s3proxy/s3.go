@@ -1291,6 +1291,51 @@ func (s *S3Proxy) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 	return output, nil
 }
 
+func (s *S3Proxy) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	if *input.Bucket == s.metaBucket {
+		return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
+	}
+	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
+		input.ExpectedBucketOwner = nil
+	}
+	if input.Range != nil && *input.Range == "" {
+		input.Range = nil
+	}
+
+	output, err := s.client.GetPart(ctx, input)
+	if err != nil {
+		err = handleError(err)
+		apiErr, ok := err.(s3err.APIError)
+		if !ok {
+			return nil, err
+		}
+
+		// An error about a part of an upload that exists comes with an empty
+		// output, which has the caller authorize the request before it
+		// reports the error. S3 sends neither the upload's status nor its
+		// version ID with an error, so the request is authorized as for an
+		// upload in progress without a version ID.
+		switch apiErr.Code {
+		case "NoSuchUpload":
+			return nil, s3err.NoSuchUploadError{
+				APIError: apiErr,
+				UploadId: aws.ToString(input.UploadId),
+			}
+		case "NoSuchPart":
+			return &s3.GetPartOutput{}, s3err.NoSuchPartError{
+				APIError:   apiErr,
+				UploadId:   aws.ToString(input.UploadId),
+				PartNumber: aws.ToInt32(input.PartNumber),
+			}
+		case "InvalidRange", "UnsupportedOperation", "InvalidObjectState":
+			return &s3.GetPartOutput{}, apiErr
+		}
+		return nil, apiErr
+	}
+
+	return output, nil
+}
+
 func (s *S3Proxy) GetObjectAttributes(ctx context.Context, input *s3.GetObjectAttributesInput) (s3response.GetObjectAttributesResponse, error) {
 	if *input.Bucket == s.metaBucket {
 		return s3response.GetObjectAttributesResponse{}, s3err.GetAPIError(s3err.ErrAccessDenied)

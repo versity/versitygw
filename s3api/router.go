@@ -1148,6 +1148,23 @@ func (sa *S3ApiRouter) Init() {
 		),
 	)
 
+	// 'uploadId' and 'partNumber' together name a part of an upload, which
+	// is uploaded with PUT and read with GET '?part'. Any other method is
+	// rejected, not run as an action on the upload or the object: a DELETE
+	// isn't an AbortMultipartUpload, and a POST isn't a
+	// CompleteMultipartUpload. The method is rejected before the request is
+	// authenticated, or the bucket looked up.
+	objectRouter.Add([]string{http.MethodHead, http.MethodPost, http.MethodDelete}, "",
+		middlewares.MatchQueryArgs("uploadId", "partNumber"),
+		controllers.ProcessHandlers(
+			func(ctx fiber.Ctx) (*controllers.Response, error) {
+				return &controllers.Response{}, s3err.GetMethodNotAllowedErr(ctx.Method(), s3err.ResourceTypePart, []string{http.MethodPut})
+			},
+			metrics.ActionUndetected,
+			services,
+		),
+	)
+
 	// object HEAD operation is not allowed with copy source
 	objectRouter.Head("/",
 		middlewares.MatchHeader("X-Amz-Copy-Source"),
@@ -1186,6 +1203,34 @@ func (sa *S3ApiRouter) Init() {
 	objectRouter.Get("",
 		middlewares.MatchQueryArgs("versions"),
 		controllers.ProcessHandlers(ctrl.HandleErrorRoute(s3err.GetAPIError(s3err.ErrVersionsWithKey)), metrics.ActionUndetected, services),
+	)
+
+	// GetPart is a GET with a valueless '?part'. It comes before the copy
+	// source check, as it rejects that header with an error of its own.
+	objectRouter.Get("",
+		middlewares.MatchQueryArgs("part"),
+		middlewares.MatchQueryArgWithValue("part", ""),
+		controllers.ProcessHandlers(
+			ctrl.GetPart,
+			metrics.ActionGetPart,
+			services,
+			middlewares.BucketObjectNameValidator(sa.be),
+			applyBucketCORS,
+			middlewares.AuthorizePublicBucketAccess(sa.be, metrics.ActionGetPart, auth.GetObjectAction, auth.PermissionRead, sa.region, false),
+			middlewares.VerifyPresignedV4Signature(sa.root, sa.iam, sa.region, false),
+			middlewares.VerifyV4Signature(sa.root, sa.iam, sa.region, false, true, false),
+			middlewares.ParseAcl(sa.be),
+		))
+
+	// A GET of a part without a valueless '?part' isn't GetPart, nor
+	// ListParts
+	objectRouter.Get("",
+		middlewares.MatchQueryArgs("uploadId", "partNumber"),
+		controllers.ProcessHandlers(
+			ctrl.HandleErrorRoute(s3err.GetMethodNotAllowedErr(http.MethodGet, s3err.ResourceTypePart, []string{http.MethodPut})),
+			metrics.ActionUndetected,
+			services,
+		),
 	)
 
 	// object GET operation is not allowed with copy source

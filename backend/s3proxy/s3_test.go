@@ -741,3 +741,89 @@ func TestAbortMultipartUploadForwardsZeroInitiatedTime(t *testing.T) {
 	assert.Equal(t, []string{"Mon, 01 Jan 0001 00:00:00 GMT"},
 		capture.header.Values("X-Amz-If-Match-Initiated-Time"))
 }
+
+func TestGetPart(t *testing.T) {
+	input := func() *s3.GetPartInput {
+		return &s3.GetPartInput{
+			Bucket:     aws.String("test-bucket"),
+			Key:        aws.String("obj"),
+			UploadId:   aws.String("upload-id"),
+			PartNumber: aws.Int32(2),
+			Range:      aws.String(""),
+		}
+	}
+
+	t.Run("passes the part on", func(t *testing.T) {
+		p, capture := newCaptureProxy(t)
+		capture.respHeader.Set("ETag", `"etag"`)
+		capture.respHeader.Set("x-amz-multipart-upload-status", "COMPLETED")
+		capture.respHeader.Set("x-amz-version-id", "version-id")
+		capture.respBody = "part data"
+
+		out, err := p.GetPart(context.Background(), input())
+		if err != nil {
+			t.Fatalf("GetPart: %v", err)
+		}
+		defer out.Body.Close()
+
+		if out.MultipartUploadStatus != types.MultipartUploadStatusCompleted {
+			t.Errorf("expected status %v, got %v", types.MultipartUploadStatusCompleted, out.MultipartUploadStatus)
+		}
+		if aws.ToString(out.VersionId) != "version-id" || aws.ToString(out.ETag) != `"etag"` {
+			t.Errorf("unexpected version id %q or etag %q", aws.ToString(out.VersionId), aws.ToString(out.ETag))
+		}
+		body, err := io.ReadAll(out.Body)
+		if err != nil || string(body) != "part data" {
+			t.Errorf("expected the part data, got %q: %v", body, err)
+		}
+		if !capture.query.Has("part") || capture.query.Get("partNumber") != "2" || capture.query.Get("uploadId") != "upload-id" {
+			t.Errorf("unexpected query %v", capture.query)
+		}
+	})
+
+	// The output tells the caller that the upload exists, and that the
+	// request is to be authorized before the error is reported
+	for _, tt := range []struct {
+		code       string
+		status     int
+		wantOutput bool
+	}{
+		{"NoSuchUpload", http.StatusNotFound, false},
+		{"NoSuchBucket", http.StatusNotFound, false},
+		{"AccessDenied", http.StatusForbidden, false},
+		{"NoSuchPart", http.StatusNotFound, true},
+		{"InvalidRange", http.StatusRequestedRangeNotSatisfiable, true},
+		{"UnsupportedOperation", http.StatusMethodNotAllowed, true},
+		{"InvalidObjectState", http.StatusForbidden, true},
+	} {
+		t.Run(tt.code, func(t *testing.T) {
+			p, capture := newCaptureProxy(t)
+			capture.respStatus = tt.status
+			capture.respBody = `<Error><Code>` + tt.code + `</Code><Message>message</Message></Error>`
+
+			out, err := p.GetPart(context.Background(), input())
+			if (out != nil) != tt.wantOutput {
+				t.Fatalf("expected an output to be %v, got %+v", tt.wantOutput, out)
+			}
+
+			wantErr := s3err.APIError{Code: tt.code, Description: "message", HTTPStatusCode: tt.status}
+			serr, ok := err.(s3err.S3Error)
+			if !ok || serr.BaseError() != wantErr {
+				t.Fatalf("expected %+v, got %T: %+v", wantErr, err, err)
+			}
+
+			switch tt.code {
+			case "NoSuchUpload":
+				uploadErr, ok := err.(s3err.NoSuchUploadError)
+				if !ok || uploadErr.UploadId != "upload-id" {
+					t.Errorf("expected the upload id in the error, got %T: %+v", err, err)
+				}
+			case "NoSuchPart":
+				partErr, ok := err.(s3err.NoSuchPartError)
+				if !ok || partErr.UploadId != "upload-id" || partErr.PartNumber != 2 {
+					t.Errorf("expected the upload id and part number in the error, got %T: %+v", err, err)
+				}
+			}
+		})
+	}
+}

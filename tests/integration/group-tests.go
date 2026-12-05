@@ -610,6 +610,60 @@ func TestListParts(ts *TestState) {
 	ts.Run(ListParts_success)
 }
 
+func TestGetPart(ts *TestState) {
+	ts.Run(GetPart_missing_upload_id)
+	ts.Run(GetPart_missing_part_number)
+	ts.Run(GetPart_invalid_part_number)
+	ts.Run(GetPart_unsupported_headers)
+	ts.Run(GetPart_unsupported_query_params)
+	ts.Run(GetPart_invalid_range)
+	ts.Run(GetPart_invalid_checksum_mode)
+	ts.Run(GetPart_validation_order)
+	ts.Run(GetPart_non_existing_bucket)
+	ts.Run(GetPart_non_existing_upload)
+	ts.Run(GetPart_incorrect_object_key)
+	ts.Run(GetPart_aborted_upload)
+	ts.Run(GetPart_non_existing_upload_access)
+	// The parts of an azure upload in progress are blocks that aren't
+	// committed yet, which can't be read: only a completed upload is.
+	if !ts.conf.azureTests {
+		ts.Run(GetPart_part_number_formats)
+		ts.Run(GetPart_non_existing_part)
+		ts.Run(GetPart_success)
+		ts.Run(GetPart_overwritten_part)
+		ts.Run(GetPart_empty_part)
+		ts.Run(GetPart_range)
+		ts.Run(GetPart_unsatisfiable_range)
+		ts.Run(GetPart_checksum_mode)
+		ts.Run(GetPart_with_checksums)
+		ts.Run(GetPart_presigned_url)
+		ts.Run(GetPart_completed_part_left_out)
+		ts.Run(GetPart_completed_with_upload_in_progress)
+		ts.Run(GetPart_access_denied)
+		ts.Run(GetPart_policy_actions)
+		ts.Run(GetPart_policy_explicit_deny)
+		ts.Run(GetPart_acl_read_grant)
+		ts.Run(GetPart_anonymous_access)
+		// On Windows a part that is open for reading can't be replaced by
+		// UploadPart, and its upload can't be renamed by
+		// CompleteMultipartUpload.
+		if !ts.conf.windowsTests {
+			ts.Run(GetPart_race_upload_part)
+			ts.Run(GetPart_race_complete)
+		}
+	}
+	ts.Run(GetPart_completed_success)
+	ts.Run(GetPart_completed_range)
+	ts.Run(GetPart_completed_non_consecutive_parts)
+	ts.Run(GetPart_completed_replaced_object)
+	ts.Run(GetPart_completed_copied_object)
+	if ts.conf.versioningEnabled {
+		ts.Run(GetPart_versioning_version_id)
+		ts.Run(GetPart_versioning_null_version)
+		ts.Run(GetPart_policy_versioning_actions)
+	}
+}
+
 func TestListMultipartUploads(ts *TestState) {
 	ts.Run(ListMultipartUploads_non_existing_bucket)
 	ts.Run(ListMultipartUploads_empty_result)
@@ -1098,6 +1152,7 @@ func TestFullFlow(ts *TestState) {
 		TestUploadPartCopy(ts)
 	}
 	TestListParts(ts)
+	TestGetPart(ts)
 	TestListMultipartUploads(ts)
 	TestAbortMultipartUpload(ts)
 	TestCompleteMultipartUpload(ts)
@@ -1228,6 +1283,7 @@ func TestScoutfs(ts *TestState) {
 	TestUploadPart(ts)
 	TestUploadPartCopy(ts)
 	TestListParts(ts)
+	TestGetPart(ts)
 	TestListMultipartUploads(ts)
 	TestAbortMultipartUpload(ts)
 	TestPutBucketAcl(ts)
@@ -2420,6 +2476,7 @@ func TestRouter(ts *TestState) {
 	ts.Run(RouterObjectAnnotationNotImplemented)
 	ts.Run(RouterRenameObjectNotImplemented)
 	ts.Run(RouterObjectTorrentMethodNotAllowed)
+	ts.Run(RouterPartMethodNotAllowed)
 	ts.Run(RouterInvalidURLEscape)
 }
 
@@ -2570,6 +2627,7 @@ func TestDataIntegrityETag(ts *TestState) {
 	ts.Run(UploadPart_data_integrity_etag)
 	ts.Run(UploadPartCopy_data_integrity_etag)
 	ts.Run(CompleteMultipartUpload_data_integrity_etag)
+	ts.Run(GetPart_data_integrity_etag)
 }
 
 type IntTest func(s3 *S3Conf) error
@@ -3656,6 +3714,47 @@ func GetIntTests() IntTests {
 		"ListParts_with_checksums":                                                         ListParts_with_checksums,
 		"ListParts_null_checksums":                                                         ListParts_null_checksums,
 		"ListParts_success":                                                                ListParts_success,
+		"GetPart_missing_upload_id":                                                        GetPart_missing_upload_id,
+		"GetPart_missing_part_number":                                                      GetPart_missing_part_number,
+		"GetPart_invalid_part_number":                                                      GetPart_invalid_part_number,
+		"GetPart_part_number_formats":                                                      GetPart_part_number_formats,
+		"GetPart_unsupported_headers":                                                      GetPart_unsupported_headers,
+		"GetPart_unsupported_query_params":                                                 GetPart_unsupported_query_params,
+		"GetPart_invalid_range":                                                            GetPart_invalid_range,
+		"GetPart_invalid_checksum_mode":                                                    GetPart_invalid_checksum_mode,
+		"GetPart_validation_order":                                                         GetPart_validation_order,
+		"GetPart_non_existing_bucket":                                                      GetPart_non_existing_bucket,
+		"GetPart_non_existing_upload":                                                      GetPart_non_existing_upload,
+		"GetPart_incorrect_object_key":                                                     GetPart_incorrect_object_key,
+		"GetPart_aborted_upload":                                                           GetPart_aborted_upload,
+		"GetPart_non_existing_part":                                                        GetPart_non_existing_part,
+		"GetPart_success":                                                                  GetPart_success,
+		"GetPart_overwritten_part":                                                         GetPart_overwritten_part,
+		"GetPart_empty_part":                                                               GetPart_empty_part,
+		"GetPart_range":                                                                    GetPart_range,
+		"GetPart_unsatisfiable_range":                                                      GetPart_unsatisfiable_range,
+		"GetPart_checksum_mode":                                                            GetPart_checksum_mode,
+		"GetPart_with_checksums":                                                           GetPart_with_checksums,
+		"GetPart_presigned_url":                                                            GetPart_presigned_url,
+		"GetPart_completed_success":                                                        GetPart_completed_success,
+		"GetPart_completed_range":                                                          GetPart_completed_range,
+		"GetPart_completed_non_consecutive_parts":                                          GetPart_completed_non_consecutive_parts,
+		"GetPart_completed_replaced_object":                                                GetPart_completed_replaced_object,
+		"GetPart_completed_copied_object":                                                  GetPart_completed_copied_object,
+		"GetPart_completed_part_left_out":                                                  GetPart_completed_part_left_out,
+		"GetPart_completed_with_upload_in_progress":                                        GetPart_completed_with_upload_in_progress,
+		"GetPart_versioning_version_id":                                                    GetPart_versioning_version_id,
+		"GetPart_versioning_null_version":                                                  GetPart_versioning_null_version,
+		"GetPart_access_denied":                                                            GetPart_access_denied,
+		"GetPart_non_existing_upload_access":                                               GetPart_non_existing_upload_access,
+		"GetPart_policy_actions":                                                           GetPart_policy_actions,
+		"GetPart_policy_explicit_deny":                                                     GetPart_policy_explicit_deny,
+		"GetPart_policy_versioning_actions":                                                GetPart_policy_versioning_actions,
+		"GetPart_acl_read_grant":                                                           GetPart_acl_read_grant,
+		"GetPart_anonymous_access":                                                         GetPart_anonymous_access,
+		"GetPart_data_integrity_etag":                                                      GetPart_data_integrity_etag,
+		"GetPart_race_upload_part":                                                         GetPart_race_upload_part,
+		"GetPart_race_complete":                                                            GetPart_race_complete,
 		"ListMultipartUploads_non_existing_bucket":                                         ListMultipartUploads_non_existing_bucket,
 		"ListMultipartUploads_empty_result":                                                ListMultipartUploads_empty_result,
 		"ListMultipartUploads_invalid_max_uploads":                                         ListMultipartUploads_invalid_max_uploads,
@@ -4267,6 +4366,7 @@ func GetIntTests() IntTests {
 		"RouterObjectAnnotationNotImplemented":                                             RouterObjectAnnotationNotImplemented,
 		"RouterRenameObjectNotImplemented":                                                 RouterRenameObjectNotImplemented,
 		"RouterObjectTorrentMethodNotAllowed":                                              RouterObjectTorrentMethodNotAllowed,
+		"RouterPartMethodNotAllowed":                                                       RouterPartMethodNotAllowed,
 		"RouterInvalidURLEscape":                                                           RouterInvalidURLEscape,
 		"UnsignedStreaminPayloadTrailer_malformed_trailer":                                 UnsignedStreaminPayloadTrailer_malformed_trailer,
 		"UnsignedStreamingPayloadTrailer_aborted_connection":                               UnsignedStreamingPayloadTrailer_aborted_connection,

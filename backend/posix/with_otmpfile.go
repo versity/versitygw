@@ -234,7 +234,7 @@ func (p *Posix) probeOTmp(bucket, otmpDir, tmpDir string, uid, gid int, doChown 
 		return false
 	}
 
-	xt, _ := p.meta.(meta.TmpFileTester)
+	xt, _ := p.meta.Unwrap().(meta.TmpFileTester)
 	err = probeOTmpFile(xt, f, tmpDir)
 	switch {
 	case err == nil:

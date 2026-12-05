@@ -55,8 +55,9 @@ import (
 type Posix struct {
 	backend.BackendUnsupported
 
-	// bucket/object metadata storage facility
-	meta meta.MetadataStorer
+	// bucket/object metadata storage facility: the storer given to New,
+	// wrapped. Its optional interfaces are asserted on meta.Unwrap().
+	meta partETagsMeta
 
 	rootfd  *os.File
 	rootdir string
@@ -539,7 +540,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	}
 
 	p := &Posix{
-		meta:                 ms,
+		meta:                 partETagsMeta{ms},
 		rootfd:               f,
 		rootdir:              rootdirAbs,
 		pathRoot:             pathRoot,
@@ -2921,10 +2922,12 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	var totalsize int64
 	// cumulative byte offsets: partSizes[i] = sum of sizes of parts 1..i+1
 	var partSizes []int64
+	var partETags []string
 	var composableCsum string
 
 	// The initial value is the lower limit of partNumber: 0
 	var partNumber int32
+	var nonConsecutive bool
 	for i, part := range parts {
 		if part.PartNumber == nil {
 			return res, "", s3err.GetAPIError(s3err.ErrMalformedXML)
@@ -2934,6 +2937,9 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		}
 		if *part.PartNumber <= partNumber {
 			return res, "", s3err.GetInvalidPartOrderErr(uploadID)
+		}
+		if *part.PartNumber != int32(i+1) {
+			nonConsecutive = true
 		}
 
 		partNumber = *part.PartNumber
@@ -2964,6 +2970,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		if !backend.AreEtagsSame(etag, *parts[i].ETag) {
 			return res, "", s3err.GetInvalidPartErr(uploadID, *part.PartNumber, *parts[i].ETag)
 		}
+		partETags = append(partETags, etag)
 
 		partChecksum, err := p.retrieveChecksums(nil, bucket, partObjPath)
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
@@ -3293,7 +3300,13 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 	// Store multipart upload metadata on the final object so that GetObject /
 	// HeadObject can serve individual parts by part-number.
-	mpMeta := backend.MpUploadMetadata{UploadID: uploadID, Parts: partSizes}
+	mpMeta := backend.MpUploadMetadata{UploadID: uploadID, Parts: partSizes, Consecutive: !nonConsecutive}
+	if mpMeta.Consecutive {
+		// GetPart answers with the ETags of the parts, and never for an upload
+		// with non-consecutive parts. The storer leaves them out when the
+		// metadata doesn't fit with them.
+		mpMeta.ETags = partETags
+	}
 	mpMetaBytes, err := backend.MarshalMpUploadMetadata(mpMeta, false)
 	if err != nil {
 		return res, "", fmt.Errorf("marshal object multipart metadata: %w", err)
@@ -4128,6 +4141,543 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 		ChecksumAlgorithm:    checksum.Algorithm,
 		ChecksumType:         checksum.Type,
 	}, nil
+}
+
+func (p *Posix) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	return p.GetPartWithPreReadFunc(ctx, input, nil)
+}
+
+// GetPartWithPreReadFunc is GetPart with a hook that can reject the read of
+// a completed upload's part. preRead gets the opened object file after the
+// part and the range are resolved, so their errors come first. A nil preRead
+// is skipped.
+//
+// The output is returned with an error too whenever the upload is found, for
+// the caller to tell what kind of upload the part belongs to.
+func (p *Posix) GetPartWithPreReadFunc(ctx context.Context, input *s3.GetPartInput, preRead func(f *os.File) error) (*s3.GetPartOutput, error) {
+	release, err := p.acquireActionSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if input.Key == nil {
+		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if input.UploadId == nil || input.PartNumber == nil {
+		return nil, s3err.GetNoSuchPartUploadErr(getString(input.UploadId))
+	}
+
+	bucket := *input.Bucket
+	key := *input.Key
+	uploadID := *input.UploadId
+
+	if !p.isBucketValid(bucket) {
+		return nil, s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
+	}
+	err = p.doesBucketExist(bucket)
+	if err != nil {
+		return nil, err
+	}
+
+	object := p.encodeKey(key)
+	err = p.validateObjectName(bucket, object)
+	if err != nil {
+		return nil, err
+	}
+
+	if p.ValidateUploadID(uploadID) != nil {
+		return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+	}
+
+	objdir := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
+	uploadDir := filepath.Join(objdir, uploadID)
+
+	// An upload is in its directory until it's completed. Then the directory
+	// is renamed while the object is assembled, and removed once the object
+	// is linked, or renamed back when it can't be.
+	for range 2 {
+		res, err := p.getUploadPart(bucket, uploadDir, input)
+		if !errors.Is(err, errUploadDirGone) {
+			return res, err
+		}
+
+		// The parts stay in the renamed directory until the object is
+		// linked, and are removed right after. So a part that can't be read
+		// there is looked for in the object before that is reported.
+		claimedDir := p.claimedUploadDir(bucket, objdir, uploadID)
+		var claimedRes *s3.GetPartOutput
+		claimedErr := errUploadDirGone
+		if claimedDir != "" {
+			claimedRes, claimedErr = p.getUploadPart(bucket, claimedDir, input)
+			if claimedErr == nil {
+				return claimedRes, nil
+			}
+		}
+
+		res, err = p.getCompletedPart(ctx, bucket, object, input, preRead)
+		if !errors.Is(err, errNoUploadObject) {
+			return res, err
+		}
+		if !errors.Is(claimedErr, errUploadDirGone) {
+			return claimedRes, claimedErr
+		}
+		if claimedDir != "" {
+			// the upload is between its directory and its object
+			return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+		}
+
+		// a failed CompleteMultipartUpload puts the directory back
+		if _, err := os.Stat(p.ObjectPath(bucket, uploadDir)); err != nil {
+			break
+		}
+	}
+
+	return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+}
+
+var (
+	// errUploadDirGone is returned for an upload without a directory of its
+	// own: it never existed, was aborted, or is past its completion
+	errUploadDirGone = errors.New("upload directory is gone")
+	// errNoUploadObject is returned when no object was written by the upload
+	errNoUploadObject = errors.New("no object of the upload")
+)
+
+// getUploadPart reads a part of an upload that hasn't been completed, from
+// the directory of the upload mpPath. The part file is opened first and
+// everything else is read from the open file: an UploadPart replacing the
+// part links a new file in its place, and an abort or a completion takes the
+// directory away, while this one keeps its own ETag, checksum and data.
+func (p *Posix) getUploadPart(bucket, mpPath string, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	uploadID := *input.UploadId
+	partNumber := *input.PartNumber
+	partPath := filepath.Join(mpPath, fmt.Sprintf("%v", partNumber))
+	fullPartPath := p.ObjectPath(bucket, partPath)
+
+	found := &s3.GetPartOutput{
+		MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+	}
+
+	f, err := openForRead(fullPartPath, p.enableODirect)
+	if IsEntryGone(err) {
+		// the part is missing, or the whole upload is
+		_, err := os.Stat(p.ObjectPath(bucket, mpPath))
+		if IsEntryGone(err) {
+			return nil, errUploadDirGone
+		}
+		if err != nil {
+			return nil, fmt.Errorf("stat upload: %w", err)
+		}
+		return found, s3err.GetNoSuchPartErr(uploadID, partNumber)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open part: %w", err)
+	}
+	bodyOwned := false
+	defer func() {
+		if !bodyOwned {
+			f.Close()
+		}
+	}()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat part: %w", err)
+	}
+
+	b, err := p.meta.RetrieveAttribute(f, bucket, partPath, etagkey)
+	if IsEntryGone(err) || errors.Is(err, meta.ErrNoSuchKey) {
+		// A part is stored with its ETag, so the ETag is missing only when
+		// the metadata is kept apart from the part file and went away with
+		// the directory
+		return nil, errUploadDirGone
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get part etag: %w", err)
+	}
+	etag := string(b)
+
+	size := fi.Size()
+	start, length, isValid, err := backend.ParseObjectRange(size, getString(input.Range))
+	if err != nil {
+		return found, err
+	}
+	var contentRange *string
+	if isValid {
+		contentRange = backend.GetPtrFromString(fmt.Sprintf("bytes %v-%v/%v", start, start+length-1, size))
+	}
+
+	// the checksum is of the whole part
+	var checksums s3response.Checksum
+	if input.ChecksumMode == types.ChecksumModeEnabled && length == size {
+		checksums, err = p.retrieveChecksums(f, bucket, partPath)
+		if IsEntryGone(err) {
+			return nil, errUploadDirGone
+		}
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return nil, fmt.Errorf("get part checksum: %w", err)
+		}
+		if checksums.Algorithm == "" {
+			// a part of an upload without a checksum algorithm has the
+			// crc64nvme its object's checksum is built from
+			crc64nvme, err := p.meta.RetrieveAttribute(f, bucket, partPath, partCrc64nvme)
+			if IsEntryGone(err) {
+				return nil, errUploadDirGone
+			}
+			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+				return nil, fmt.Errorf("get part crc64nvme: %w", err)
+			}
+			if err == nil {
+				checksums.CRC64NVME = backend.GetPtrFromString(string(crc64nvme))
+			}
+		}
+	}
+
+	body, err := buildGetObjectBody(f, fullPartPath, start, length, size, p.enableODirect, p.ioBufferSize)
+	if err != nil {
+		return nil, fmt.Errorf("build part body: %w", err)
+	}
+	// The body owns the file and closes it when the response is consumed.
+	bodyOwned = true
+
+	return &s3.GetPartOutput{
+		AcceptRanges:          backend.GetPtrFromString("bytes"),
+		Body:                  body,
+		ContentLength:         &length,
+		ContentRange:          contentRange,
+		ETag:                  &etag,
+		MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+		StorageClass:          types.StorageClassStandard,
+		ChecksumCRC32:         checksums.CRC32,
+		ChecksumCRC32C:        checksums.CRC32C,
+		ChecksumSHA1:          checksums.SHA1,
+		ChecksumSHA256:        checksums.SHA256,
+		ChecksumCRC64NVME:     checksums.CRC64NVME,
+		ChecksumSHA512:        checksums.SHA512,
+		ChecksumMD5:           checksums.MD5,
+		ChecksumXXHASH64:      checksums.XXHASH64,
+		ChecksumXXHASH3:       checksums.XXHASH3,
+		ChecksumXXHASH128:     checksums.XXHASH128,
+	}, nil
+}
+
+// claimedUploadDir returns the directory of the upload while a
+// CompleteMultipartUpload has it renamed to assemble the object, and "" when
+// none has
+func (p *Posix) claimedUploadDir(bucket, objdir, uploadID string) string {
+	ents, err := os.ReadDir(p.ObjectPath(bucket, objdir))
+	if err != nil {
+		return ""
+	}
+
+	prefix := uploadID + "."
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), inProgressSuffix) {
+			return filepath.Join(objdir, e.Name())
+		}
+	}
+	return ""
+}
+
+// getCompletedPart reads a part of a completed upload from the object the
+// upload was assembled into
+func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, input *s3.GetPartInput, preRead func(f *os.File) error) (*s3.GetPartOutput, error) {
+	uploadID := *input.UploadId
+	partNumber := *input.PartNumber
+
+	upload, err := p.openUploadObject(ctx, bucket, object, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	f := upload.f
+	bodyOwned := false
+	defer func() {
+		if !bodyOwned {
+			f.Close()
+		}
+	}()
+
+	found := &s3.GetPartOutput{
+		MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+	}
+	if upload.versionId != "" {
+		found.VersionId = &upload.versionId
+	}
+
+	// The offsets are of parts 1..len(parts) only when the upload is known to
+	// have been completed with those part numbers. An object completed before
+	// that was recorded is answered the same as one completed with others.
+	if !upload.mpMeta.Consecutive {
+		return found, s3err.GetAPIError(s3err.ErrGetPartNonConsecutiveParts)
+	}
+	parts := upload.mpMeta.Parts
+	if int(partNumber) > len(parts) {
+		return found, s3err.GetNoSuchPartErr(uploadID, partNumber)
+	}
+
+	// parts holds the offsets the parts end at
+	var offset int64
+	if partNumber > 1 {
+		offset = parts[partNumber-2]
+	}
+	size := parts[partNumber-1] - offset
+
+	start, length, isValid, err := backend.ParseObjectRange(size, getString(input.Range))
+	if err != nil {
+		return found, err
+	}
+	var contentRange *string
+	if isValid {
+		contentRange = backend.GetPtrFromString(fmt.Sprintf("bytes %v-%v/%v", start, start+length-1, size))
+	}
+
+	if preRead != nil {
+		err = preRead(f)
+		if err != nil {
+			return found, err
+		}
+	}
+
+	// Only the parts of a composite checksum are checksums of their own
+	var algo types.ChecksumAlgorithm
+	if input.ChecksumMode == types.ChecksumModeEnabled && length == size {
+		objChecksums, err := p.retrieveChecksums(f, upload.bucket, upload.object)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return nil, fmt.Errorf("get object checksums: %w", err)
+		}
+		if objChecksums.Type == types.ChecksumTypeComposite {
+			algo = objChecksums.Algorithm
+		}
+	}
+
+	// The ETag the part was uploaded with is stored with the object when it
+	// fits there. The part is read for it otherwise, and for its checksum.
+	var etag string
+	if len(upload.mpMeta.ETags) == len(parts) {
+		etag = upload.mpMeta.ETags[partNumber-1]
+	}
+	var checksums s3response.Checksum
+	if etag == "" || algo != "" {
+		hashedETag, sum, err := p.hashObjectPart(f, offset, size, etag == "", algo)
+		if err != nil {
+			return nil, err
+		}
+		if etag == "" {
+			etag = hashedETag
+		}
+		if algo != "" {
+			checksums.SetSum(algo, &sum)
+		}
+	}
+
+	body, err := buildGetObjectBody(f, upload.path, offset+start, length, upload.size, false, p.ioBufferSize)
+	if err != nil {
+		return nil, fmt.Errorf("build part body: %w", err)
+	}
+	// The body owns the file and closes it when the response is consumed.
+	bodyOwned = true
+
+	return &s3.GetPartOutput{
+		AcceptRanges:          backend.GetPtrFromString("bytes"),
+		Body:                  body,
+		ContentLength:         &length,
+		ContentRange:          contentRange,
+		ETag:                  &etag,
+		MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+		StorageClass:          types.StorageClassStandard,
+		VersionId:             found.VersionId,
+		ChecksumCRC32:         checksums.CRC32,
+		ChecksumCRC32C:        checksums.CRC32C,
+		ChecksumSHA1:          checksums.SHA1,
+		ChecksumSHA256:        checksums.SHA256,
+		ChecksumCRC64NVME:     checksums.CRC64NVME,
+		ChecksumSHA512:        checksums.SHA512,
+		ChecksumMD5:           checksums.MD5,
+		ChecksumXXHASH64:      checksums.XXHASH64,
+		ChecksumXXHASH3:       checksums.XXHASH3,
+		ChecksumXXHASH128:     checksums.XXHASH128,
+	}, nil
+}
+
+// uploadObject is the open file of an object written by a multipart upload.
+// bucket and object are the names its attributes are stored under, which are
+// those of its place in the versioning directory for a noncurrent version.
+type uploadObject struct {
+	f         *os.File
+	path      string
+	size      int64
+	bucket    string
+	object    string
+	versionId string
+	mpMeta    backend.MpUploadMetadata
+}
+
+// openUploadObject opens the object the upload was completed into: the
+// object at the key, or one of its versions when the object was replaced or
+// deleted since. It returns errNoUploadObject when there is none.
+func (p *Posix) openUploadObject(ctx context.Context, bucket, object, uploadID string) (*uploadObject, error) {
+	upload, err := p.openObjectOfUpload(bucket, object, uploadID)
+	if err == nil {
+		if p.versioningEnabled() {
+			upload.versionId, err = p.liveObjVersionId(ctx, upload.f, bucket, object)
+			if err != nil {
+				upload.f.Close()
+				return nil, err
+			}
+		}
+		return upload, nil
+	}
+	if !errors.Is(err, errNoUploadObject) || !p.versioningEnabled() {
+		return nil, err
+	}
+
+	versionBucket := filepath.Join(p.versioningDir, bucket)
+	versionDir := genObjVersionKey(object)
+	ents, err := os.ReadDir(p.ObjectPath(versionBucket, versionDir))
+	if IsEntryGone(err) {
+		return nil, errNoUploadObject
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read object versions: %w", err)
+	}
+
+	for i, e := range ents {
+		if i%128 == 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+			}
+		}
+
+		upload, err := p.openObjectOfUpload(versionBucket, filepath.Join(versionDir, e.Name()), uploadID)
+		if errors.Is(err, errNoUploadObject) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		upload.versionId = e.Name()
+		return upload, nil
+	}
+
+	return nil, errNoUploadObject
+}
+
+// openObjectOfUpload opens the object file at bucket/object when it holds
+// the data of the upload. The upload ID is read from the open file, so the
+// data served is the one of that upload even if the object is replaced
+// right after.
+func (p *Posix) openObjectOfUpload(bucket, object, uploadID string) (_ *uploadObject, err error) {
+	path := p.ObjectPath(bucket, object)
+
+	// The part may have to be hashed before it's sent, which takes buffered
+	// reads: the file isn't opened with O_DIRECT.
+	f, err := openForRead(path, false)
+	if IsEntryGone(err) || isErrNameTooLong(err) {
+		return nil, errNoUploadObject
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open object: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+		}
+	}()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat object: %w", err)
+	}
+	if fi.IsDir() {
+		return nil, errNoUploadObject
+	}
+
+	mpMetaBytes, err := p.meta.RetrieveAttribute(f, bucket, object, mpMetaKey)
+	if errors.Is(err, meta.ErrNoSuchKey) || IsEntryGone(err) {
+		return nil, errNoUploadObject
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get object multipart metadata: %w", err)
+	}
+	mpMeta, err := backend.UnmarshalMpUploadMetadata(mpMetaBytes, false)
+	if err != nil {
+		return nil, fmt.Errorf("parse object multipart metadata: %w", err)
+	}
+	if mpMeta.UploadID != uploadID {
+		return nil, errNoUploadObject
+	}
+
+	return &uploadObject{
+		f:      f,
+		path:   path,
+		size:   fi.Size(),
+		bucket: bucket,
+		object: object,
+		mpMeta: mpMeta,
+	}, nil
+}
+
+// hashObjectPart reads the size bytes at offset of a completed upload's
+// object for what isn't stored about the part there: with withETag the ETag
+// it was uploaded with, and with algo its checksum
+func (p *Posix) hashObjectPart(f *os.File, offset, size int64, withETag bool, algo types.ChecksumAlgorithm) (etag string, checksum string, err error) {
+	var rdr io.Reader = io.NewSectionReader(f, offset, size)
+
+	// the ETag of a part is its MD5, or its crc64nvme with dataIntegrityEtag
+	var md5hash hash.Hash
+	var crc64nvmeRdr *utils.HashReader
+	if withETag && p.dataIntegrityEtag {
+		crc64nvmeRdr, err = utils.NewHashReader(rdr, "", utils.HashTypeCRC64NVME)
+		if err != nil {
+			return "", "", fmt.Errorf("initialize crc64nvme hash reader: %w", err)
+		}
+		rdr = crc64nvmeRdr
+	} else if withETag {
+		md5hash = md5.New()
+		rdr = io.TeeReader(rdr, md5hash)
+	}
+
+	var checksumRdr *utils.HashReader
+	if algo != "" {
+		checksumRdr, err = utils.NewHashReader(rdr, "", utils.HashType(strings.ToLower(string(algo))))
+		if err != nil {
+			return "", "", fmt.Errorf("initialize hash reader: %w", err)
+		}
+		rdr = checksumRdr
+	}
+
+	buf := p.getIOBuffer()
+	defer p.putIOBuffer(buf)
+
+	var read int64
+	for {
+		n, err := rdr.Read(buf)
+		read += int64(n)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("read part: %w", err)
+		}
+	}
+	if read != size {
+		return "", "", fmt.Errorf("read part: %w", io.ErrUnexpectedEOF)
+	}
+
+	switch {
+	case crc64nvmeRdr != nil:
+		etag = fmt.Sprintf("\"CRC64NVME-%s\"", crc64nvmeRdr.Sum())
+	case md5hash != nil:
+		etag = backend.GenerateEtag(md5hash)
+	}
+	if checksumRdr != nil {
+		checksum = checksumRdr.Sum()
+	}
+
+	return etag, checksum, nil
 }
 
 type hashConfig struct {

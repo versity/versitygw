@@ -1565,9 +1565,7 @@ func (az *Azure) CopyObject(ctx context.Context, input s3response.CopyObjectInpu
 		pInput.ContentLanguage = downloadResp.ContentLanguage
 		pInput.ContentType = downloadResp.ContentType
 		pInput.Metadata = parseAzMetadata(downloadResp.Metadata)
-		delete(pInput.Metadata, string(keyWebsiteRedirect))
-		delete(pInput.Metadata, string(keyObjRetention))
-		delete(pInput.Metadata, string(keyObjLegalHold))
+		deleteUncopiedMetadata(pInput.Metadata)
 	}
 
 	if input.TaggingDirective == types.TaggingDirectiveReplace {
@@ -1872,6 +1870,125 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 	return s3response.CopyPartResult{
 		ETag:         &quotedETag,
 		LastModified: time.Now(),
+	}, nil
+}
+
+// GetPart reads a part of a completed upload from the blob the upload was
+// committed to. The parts of an upload in progress are staged blocks, which
+// Azure doesn't serve until they are committed.
+func (az *Azure) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	if az.isMetaContainer(*input.Bucket) {
+		return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
+	}
+
+	bucket := *input.Bucket
+	key := *input.Key
+	uploadID := *input.UploadId
+	partNumber := *input.PartNumber
+
+	if az.ValidateUploadID(uploadID) != nil {
+		return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+	}
+
+	if az.checkIfMpExists(ctx, bucket, key, uploadID) == nil {
+		return &s3.GetPartOutput{
+			MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+		}, s3err.GetAPIError(s3err.ErrNotImplemented)
+	}
+
+	client, err := az.getBlobClient(bucket, key)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := client.GetProperties(ctx, nil)
+	if err != nil {
+		err = azureErrToS3Err(err)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+		}
+		return nil, err
+	}
+
+	mpMetaStr, ok := resp.Metadata[string(keyMpMetadata)]
+	if !ok || mpMetaStr == nil {
+		return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+	}
+	mpMeta, err := backend.UnmarshalMpUploadMetadata([]byte(*mpMetaStr), true)
+	if err != nil {
+		return nil, fmt.Errorf("parse object multipart metadata: %w", err)
+	}
+	if mpMeta.UploadID != uploadID {
+		return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+	}
+
+	found := &s3.GetPartOutput{
+		MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+	}
+
+	// The offsets are of parts 1..len(Parts) only when the upload is known to
+	// have been completed with those part numbers. A blob completed before
+	// that was recorded is answered the same as one completed with others.
+	if !mpMeta.Consecutive {
+		return found, s3err.GetAPIError(s3err.ErrGetPartNonConsecutiveParts)
+	}
+	if int(partNumber) > len(mpMeta.Parts) {
+		return found, s3err.GetNoSuchPartErr(uploadID, partNumber)
+	}
+
+	// Parts holds the offsets the parts end at
+	var offset int64
+	if partNumber > 1 {
+		offset = mpMeta.Parts[partNumber-2]
+	}
+	size := mpMeta.Parts[partNumber-1] - offset
+
+	start, length, isValid, err := backend.ParseObjectRange(size, getString(input.Range))
+	if err != nil {
+		return found, err
+	}
+	var contentRange *string
+	if isValid {
+		contentRange = backend.GetPtrFromString(fmt.Sprintf("bytes %v-%v/%v", start, start+length-1, size))
+	}
+
+	// A zero count downloads the blob to its end, so an empty part is
+	// answered without a download
+	body := io.NopCloser(strings.NewReader(""))
+	if length != 0 {
+		// The download is of the blob the offsets were read from: a blob
+		// written since fails the ETag condition
+		download, err := az.client.DownloadStream(ctx, bucket, key, &azblob.DownloadStreamOptions{
+			Range: blob.HTTPRange{
+				Offset: offset + start,
+				Count:  length,
+			},
+			AccessConditions: &blob.AccessConditions{
+				ModifiedAccessConditions: &blob.ModifiedAccessConditions{
+					IfMatch: resp.ETag,
+				},
+			},
+		})
+		if bloberror.HasCode(err, bloberror.ConditionNotMet, bloberror.BlobNotFound) {
+			return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+		}
+		if err != nil {
+			return nil, azureErrToS3Err(err)
+		}
+		body = download.Body
+	}
+
+	// the block ID of a part serves as its ETag
+	etag := quoteETag(blockIDInt32ToBase64(partNumber))
+
+	return &s3.GetPartOutput{
+		AcceptRanges:          backend.GetPtrFromString("bytes"),
+		Body:                  body,
+		ContentLength:         &length,
+		ContentRange:          contentRange,
+		ETag:                  &etag,
+		MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+		StorageClass:          types.StorageClassStandard,
 	}, nil
 }
 
@@ -2215,6 +2332,7 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 	var partNumber int32
 	// partSizes[i] = cumulative byte offset after part i+1 (see backend.MpUploadMetadata)
 	var partSizes []int64
+	var nonConsecutive bool
 	last := len(input.MultipartUpload.Parts) - 1
 	for i, part := range input.MultipartUpload.Parts {
 		if part.PartNumber == nil {
@@ -2232,6 +2350,9 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 		}
 		if *part.PartNumber <= partNumber {
 			return res, "", s3err.GetInvalidPartOrderErr(*input.UploadId)
+		}
+		if *part.PartNumber != int32(i+1) {
+			nonConsecutive = true
 		}
 		partNumber = *part.PartNumber
 
@@ -2277,7 +2398,7 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 	delete(props.Metadata, string(keyMpObjectLock))
 
 	// Serialize multipart metadata so GetObject/HeadObject can serve by part-number.
-	mpMeta := backend.MpUploadMetadata{UploadID: *input.UploadId, Parts: partSizes}
+	mpMeta := backend.MpUploadMetadata{UploadID: *input.UploadId, Parts: partSizes, Consecutive: !nonConsecutive}
 	mpMetaBytes, err := backend.MarshalMpUploadMetadata(mpMeta, true)
 	if err != nil {
 		return res, "", fmt.Errorf("marshal mp metadata: %w", err)

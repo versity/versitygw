@@ -1098,6 +1098,11 @@ func compareS3ApiErr(expected s3err.S3Error, received *APIErrorResponse) error {
 		return compareErrField("HeadersNotSigned", err.HeadersNotSigned, received.HeadersNotSigned)
 	case s3err.NoSuchUploadError:
 		return compareErrField("UploadId", err.UploadId, received.UploadId)
+	case s3err.NoSuchPartError:
+		return compareS3ApiErrFields(
+			compareErrField("UploadId", err.UploadId, received.UploadId),
+			compareErrField("PartNumber", err.PartNumber, received.PartNumber),
+		)
 	case s3err.InvalidPartOrderError:
 		return compareErrField("UploadId", err.UploadId, received.UploadId)
 	case s3err.NoSuchVersionError:
@@ -2546,6 +2551,21 @@ func setPutObjectChecksum(in *s3.PutObjectInput, algo types.ChecksumAlgorithm, c
 }
 
 func getGetObjectChecksum(out *s3.GetObjectOutput, algo types.ChecksumAlgorithm) *string {
+	return getChecksum(algo, checksumFields{
+		CRC32:     &out.ChecksumCRC32,
+		CRC32C:    &out.ChecksumCRC32C,
+		SHA1:      &out.ChecksumSHA1,
+		SHA256:    &out.ChecksumSHA256,
+		CRC64NVME: &out.ChecksumCRC64NVME,
+		SHA512:    &out.ChecksumSHA512,
+		MD5:       &out.ChecksumMD5,
+		XXHASH64:  &out.ChecksumXXHASH64,
+		XXHASH3:   &out.ChecksumXXHASH3,
+		XXHASH128: &out.ChecksumXXHASH128,
+	})
+}
+
+func getGetPartChecksum(out *s3.GetPartOutput, algo types.ChecksumAlgorithm) *string {
 	return getChecksum(algo, checksumFields{
 		CRC32:     &out.ChecksumCRC32,
 		CRC32C:    &out.ChecksumCRC32C,
@@ -5660,6 +5680,138 @@ func testCopySourceDateFormats(s *S3Conf, s3client *s3.Client, bucket, path stri
 	return nil
 }
 
+// uploadPartsWithData creates a multipart upload of key and uploads a part
+// of random data for each of sizes. It returns the upload ID, the uploaded
+// parts and their data.
+func uploadPartsWithData(client *s3.Client, bucket, key string, sizes []int64, opts ...mpOpt) (string, []types.Part, [][]byte, error) {
+	cfg := new(mpCfg)
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
+	mp, err := createMp(client, bucket, key, opts...)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	uploadId := *mp.UploadId
+
+	var partHasher hash.Hash
+	if cfg.checksumAlgorithm != "" {
+		partHasher, err = NewHasher(cfg.checksumAlgorithm)
+		if err != nil {
+			return uploadId, nil, nil, err
+		}
+	}
+
+	parts := make([]types.Part, 0, len(sizes))
+	data := make([][]byte, 0, len(sizes))
+	for i, size := range sizes {
+		body := make([]byte, size)
+		rand.Read(body)
+
+		partNumber := int32(i + 1)
+		input := &s3.UploadPartInput{
+			Bucket:            &bucket,
+			Key:               &key,
+			UploadId:          &uploadId,
+			PartNumber:        &partNumber,
+			Body:              bytes.NewReader(body),
+			ChecksumAlgorithm: cfg.checksumAlgorithm,
+		}
+		if partHasher != nil {
+			partHasher.Reset()
+			partHasher.Write(body)
+			checksum := base64.StdEncoding.EncodeToString(partHasher.Sum(nil))
+			setUploadPartChecksum(input, cfg.checksumAlgorithm, &checksum)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := client.UploadPart(ctx, input)
+		cancel()
+		if err != nil {
+			return uploadId, nil, nil, err
+		}
+
+		part := types.Part{
+			ETag:       out.ETag,
+			PartNumber: &partNumber,
+			Size:       &size,
+		}
+		setPartChecksum(&part, cfg.checksumAlgorithm, getUploadPartChecksum(out, cfg.checksumAlgorithm))
+
+		parts = append(parts, part)
+		data = append(data, body)
+	}
+
+	return uploadId, parts, data, nil
+}
+
+// completeMp completes the multipart upload with the given parts
+func completeMp(client *s3.Client, bucket, key, uploadId string, parts []types.Part) (*s3.CompleteMultipartUploadOutput, error) {
+	completed := make([]types.CompletedPart, 0, len(parts))
+	for _, part := range parts {
+		completed = append(completed, completedPartFromPart(part))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   &bucket,
+		Key:      &key,
+		UploadId: &uploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: completed,
+		},
+	})
+}
+
+// getPart sends a GetPart request and reads the part it returns
+func getPart(client *s3.Client, input *s3.GetPartInput, optFns ...func(*s3.Options)) (*s3.GetPartOutput, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	out, err := client.GetPart(ctx, input, optFns...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer out.Body.Close()
+
+	body, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the part: %w", err)
+	}
+
+	return out, body, nil
+}
+
+// checkPart checks that a GetPart response is the whole uploaded part: its
+// data, its ETag and the status of its upload
+func checkPart(out *s3.GetPartOutput, body []byte, part types.Part, data []byte, status types.MultipartUploadStatus) error {
+	if !isSameData(body, data) {
+		return fmt.Errorf("part %v: the data differs from what was uploaded: got %v bytes, expected %v", getInt32(part.PartNumber), len(body), len(data))
+	}
+	if getString(out.ETag) != getString(part.ETag) {
+		return fmt.Errorf("part %v: expected the ETag to be %v, instead got %v", getInt32(part.PartNumber), getString(part.ETag), getString(out.ETag))
+	}
+	if out.MultipartUploadStatus != status {
+		return fmt.Errorf("part %v: expected the upload status to be %v, instead got %v", getInt32(part.PartNumber), status, out.MultipartUploadStatus)
+	}
+	if out.ContentLength == nil || *out.ContentLength != int64(len(data)) {
+		return fmt.Errorf("part %v: expected the content length to be %v, instead got %v", getInt32(part.PartNumber), len(data), out.ContentLength)
+	}
+	if out.ContentRange != nil {
+		return fmt.Errorf("part %v: expected no content range, instead got %v", getInt32(part.PartNumber), *out.ContentRange)
+	}
+	if getString(out.AcceptRanges) != "bytes" {
+		return fmt.Errorf("part %v: expected accept ranges to be bytes, instead got %q", getInt32(part.PartNumber), getString(out.AcceptRanges))
+	}
+	if out.StorageClass != types.StorageClassStandard {
+		return fmt.Errorf("part %v: expected the storage class to be %v, instead got %v", getInt32(part.PartNumber), types.StorageClassStandard, out.StorageClass)
+	}
+
+	return nil
+}
+
 // ifMatchTimeResult is what S3 makes of an x-amz-if-match-*-time date.
 type ifMatchTimeResult int
 
@@ -5731,4 +5883,17 @@ var ifMatchTimeDateFormats = []ifMatchTimeFormat{
 	{"RFC 3339", func(t time.Time) string { return t.UTC().Format(time.RFC3339) }, ifMatchTimeInvalid},
 	{"not a date", func(time.Time) string { return "not-a-date" }, ifMatchTimeInvalid},
 	{"empty", func(time.Time) string { return "" }, ifMatchTimeInvalid},
+}
+
+// sendGetPartRequest sends a signed GET of the object with the query string
+// and the headers as given, for the GetPart requests the SDK can't build
+func sendGetPartRequest(s *S3Conf, bucket, key, query string, headers map[string]string) (*http.Response, error) {
+	req, err := createSignedReq(http.MethodGet, s.endpoint,
+		fmt.Sprintf("%v/%v?%v", bucket, key, query), s.awsID, s.awsSecret,
+		"s3", s.awsRegion, "", nil, time.Now(), headers)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.httpClient.Do(req)
 }

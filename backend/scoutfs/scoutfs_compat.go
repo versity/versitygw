@@ -18,6 +18,7 @@ package scoutfs
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -359,6 +360,49 @@ func (s *ScoutFS) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 	// range and the part number, so a matching If-None-Match still gets
 	// 304 Not Modified. The opened file is the requested version.
 	return s.Posix.GetObjectWithPreReadFunc(ctx, input, rejectOffline)
+}
+
+// GetPart reads a part as posix does, with two differences. In glacier mode
+// an object with offline extents can't be read until it's restored, so
+// neither can the parts of the upload it was completed from. And completing
+// an upload moves the data of its parts to the object instead of copying it,
+// after the upload is claimed by renaming its directory: a part is only read
+// from an upload that isn't claimed, and the read fails if the upload is
+// claimed before it ends.
+func (s *ScoutFS) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	var preRead func(f *os.File) error
+	if s.glaciermode {
+		preRead = rejectOffline
+	}
+
+	res, err := s.Posix.GetPartWithPreReadFunc(ctx, input, preRead)
+	if err != nil || res.MultipartUploadStatus != types.MultipartUploadStatusInProgress {
+		return res, err
+	}
+
+	uploadDir := filepath.Join(s.BucketPath(*input.Bucket), posix.MetaTmpMultipartDir,
+		fmt.Sprintf("%x", sha256.Sum256([]byte(*input.Key))), *input.UploadId)
+	unclaimed := func() error {
+		_, err := os.Stat(uploadDir)
+		return err
+	}
+
+	if unclaimed() != nil {
+		res.Body.Close()
+		return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+	}
+	res.Body = &uploadPartReader{
+		rc:        res.Body,
+		remaining: *res.ContentLength,
+		check: func() error {
+			if err := unclaimed(); err != nil {
+				return fmt.Errorf("upload completed while its part was read: %w", err)
+			}
+			return nil
+		},
+	}
+
+	return res, nil
 }
 
 // CopyObject in glacier mode rejects a source object with offline extents,
