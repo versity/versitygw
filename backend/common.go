@@ -890,6 +890,18 @@ func EvaluateCopySourcePreconditions(etag string, modTime time.Time, preconditio
 	return nil
 }
 
+// etagListMatches reports whether the if-match or if-none-match header
+// value, either "*" or a comma-separated list of ETags, matches etag
+func etagListMatches(list, etag string) bool {
+	for _, v := range strings.Split(list, ",") {
+		v = strings.Trim(strings.TrimSpace(v), `"`)
+		if v == "*" || v == etag {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluatePreconditions(etag string, modTime time.Time, preconditions PreConditions) failedPrecondition {
 	if preconditions.IfMatch == nil && preconditions.IfNoneMatch == nil && preconditions.IfModSince == nil && preconditions.IfUnmodeSince == nil {
 		return preconditionsHold
@@ -900,10 +912,10 @@ func evaluatePreconditions(etag string, modTime time.Time, preconditions PreCond
 	// convert all conditions to *bool to evaluate the conditions
 	var ifMatch, ifNoneMatch, ifModSince, ifUnmodeSince *bool
 	if preconditions.IfMatch != nil {
-		ifMatch = getBoolPtr(*preconditions.IfMatch == "*" || *preconditions.IfMatch == etag)
+		ifMatch = getBoolPtr(etagListMatches(*preconditions.IfMatch, etag))
 	}
 	if preconditions.IfNoneMatch != nil {
-		ifNoneMatch = getBoolPtr(*preconditions.IfNoneMatch != "*" && *preconditions.IfNoneMatch != etag)
+		ifNoneMatch = getBoolPtr(!etagListMatches(*preconditions.IfNoneMatch, etag))
 	}
 	// the dates are compared in seconds, the precision of Last-Modified, so a
 	// date equal to the object Last-Modified means it hasn't been modified since
