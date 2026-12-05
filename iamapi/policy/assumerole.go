@@ -61,10 +61,9 @@ type AssumeRoleCaller struct {
 	// UserArn is set for a long-term IAM user.
 	UserArn string
 	// RoleArn and SessionArn are set for an assumed-role session whose role
-	// still exists. A session that has outlived its role is named by
-	// neither: only a wildcard or account principal still covers it here,
-	// though the IAM service refuses such a session before evaluating
-	// trust at all.
+	// still exists. A session without its role is named by neither: only a
+	// wildcard or account principal still covers it here, though such a
+	// session never authenticates in the first place.
 	RoleArn    string
 	SessionArn string
 }

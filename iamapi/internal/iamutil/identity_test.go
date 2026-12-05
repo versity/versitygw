@@ -117,20 +117,23 @@ func TestResolveSessionByToken(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		store    fakeIdentityStore
-		token    string
-		wantErr  error
-		wantRole bool
+		name    string
+		store   fakeIdentityStore
+		token   string
+		wantErr error
 	}{
-		{name: "resolves with its role", store: fakeIdentityStore{session: session, role: role}, token: token, wantRole: true},
+		{name: "resolves with its role", store: fakeIdentityStore{session: session, role: role}, token: token},
 		{name: "no token", store: fakeIdentityStore{session: session, role: role}, token: "", wantErr: ErrIdentityNotFound},
 		{name: "unknown or expired session", store: fakeIdentityStore{sessionErr: ErrSessionNotFound}, token: token, wantErr: ErrIdentityNotFound},
 		{name: "session store failure", store: fakeIdentityStore{sessionErr: errStoreDown}, token: token, wantErr: errStoreDown},
 		{name: "wrong token", store: fakeIdentityStore{session: session, role: role}, token: "other", wantErr: ErrInvalidSessionToken},
-		// A session outlives its role, and still authenticates without it.
-		{name: "role deleted", store: fakeIdentityStore{session: session, roleErr: iamerr.NoSuchEntityRole("reader")}, token: token},
-		{name: "role recreated under the same name", store: fakeIdentityStore{session: session, role: &types.Role{RoleName: "reader", RoleID: "AROAOTHER", Arn: session.RoleArn}}, token: token},
+		// A session lives only as long as its role: once the role is gone,
+		// the session's access key no longer exists, as on AWS.
+		{name: "role deleted", store: fakeIdentityStore{session: session, roleErr: iamerr.NoSuchEntityRole("reader")}, token: token, wantErr: ErrIdentityNotFound},
+		{name: "role recreated under the same name", store: fakeIdentityStore{session: session, role: &types.Role{RoleName: "reader", RoleID: "AROAOTHER", Arn: session.RoleArn}}, token: token, wantErr: ErrIdentityNotFound},
+		{name: "role found under a different arn", store: fakeIdentityStore{session: session, role: &types.Role{RoleName: "reader", RoleID: session.RoleID, Arn: "arn:aws:iam::000000000000:role/other/reader"}}, token: token, wantErr: ErrIdentityNotFound},
+		// A wrong token is reported as such whatever became of the role.
+		{name: "wrong token, role deleted", store: fakeIdentityStore{session: session, roleErr: iamerr.NoSuchEntityRole("reader")}, token: "other", wantErr: ErrInvalidSessionToken},
 		// A role the store could not read is not a role that is gone.
 		{name: "role store failure", store: fakeIdentityStore{session: session, roleErr: errStoreDown}, token: token, wantErr: errStoreDown},
 	}
@@ -152,8 +155,8 @@ func TestResolveSessionByToken(t *testing.T) {
 			if identity.Session == nil || secret != "sessionsecret" {
 				t.Fatalf("ResolveSessionByToken() = %+v, %q", identity, secret)
 			}
-			if gotRole := identity.Role != nil; gotRole != tt.wantRole {
-				t.Fatalf("identity.Role set = %v, want %v", gotRole, tt.wantRole)
+			if identity.Role != role || len(identity.IdentityPolicies) != 1 {
+				t.Fatalf("ResolveSessionByToken() role = %+v, policies = %+v, want the session's role and its policies", identity.Role, identity.IdentityPolicies)
 			}
 		})
 	}

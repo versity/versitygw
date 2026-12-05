@@ -96,40 +96,49 @@ func ResolveSessionByToken(ctx context.Context, store IdentityStore, accessKeyID
 		return nil, "", ErrInvalidSessionToken
 	}
 
-	// A signature-valid, unexpired session still authenticates even if its
-	// role has since been deleted — real STS credentials are self-contained
-	// and don't re-check role existence on every call. What such a session
-	// can no longer do is get any IAM action past the policy middleware:
-	// with Role/IdentityPolicies left unset, EvaluateIdentityPolicies denies
-	// by default, same effective outcome as an explicit rejection here would
-	// have had for every pipeline except GetCallerIdentity, which needs
-	// none of this and must keep working regardless.
-	//
-	// The reloaded role must also still be the *same* role the session was
-	// originally minted against — RoleID and Arn, both captured in the
-	// session at AssumeRoleWithWebIdentity time, must match the freshly
-	// loaded role's own values. Without this check, deleting a role and
-	// recreating one of the same name (necessarily getting a new RoleID)
-	// would let every pre-existing session for the old role silently
-	// inherit whatever policies the new role happens to carry.
-	//
-	// Only a role that is gone is tolerated. A store that cannot answer is
-	// not the role being gone: continuing without the role would deny every
-	// request the session makes for as long as the store is down.
-	role, err := store.GetRole(ctx, session.RoleName)
-	if err != nil && !iamerr.IsNoSuchEntity(err) {
+	role, err := SessionRole(ctx, store, session)
+	if err != nil {
 		return nil, "", err
 	}
 
 	identity := &types.Identity{
-		Session:       session,
-		SessionPolicy: session.Policy,
-	}
-	if err == nil && role.RoleID == session.RoleID && role.Arn == session.RoleArn {
-		identity.Role = role
-		identity.IdentityPolicies = role.Policies.Inline
+		Session:          session,
+		Role:             role,
+		IdentityPolicies: role.Policies.Inline,
+		SessionPolicy:    session.Policy,
 	}
 	return identity, session.SecretAccessKey, nil
+}
+
+// SessionRole returns the role session was minted against, or
+// ErrIdentityNotFound once that role is gone: a session lives only as long
+// as its role. After a role is deleted, real AWS stops accepting its
+// sessions' access keys anywhere — S3 answers InvalidAccessKeyId and STS and
+// IAM answer InvalidClientTokenId, the same as for a key that never existed,
+// and before checking the signature — so here too, a session whose role is
+// gone has an access key that does not exist. Letting it authenticate
+// without its role would leave a credential that a bucket policy naming the
+// role's ARN still lets in.
+//
+// The role must also still be the *same* one: its RoleID and Arn must match
+// the ones captured in the session. A role deleted and recreated under the
+// same name gets a new RoleID, and AWS does not bring the old role's
+// sessions back for it.
+//
+// A store that cannot answer is not the role being gone: its error is
+// passed through as the failure it is.
+func SessionRole(ctx context.Context, store IdentityStore, session *types.Session) (*types.Role, error) {
+	role, err := store.GetRole(ctx, session.RoleName)
+	if err != nil {
+		if iamerr.IsNoSuchEntity(err) {
+			return nil, ErrIdentityNotFound
+		}
+		return nil, err
+	}
+	if role.RoleID != session.RoleID || role.Arn != session.RoleArn {
+		return nil, ErrIdentityNotFound
+	}
+	return role, nil
 }
 
 // ResolveUserIdentity resolves accessKeyID to its long-term (AKIA…) IAM user

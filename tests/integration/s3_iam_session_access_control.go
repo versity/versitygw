@@ -636,11 +636,16 @@ func S3IAMSession_presigned_url_with_session_credentials(s *S3Conf) error {
 	})
 }
 
-// S3IAMSession_deleted_role_denies verifies a session outlives its role's
-// deletion as a credential — it still authenticates — but loses every
-// permission the role gave it.
-func S3IAMSession_deleted_role_denies(s *S3Conf) error {
-	testName := "S3IAMSession_deleted_role_denies"
+// S3IAMSession_deleted_role_invalidates_session verifies a session dies with
+// its role, as on AWS: once the role is deleted, S3 answers
+// InvalidAccessKeyId for the session's access key however the request is
+// signed — header, presigned URL or POST form — and does so before checking
+// the signature, so a wrong secret gets the same answer. A bucket policy
+// naming the role's ARN does not keep the session in. Recreating the role
+// under the same name does not bring the session back either, while a fresh
+// session of the new role works.
+func S3IAMSession_deleted_role_invalidates_session(s *S3Conf) error {
+	testName := "S3IAMSession_deleted_role_invalidates_session"
 	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 		_, err := s.GetClient().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: getPtr("obj")})
@@ -649,29 +654,200 @@ func S3IAMSession_deleted_role_denies(s *S3Conf) error {
 			return err
 		}
 
-		session, cleanup, err := newRoleSession(root, s, map[string]string{
-			"p": policyDoc(accessStatement{Effect: "Allow", Action: "s3:*", Resource: objectsArn(bucket)}),
-		}, "")
+		rolePolicy := policyDoc(accessStatement{Effect: "Allow", Action: "s3:*", Resource: objectsArn(bucket)})
+		session, cleanup, err := newRoleSession(root, s, map[string]string{"p": rolePolicy}, "")
 		if err != nil {
 			return err
 		}
 		defer cleanup()
 
+		// A bucket policy granting the role by ARN, which matches each of its
+		// sessions: it must not let a session in once the role is gone.
+		if err := putBucketPolicyDoc(s, bucket, bucketStatement{
+			Effect: "Allow", Principal: roleArnFor(session.name), Action: actS3GetObject, Resource: objectsArn(bucket),
+		}); err != nil {
+			return err
+		}
+
 		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
-		_, err = session.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		presigned, err := s3.NewPresignClient(session.client).PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket: &bucket, Key: getPtr("obj"),
+		})
 		cancel()
 		if err != nil {
+			return fmt.Errorf("presign: %w", err)
+		}
+
+		getObject := func(client *s3.Client) error {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+			return err
+		}
+		getPresigned := func() (*http.Response, error) {
+			req, err := http.NewRequest(presigned.Method, presigned.URL, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header = presigned.SignedHeader
+			return s.httpClient.Do(req)
+		}
+		postObject := func() (*http.Response, error) {
+			return sendPostObject(PostRequestConfig{
+				bucket:           bucket,
+				key:              "posted",
+				s3Conf:           s,
+				access:           session.conf.awsID,
+				secret:           session.conf.awsSecret,
+				fileContent:      []byte("data"),
+				extraFields:      map[string]string{"x-amz-security-token": session.sessionToken},
+				policyConditions: []any{map[string]string{"x-amz-security-token": session.sessionToken}},
+			})
+		}
+
+		if err := getObject(session.client); err != nil {
 			return fmt.Errorf("expected GetObject to be allowed before the role is deleted: %w", err)
+		}
+		resp, err := getPresigned()
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected the presigned GetObject to succeed before the role is deleted, got status %d", resp.StatusCode)
+		}
+		resp, err = postObject()
+		if err != nil {
+			return err
+		}
+		if err := checkPostObjectSuccess(resp); err != nil {
+			return fmt.Errorf("expected the POST upload to succeed before the role is deleted: %w", err)
+		}
+
+		gone := s3err.GetInvalidAccessKeyIdErr(session.conf.awsID)
+		requireGone := func(when string) error {
+			if err := checkApiErr(getObject(session.client), gone); err != nil {
+				return fmt.Errorf("%s: GetObject: %w", when, err)
+			}
+			wrongSecret := s3ClientWithSessionCreds(s, session.conf.awsID, "not-the-session-secret", session.sessionToken)
+			if err := checkApiErr(getObject(wrongSecret), gone); err != nil {
+				return fmt.Errorf("%s: GetObject with a wrong secret: %w", when, err)
+			}
+			resp, err := getPresigned()
+			if err != nil {
+				return err
+			}
+			if err := checkHTTPResponseApiErr(resp, gone); err != nil {
+				return fmt.Errorf("%s: presigned GetObject: %w", when, err)
+			}
+			resp, err = postObject()
+			if err != nil {
+				return err
+			}
+			if err := checkHTTPResponseApiErr(resp, gone); err != nil {
+				return fmt.Errorf("%s: POST upload: %w", when, err)
+			}
+			return nil
 		}
 
 		if err := deleteIAMRoleAndPolicies(root, session.name); err != nil {
 			return fmt.Errorf("delete role: %w", err)
 		}
+		if err := requireGone("after the role was deleted"); err != nil {
+			return err
+		}
+
+		if _, err := createIAMRole(root, &iam.CreateRoleInput{
+			RoleName:                 aws.String(session.name),
+			AssumeRolePolicyDocument: aws.String(trustAllowingAWS(session.assumedBy.arn)),
+		}); err != nil {
+			return fmt.Errorf("recreate role: %w", err)
+		}
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName: aws.String(session.name), PolicyName: aws.String("p"), PolicyDocument: aws.String(rolePolicy),
+		}); err != nil {
+			return fmt.Errorf("put recreated role policy: %w", err)
+		}
+		if err := requireGone("after the role was recreated"); err != nil {
+			return err
+		}
+
+		fresh, err := anotherSessionOfRole(s, session)
+		if err != nil {
+			return err
+		}
+		if err := getObject(fresh.client); err != nil {
+			return fmt.Errorf("expected a session of the recreated role to be allowed: %w", err)
+		}
+		return nil
+	})
+}
+
+// S3IAMSession_chained_session_outlives_source_role verifies deleting a role
+// ends only its own sessions. A session that one of them minted by assuming
+// a second role (role chaining) is a session of that second role, and keeps
+// working on S3 and STS once the first role is gone, as on AWS.
+func S3IAMSession_chained_session_outlives_source_role(s *S3Conf) error {
+	testName := "S3IAMSession_chained_session_outlives_source_role"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s.GetClient().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		source, cleanup, err := newRoleSession(root, s, nil, "")
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		targetName, targetArn, cleanupTarget, err := newAssumableRole(root, trustAllowingAWS(roleArnFor(source.name)))
+		if err != nil {
+			return err
+		}
+		defer cleanupTarget()
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName:       aws.String(targetName),
+			PolicyName:     aws.String("p"),
+			PolicyDocument: aws.String(policyDoc(accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: objectsArn(bucket)})),
+		}); err != nil {
+			return err
+		}
+
+		out, err := assumeRoleAs(source, &sts.AssumeRoleInput{RoleArn: aws.String(targetArn), RoleSessionName: aws.String("chained")})
+		if err != nil {
+			return fmt.Errorf("chained AssumeRole: %w", err)
+		}
+		chained := roleSession(s, targetName, out)
+
+		if err := deleteIAMRoleAndPolicies(root, source.name); err != nil {
+			return fmt.Errorf("delete source role: %w", err)
+		}
 
 		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
-		_, err = session.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		_, err = source.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
 		cancel()
-		return checkApiErr(err, wantImplicitDeny(session.arn, actS3GetObject, objectArn(bucket, "obj")))
+		if err := checkApiErr(err, s3err.GetInvalidAccessKeyIdErr(source.conf.awsID)); err != nil {
+			return fmt.Errorf("source session after its role was deleted: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = chained.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected the chained session to keep working on S3: %w", err)
+		}
+
+		identity, err := getCallerIdentityWithSessionCreds(*s, chained.conf.awsID, chained.conf.awsSecret, chained.sessionToken)
+		if err != nil {
+			return fmt.Errorf("expected the chained session to keep working on STS: %w", err)
+		}
+		if got := aws.ToString(identity.Arn); got != chained.arn {
+			return fmt.Errorf("chained session GetCallerIdentity Arn = %q, want %q", got, chained.arn)
+		}
+		return nil
 	})
 }
 

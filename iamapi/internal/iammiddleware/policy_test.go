@@ -87,10 +87,9 @@ func TestCallerArnAndPrincipalConditionArn(t *testing.T) {
 	}
 }
 
-// TestPrincipalConditionArnOutlivesRole pins that a session whose role has
-// since been deleted is still named by the role it was minted against: the
-// session carries the ARN, so nothing has to be looked up to name it.
-func TestPrincipalConditionArnOutlivesRole(t *testing.T) {
+// TestPrincipalConditionArnComesFromSession pins that a session is named by
+// the role ARN it carries itself, so nothing has to be looked up to name it.
+func TestPrincipalConditionArnComesFromSession(t *testing.T) {
 	identity := testIdentitySession()
 	identity.Role = nil
 

@@ -79,6 +79,14 @@ func resolveIdentityMetadata(ctx context.Context, store iamutil.IdentityStore, a
 			if err != nil {
 				return nil, err
 			}
+			// A session whose role is gone has an access key that no longer
+			// exists, here as everywhere else (see iamutil.SessionRole).
+			if _, err := iamutil.SessionRole(ctx, store, session); err != nil {
+				if errors.Is(err, iamutil.ErrIdentityNotFound) {
+					continue
+				}
+				return nil, err
+			}
 			out[i] = identityMetadata{
 				Found:        true,
 				Kind:         identityKindSession,

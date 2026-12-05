@@ -697,10 +697,11 @@ func TestIAMApiControllerAssumeRoleChaining(t *testing.T) {
 	})
 }
 
-// A session that has outlived its role can assume no role at all, not even
-// one whose trust policy names every principal, and recreating the role
-// under the same name must not hand its old sessions the trust the new one
-// was given.
+// A session of a deleted role no longer authenticates, so it can assume no
+// role at all, not even one whose trust policy names every principal: AWS
+// answers InvalidClientTokenId, as for an access key that does not exist.
+// Recreating the role under the same name does not bring the session back,
+// so it cannot pick up the trust the new role is given either.
 func TestIAMApiControllerAssumeRoleSessionOfDeletedRole(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 	alice := newAssumeRoleTestUser(t, server, "alice", allowAssumeAnyRole)
@@ -716,24 +717,30 @@ func TestIAMApiControllerAssumeRoleSessionOfDeletedRole(t *testing.T) {
 		"a role trusting the caller's role": createAssumeRoleTestRole(t, server, "target", trustAllowing(`{"AWS":"`+first.Arn+`"}`), nil).Arn,
 		"a role trusting every principal":   createAssumeRoleTestRole(t, server, "open", trustAllowing(`{"AWS":"*"}`), nil).Arn,
 	}
-	requireOutcomes := func(t *testing.T, allowed bool) {
+	requireRejected := func(t *testing.T) {
 		t.Helper()
 		for name, target := range targets {
 			t.Run(name, func(t *testing.T) {
-				requireAssumeRoleOutcome(t, assumeRoleAs(t, server, stale, target, nil), stale, target, allowed)
+				requireSTSError(t, assumeRoleAs(t, server, stale, target, nil), http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
 			})
 		}
 	}
 
-	t.Run("while the role exists", func(t *testing.T) { requireOutcomes(t, true) })
+	t.Run("while the role exists", func(t *testing.T) {
+		for name, target := range targets {
+			t.Run(name, func(t *testing.T) {
+				requireAssumeRoleOutcome(t, assumeRoleAs(t, server, stale, target, nil), stale, target, true)
+			})
+		}
+	})
 
 	if resp := doIAMAction(t, server, url.Values{"Action": {"DeleteRole"}, "RoleName": {"caller"}}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("DeleteRole status = %d, body=%s", resp.StatusCode, readBody(t, resp))
 	}
-	t.Run("after the role was deleted", func(t *testing.T) { requireOutcomes(t, false) })
+	t.Run("after the role was deleted", requireRejected)
 
 	createAssumeRoleTestRole(t, server, "caller", accountTrust, nil)
-	t.Run("after the role was recreated", func(t *testing.T) { requireOutcomes(t, false) })
+	t.Run("after the role was recreated", requireRejected)
 }
 
 // A store that cannot answer is a retryable server fault, not AccessDenied.

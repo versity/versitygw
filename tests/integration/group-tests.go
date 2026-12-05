@@ -1958,6 +1958,7 @@ func TestIAMGetCallerIdentity(ts *TestState) {
 	ts.Run(IAMGetCallerIdentity_root_success)
 	ts.Run(IAMGetCallerIdentity_user_success)
 	ts.Run(IAMGetCallerIdentity_unknown_access_key)
+	ts.Run(IAMGetCallerIdentity_session_of_deleted_role)
 	ts.Run(IAMGetCallerIdentity_no_auth)
 	ts.Run(IAMGetCallerIdentity_wrong_version_is_invalid_action)
 	ts.Run(IAMGetCallerIdentity_incorrect_service_scope)
@@ -2116,7 +2117,8 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_bucket_policy_deny_overrides_role_allow)
 	ts.Run(S3IAMSession_missing_and_wrong_security_token)
 	ts.Run(S3IAMSession_presigned_url_with_session_credentials)
-	ts.Run(S3IAMSession_deleted_role_denies)
+	ts.Run(S3IAMSession_deleted_role_invalidates_session)
+	ts.Run(S3IAMSession_chained_session_outlives_source_role)
 	ts.Run(S3IAMSession_create_bucket_via_role_policy)
 	ts.Run(S3IAMSession_governance_bypass_via_role_policy)
 	ts.Run(S3IAMSession_delete_objects_authorizes_each_key)
@@ -2642,7 +2644,8 @@ func GetIntTests() IntTests {
 		"S3IAMSession_delete_objects_authorizes_each_key":                                  S3IAMSession_delete_objects_authorizes_each_key,
 		"S3IAMSession_governance_bypass_via_role_policy":                                   S3IAMSession_governance_bypass_via_role_policy,
 		"S3IAMSession_create_bucket_via_role_policy":                                       S3IAMSession_create_bucket_via_role_policy,
-		"S3IAMSession_deleted_role_denies":                                                 S3IAMSession_deleted_role_denies,
+		"S3IAMSession_deleted_role_invalidates_session":                                    S3IAMSession_deleted_role_invalidates_session,
+		"S3IAMSession_chained_session_outlives_source_role":                                S3IAMSession_chained_session_outlives_source_role,
 		"S3IAMSession_presigned_url_with_session_credentials":                              S3IAMSession_presigned_url_with_session_credentials,
 		"S3IAMSession_missing_and_wrong_security_token":                                    S3IAMSession_missing_and_wrong_security_token,
 		"S3IAMSession_bucket_policy_deny_overrides_role_allow":                             S3IAMSession_bucket_policy_deny_overrides_role_allow,
@@ -3205,6 +3208,7 @@ func GetIntTests() IntTests {
 		"IAMGetCallerIdentity_root_success":                                                IAMGetCallerIdentity_root_success,
 		"IAMGetCallerIdentity_user_success":                                                IAMGetCallerIdentity_user_success,
 		"IAMGetCallerIdentity_unknown_access_key":                                          IAMGetCallerIdentity_unknown_access_key,
+		"IAMGetCallerIdentity_session_of_deleted_role":                                     IAMGetCallerIdentity_session_of_deleted_role,
 		"IAMGetCallerIdentity_no_auth":                                                     IAMGetCallerIdentity_no_auth,
 		"IAMGetCallerIdentity_wrong_version_is_invalid_action":                             IAMGetCallerIdentity_wrong_version_is_invalid_action,
 		"IAMGetCallerIdentity_incorrect_service_scope":                                     IAMGetCallerIdentity_incorrect_service_scope,

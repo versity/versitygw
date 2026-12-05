@@ -502,7 +502,7 @@ func newRoleSession(root *iam.Client, s *S3Conf, rolePolicies map[string]string,
 		return nil, nil, err
 	}
 	// The role may already have been deleted by the test itself
-	// (S3IAMSession_deleted_role_denies); cleanup tolerates that.
+	// (S3IAMSession_deleted_role_invalidates_session); cleanup tolerates that.
 	cleanup := func() {
 		cleanupRole()
 		cleanupAssumer()
