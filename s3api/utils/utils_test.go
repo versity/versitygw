@@ -1440,6 +1440,19 @@ func TestParseTagging(t *testing.T) {
 			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, strings.Repeat("𝐀", 65), ""),
 		},
 		{
+			name: "reserved aws: tag key prefix",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "value"}},
+					},
+				},
+				limit: TagLimitObject,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "aws:x", ""),
+		},
+		{
 			name: "invalid long tag key",
 			args: args{
 				data: s3response.Tagging{
