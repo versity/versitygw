@@ -587,6 +587,38 @@ func TestEvaluatePreconditionsLastModified(t *testing.T) {
 	}
 }
 
+func TestEvaluatePreconditionsETagList(t *testing.T) {
+	const etag = "b1946ac92492d2347c6235b4d2611184"
+	modTime := time.Date(2026, 10, 7, 6, 20, 25, 0, time.UTC)
+	str := func(v string) *string { return &v }
+
+	errIfMatch := s3err.GetPreconditionFailedErr(s3err.ConditionIfMatch)
+
+	// the header values are passed with the outer quotes already trimmed,
+	// as utils.ParsePreconditionMatchHeaders does
+	for _, tc := range []struct {
+		name string
+		pre  PreConditions
+		want error
+	}{
+		{"if-match single", PreConditions{IfMatch: str(etag)}, nil},
+		{"if-match list last", PreConditions{IfMatch: str(`abc", "` + etag)}, nil},
+		{"if-match list first", PreConditions{IfMatch: str(etag + `","abc`)}, nil},
+		{"if-match list no match", PreConditions{IfMatch: str(`abc", "def`)}, errIfMatch},
+		{"if-none-match single", PreConditions{IfNoneMatch: str(etag)}, errNotModified},
+		{"if-none-match list last", PreConditions{IfNoneMatch: str(`abc", "` + etag)}, errNotModified},
+		{"if-none-match list no match", PreConditions{IfNoneMatch: str(`abc", "def`)}, nil},
+		{"if-none-match star", PreConditions{IfNoneMatch: str("*")}, errNotModified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluatePreconditions(`"`+etag+`"`, modTime, tc.pre)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEvaluateCopySourcePreconditions(t *testing.T) {
 	const etag = "b1946ac92492d2347c6235b4d2611184"
 	modTime := time.Date(2026, 10, 7, 6, 20, 25, 746772327, time.UTC)
