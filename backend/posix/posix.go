@@ -3317,12 +3317,8 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		return res, "", fmt.Errorf("set object multipart metadata: %w", err)
 	}
 
-	syncd, err := f.publish()
+	err = f.link()
 	if err != nil {
-		return res, "", publishErr(objname, err)
-	}
-	unlock()
-	if err := f.syncNamespace(syncd); err != nil {
 		return res, "", publishErr(objname, err)
 	}
 
@@ -6156,12 +6152,8 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		return s3response.PutObjectOutput{}, err
 	}
 
-	syncd, err := f.publish()
+	err = f.link()
 	if err != nil {
-		return s3response.PutObjectOutput{}, publishErr(name, err)
-	}
-	unlock()
-	if err := f.syncNamespace(syncd); err != nil {
 		return s3response.PutObjectOutput{}, publishErr(name, err)
 	}
 

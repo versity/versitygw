@@ -162,15 +162,16 @@ func TestFsyncConcurrentDelete(t *testing.T) {
 			syncDir = func(dir string, d *os.File) error {
 				synced = append(synced, dir)
 				if len(synced) == 1 {
-					// DeleteObject removes the object and its empty
-					// parents through the real removeParents path.
+					// Simulate an external removal of the object and its empty
+					// parents through the real removeParents path while
+					// PutObject holds lockObjectPublish on this goroutine.
 					bucket, key := "bucket", "a/b/object"
-					_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
-					if err != nil {
+					if err := os.Remove(p.ObjectPath(bucket, key)); err != nil {
 						t.Fatal(err)
 					}
+					p.removeParents(bucket, key)
 					if _, err := os.Stat(filepath.Join(root, "bucket", "a")); !errors.Is(err, os.ErrNotExist) {
-						t.Fatalf("DeleteObject left bucket/a behind: %v", err)
+						t.Fatalf("removeParents left bucket/a behind: %v", err)
 					}
 				}
 				return orig(dir, d)

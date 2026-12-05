@@ -229,14 +229,6 @@ func sleepWithJitter(backoffMs int) {
 	time.Sleep(time.Duration(sleepMs) * time.Millisecond)
 }
 
-func (tmp *tmpfile) link() error {
-	syncd, err := tmp.publish()
-	if err != nil {
-		return err
-	}
-	return tmp.syncNamespace(syncd)
-}
-
 // publishInDir runs publish, which places the object in its parent directory
 // dir, and makes dir when publish finds it missing. The implicit parent
 // directories of objects are removed by deletes of other objects under them

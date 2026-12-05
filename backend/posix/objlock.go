@@ -22,7 +22,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/versity/versitygw/backend"
@@ -41,7 +40,7 @@ import (
 // at most one waiter to the filesystem lock.
 //
 // Lock identity: <root>/.vgwlocks/<bucket-hash>/<shard>, where shard is the
-// first byte of sha256(object key) rendered as two hex characters. Hashing the
+// first byte of sha256(normalized object key) rendered as two hex characters. Hashing the
 // bucket and key gives stable, traversal-safe, fixed-length names; sharding
 // (256 slots per bucket) keeps the number of lock files bounded while still
 // letting writes to unrelated keys proceed concurrently in the common case.
@@ -133,15 +132,29 @@ func (p *Posix) verifyObjectLockMode() error {
 	return nil
 }
 
-// normalizeObjLockKey cleans an object key so POSIX path aliases such as
-// leading, trailing, or repeated slashes and dot segments share one lock shard.
-func normalizeObjLockKey(object string) string {
-	return strings.TrimPrefix(path.Clean("/"+object), "/")
+// normalizeObjLockKey cleans an object key relative to the bucket path so
+// POSIX path aliases — including leading, trailing, or repeated slashes, dot
+// segments, and root-crossing traversals like ../../<root>/<bucket>/dir/foo —
+// share one lock shard.
+func (p *Posix) normalizeObjLockKey(bucket, object string) string {
+	bucketPath := bucket
+	if !filepath.IsAbs(bucket) && p.rootdir != "" {
+		bucketPath = filepath.Join(p.rootdir, bucket)
+	}
+	base := path.Clean("/" + filepath.ToSlash(bucketPath))
+	cleaned := path.Clean(base + "/" + object)
+	if cleaned == base {
+		return ""
+	}
+	if rel, ok := strings.CutPrefix(cleaned, base+"/"); ok {
+		return rel
+	}
+	return strings.TrimPrefix(cleaned, "/")
 }
 
 // objLockShard returns the shard index for a normalized object key.
-func objLockShard(object string) uint8 {
-	sum := sha256.Sum256([]byte(normalizeObjLockKey(object)))
+func (p *Posix) objLockShard(bucket, object string) uint8 {
+	sum := sha256.Sum256([]byte(p.normalizeObjLockKey(bucket, object)))
 	return sum[0]
 }
 
@@ -158,7 +171,7 @@ func objLockSlot(bucketHash [sha256.Size]byte, shard uint8) uint8 {
 // publication.
 func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (func(), error) {
 	bucketHash := sha256.Sum256([]byte(bucket))
-	shard := objLockShard(object)
+	shard := p.objLockShard(bucket, object)
 
 	slot := p.objLockSlots[objLockSlot(bucketHash, shard)]
 	select {
@@ -166,10 +179,7 @@ func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (f
 		return nil, ctx.Err()
 	case <-slot:
 	}
-	var once sync.Once
-	releaseLocal := func() {
-		once.Do(func() { slot <- struct{}{} })
-	}
+	releaseLocal := func() { slot <- struct{}{} }
 	if err := ctx.Err(); err != nil {
 		releaseLocal()
 		return nil, err
@@ -196,11 +206,9 @@ func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (f
 	}
 
 	return func() {
-		once.Do(func() {
-			// closing the file releases the advisory lock
-			f.Close()
-			slot <- struct{}{}
-		})
+		// closing the file releases the advisory lock
+		f.Close()
+		releaseLocal()
 	}, nil
 }
 
