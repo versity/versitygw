@@ -52,23 +52,35 @@ func isErrSharingViolation(err error) bool {
 	return errors.As(err, &sysErr) && sysErr == errSharingViolation
 }
 
+func isRetryableMetaDirStatErr(err error) bool {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var sysErr syscall.Errno
+	return errors.As(err, &sysErr) && (sysErr == errPathNotFound ||
+		sysErr == errAccessDenied ||
+		sysErr == errSharingViolation ||
+		sysErr == errDirectory)
+}
+
 func isRetryableMetaDirErr(err error, metadir string, dirInfo os.FileInfo) bool {
 	if errors.Is(err, os.ErrNotExist) {
 		return true
 	}
 	var sysErr syscall.Errno
-	if errors.As(err, &sysErr) {
-		if sysErr == errPathNotFound || sysErr == errDirectory || sysErr == errSharingViolation {
-			return true
-		}
+	hasSysErr := errors.As(err, &sysErr)
+	if hasSysErr && (sysErr == errPathNotFound || sysErr == errDirectory || sysErr == errSharingViolation) {
+		return true
 	}
-	if errors.Is(err, os.ErrPermission) || (errors.As(err, &sysErr) && sysErr == errAccessDenied) {
+	if errors.Is(err, os.ErrPermission) || (hasSysErr && sysErr == errAccessDenied) {
 		afterInfo, statErr := os.Lstat(metadir)
 		if statErr != nil {
-			return errors.Is(statErr, os.ErrNotExist) ||
-				(errors.As(statErr, &sysErr) && (sysErr == errPathNotFound || sysErr == errDirectory))
+			return isRetryableMetaDirStatErr(statErr)
 		}
-		return dirInfo != nil && !os.SameFile(dirInfo, afterInfo)
+		if dirInfo == nil {
+			return afterInfo.IsDir()
+		}
+		return !os.SameFile(dirInfo, afterInfo)
 	}
 	return false
 }
@@ -138,9 +150,24 @@ func removeSidecarSubtree(rootDir, relPath string) error {
 	return err
 }
 
-func removeInRoot(parent *os.Root, name string) error {
+func removeEntryInRoot(parent *os.Root, name string) error {
 	err := removeWithSharingRetry(func() error { return parent.Remove(name) })
 	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func removeIfReplacedByNonDir(parent *os.Root, name string, fallbackErr error) error {
+	if fi, err := parent.Lstat(name); err == nil && !fi.IsDir() {
+		return removeEntryInRoot(parent, name)
+	}
+	return fallbackErr
+}
+
+func removeInRoot(parent *os.Root, name string) error {
+	err := removeEntryInRoot(parent, name)
+	if err == nil {
 		return nil
 	}
 
@@ -152,11 +179,7 @@ func removeInRoot(parent *os.Root, name string) error {
 		return err
 	}
 	if !fi.IsDir() {
-		rerr := removeWithSharingRetry(func() error { return parent.Remove(name) })
-		if rerr == nil || errors.Is(rerr, os.ErrNotExist) {
-			return nil
-		}
-		return rerr
+		return removeEntryInRoot(parent, name)
 	}
 
 	child, oerr := parent.OpenRoot(name)
@@ -164,14 +187,7 @@ func removeInRoot(parent *os.Root, name string) error {
 		return nil
 	}
 	if oerr != nil {
-		if fi2, lerr2 := parent.Lstat(name); lerr2 == nil && !fi2.IsDir() {
-			rerr := removeWithSharingRetry(func() error { return parent.Remove(name) })
-			if rerr == nil || errors.Is(rerr, os.ErrNotExist) {
-				return nil
-			}
-			return rerr
-		}
-		return oerr
+		return removeIfReplacedByNonDir(parent, name, oerr)
 	}
 
 	if openedInfo, serr := child.Stat("."); serr != nil || !os.SameFile(fi, openedInfo) {
@@ -179,14 +195,7 @@ func removeInRoot(parent *os.Root, name string) error {
 		if errors.Is(serr, os.ErrNotExist) {
 			return nil
 		}
-		if fi2, lerr2 := parent.Lstat(name); lerr2 == nil && !fi2.IsDir() {
-			rerr := removeWithSharingRetry(func() error { return parent.Remove(name) })
-			if rerr == nil || errors.Is(rerr, os.ErrNotExist) {
-				return nil
-			}
-			return rerr
-		}
-		return &os.PathError{Op: "open", Path: name, Err: syscall.ELOOP}
+		return removeIfReplacedByNonDir(parent, name, &os.PathError{Op: "open", Path: name, Err: syscall.ELOOP})
 	}
 
 	d, derr := child.Open(".")
@@ -220,8 +229,8 @@ func removeInRoot(parent *os.Root, name string) error {
 	// Windows does not fail the remove with ERROR_SHARING_VIOLATION.
 	_ = child.Close()
 
-	err = removeWithSharingRetry(func() error { return parent.Remove(name) })
-	if err == nil || errors.Is(err, os.ErrNotExist) || isErrDirNotEmpty(err) {
+	err = removeEntryInRoot(parent, name)
+	if err == nil || isErrDirNotEmpty(err) {
 		return nil
 	}
 	return err
