@@ -184,3 +184,50 @@ func TestDeleteUncopiedMetadata(t *testing.T) {
 		t.Fatalf("copied metadata = %v, want %v", meta, want)
 	}
 }
+
+func TestGetBlobURLPreservesSlashes(t *testing.T) {
+	az := &Azure{serviceURL: testServiceURL}
+
+	for _, tc := range []struct {
+		name string
+		blob string
+		want string
+	}{
+		{
+			name: "plain blob",
+			blob: "file.txt",
+			want: testServiceURL + "/src-bucket/file.txt",
+		},
+		{
+			name: "nested prefix preserves forward slashes",
+			blob: "dir/sub/file.txt",
+			want: testServiceURL + "/src-bucket/dir/sub/file.txt",
+		},
+		{
+			name: "special characters escaped per segment",
+			blob: "dir name/file #1{a}.txt",
+			want: testServiceURL + "/src-bucket/dir%20name/file%20%231%7Ba%7D.txt",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := az.getBlobURL("src-bucket", tc.blob); got != tc.want {
+				t.Errorf("getBlobURL(%q) = %q, want %q", tc.blob, got, tc.want)
+			}
+		})
+	}
+
+	// Verify copySourceURL uses the slash-preserving URL for nested objects.
+	azSigned := testSharedKeyAzure(t)
+	got, err := azSigned.copySourceURL(context.Background(), "src-bucket", "dir/file #1.txt")
+	if err != nil {
+		t.Fatalf("copySourceURL: %v", err)
+	}
+	base, _, ok := strings.Cut(got, "?")
+	if !ok {
+		t.Fatalf("expected query string in %q", got)
+	}
+	wantBase := testServiceURL + "/src-bucket/dir/file%20%231.txt"
+	if base != wantBase {
+		t.Errorf("copySourceURL base = %q, want %q", base, wantBase)
+	}
+}

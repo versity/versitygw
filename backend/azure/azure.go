@@ -2800,10 +2800,13 @@ func (az *Azure) getContainerURL(cntr string) string {
 }
 
 func (az *Azure) getBlobURL(cntr, blb string) string {
-	// URL-encode the blob name to handle special characters like {, }, #, spaces, etc.
-	// Use PathEscape to encode the blob name while preserving forward slashes
-	encodedBlob := url.PathEscape(blb)
-	return fmt.Sprintf("%v/%v", az.getContainerURL(cntr), encodedBlob)
+	// URL-encode each path segment to handle special characters like {, }, #, spaces, etc.,
+	// while preserving forward slashes (url.PathEscape escapes '/' as %2F).
+	segments := strings.Split(blb, "/")
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	return fmt.Sprintf("%v/%v", az.getContainerURL(cntr), strings.Join(segments, "/"))
 }
 
 func (az *Azure) getBlobClient(cntr, blb string) (*blob.Client, error) {
