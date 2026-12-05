@@ -472,7 +472,7 @@ func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string) error {
 	}
 }
 
-func (tmp *tmpfile) link() error {
+func (tmp *tmpfile) publish() (syncDirs, error) {
 	// make sure this is cleaned up in all error cases
 	defer tmp.f.Close()
 
@@ -488,23 +488,23 @@ func (tmp *tmpfile) link() error {
 
 	if !tmp.isOTmp {
 		// O_TMPFILE not supported, use fallback
-		return tmp.fallbackLink()
+		return tmp.fallbackPublish()
 	}
 
 	// the unnamed file has no path until it's linked
 	err := tmp.applyModTime(filepath.Join(procfddir, tmp.procFDName))
 	if err != nil {
-		return fmt.Errorf("set tmpfile modification time: %w", err)
+		return nil, fmt.Errorf("set tmpfile modification time: %w", err)
 	}
 
 	err = tmp.syncData()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	procdir, err := os.Open(procfddir)
 	if err != nil {
-		return fmt.Errorf("open proc dir: %w", err)
+		return nil, fmt.Errorf("open proc dir: %w", err)
 	}
 	defer procdir.Close()
 
@@ -545,7 +545,7 @@ func (tmp *tmpfile) link() error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = tmp.f.Close()
@@ -553,13 +553,13 @@ func (tmp *tmpfile) link() error {
 		if syncd != nil {
 			syncd.Close()
 		}
-		return fmt.Errorf("close tmpfile: %w", err)
+		return nil, fmt.Errorf("close tmpfile: %w", err)
 	}
 
-	return tmp.syncNamespace(syncd)
+	return syncd, nil
 }
 
-func (tmp *tmpfile) fallbackLink() error {
+func (tmp *tmpfile) fallbackPublish() (syncDirs, error) {
 	tempname := tmp.f.Name()
 
 	// reset default file mode because CreateTemp uses 0600
@@ -568,18 +568,18 @@ func (tmp *tmpfile) fallbackLink() error {
 	err := tmp.applyModTime(tempname)
 	if err != nil {
 		tmp.f.Close()
-		return fmt.Errorf("set tmpfile modification time: %w", err)
+		return nil, fmt.Errorf("set tmpfile modification time: %w", err)
 	}
 
 	err = tmp.syncData()
 	if err != nil {
 		tmp.f.Close()
-		return err
+		return nil, err
 	}
 
 	err = tmp.f.Close()
 	if err != nil {
-		return fmt.Errorf("close tmpfile: %w", err)
+		return nil, fmt.Errorf("close tmpfile: %w", err)
 	}
 
 	objPath := filepath.Join(tmp.bucket, tmp.objname)
@@ -602,10 +602,10 @@ func (tmp *tmpfile) fallbackLink() error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return tmp.syncNamespace(syncd)
+	return syncd, nil
 }
 
 func (tmp *tmpfile) cleanup() {

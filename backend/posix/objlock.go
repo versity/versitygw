@@ -19,7 +19,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/versity/versitygw/backend"
@@ -130,9 +133,15 @@ func (p *Posix) verifyObjectLockMode() error {
 	return nil
 }
 
-// objLockShard returns the shard index for an object key.
+// normalizeObjLockKey cleans an object key so POSIX path aliases such as
+// leading, trailing, or repeated slashes and dot segments share one lock shard.
+func normalizeObjLockKey(object string) string {
+	return strings.TrimPrefix(path.Clean("/"+object), "/")
+}
+
+// objLockShard returns the shard index for a normalized object key.
 func objLockShard(object string) uint8 {
-	sum := sha256.Sum256([]byte(object))
+	sum := sha256.Sum256([]byte(normalizeObjLockKey(object)))
 	return sum[0]
 }
 
@@ -157,7 +166,10 @@ func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (f
 		return nil, ctx.Err()
 	case <-slot:
 	}
-	releaseLocal := func() { slot <- struct{}{} }
+	var once sync.Once
+	releaseLocal := func() {
+		once.Do(func() { slot <- struct{}{} })
+	}
 	if err := ctx.Err(); err != nil {
 		releaseLocal()
 		return nil, err
@@ -184,9 +196,11 @@ func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (f
 	}
 
 	return func() {
-		// closing the file releases the advisory lock
-		f.Close()
-		releaseLocal()
+		once.Do(func() {
+			// closing the file releases the advisory lock
+			f.Close()
+			slot <- struct{}{}
+		})
 	}, nil
 }
 

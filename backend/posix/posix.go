@@ -3317,8 +3317,12 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		return res, "", fmt.Errorf("set object multipart metadata: %w", err)
 	}
 
-	err = f.link()
+	syncd, err := f.publish()
 	if err != nil {
+		return res, "", publishErr(objname, err)
+	}
+	unlock()
+	if err := f.syncNamespace(syncd); err != nil {
 		return res, "", publishErr(objname, err)
 	}
 
@@ -6152,8 +6156,12 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		return s3response.PutObjectOutput{}, err
 	}
 
-	err = f.link()
+	syncd, err := f.publish()
 	if err != nil {
+		return s3response.PutObjectOutput{}, publishErr(name, err)
+	}
+	unlock()
+	if err := f.syncNamespace(syncd); err != nil {
 		return s3response.PutObjectOutput{}, publishErr(name, err)
 	}
 
@@ -6335,6 +6343,12 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 		return nil, err
 	}
 
+	unlock, err := p.lockObjectPublish(ctx, bucket, object)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	conds := backend.ObjectDeletePreconditions{
 		IfMatch:            input.IfMatch,
 		IfMatchLastModTime: input.IfMatchLastModifiedTime,
@@ -6360,14 +6374,6 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 	if p.versioningEnabled() && vStatus != "" {
 		if getString(input.VersionId) == "" {
-			// the delete marker replaces the current version at the object
-			// path: serialize with competing writers to the same key
-			unlock, err := p.lockObjectPublish(ctx, bucket, object)
-			if err != nil {
-				return nil, err
-			}
-			defer unlock()
-
 			err = p.checkDeletePreconditions(bucket, object, conds)
 			if err != nil {
 				return nil, err
@@ -8226,10 +8232,11 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		}
 		defer unlock()
 
-		// A delete doesn't take the publish lock, so the object can be
-		// removed at any step of the rewrite. A step that fails because
-		// of it gets an error of the filesystem or metadata store, so a
-		// failure with the object gone is reported as NoSuchKey.
+		// An external removal or another gateway in local or none lock
+		// mode can still delete the object under the publish lock. A
+		// step that fails because of it gets an error of the filesystem
+		// or metadata store, so a failure with the object gone is
+		// reported as NoSuchKey.
 		defer func() {
 			var apiErr s3err.APIError
 			if err == nil || errors.As(err, &apiErr) {

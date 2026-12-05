@@ -116,7 +116,7 @@ func (p *Posix) openTmpFileIn(_, dir, bucket, obj string, size int64, acct auth.
 	}, nil
 }
 
-func (tmp *tmpfile) link() error {
+func (tmp *tmpfile) publish() (syncDirs, error) {
 	tempname := tmp.f.Name()
 
 	objPath := filepath.Join(tmp.bucket, tmp.objname)
@@ -127,17 +127,17 @@ func (tmp *tmpfile) link() error {
 	err := tmp.syncData()
 	if err != nil {
 		tmp.f.Close()
-		return err
+		return nil, err
 	}
 
 	err = tmp.f.Close()
 	if err != nil {
-		return fmt.Errorf("close tmpfile: %w", err)
+		return nil, fmt.Errorf("close tmpfile: %w", err)
 	}
 
 	err = tmp.applyModTime(tempname)
 	if err != nil {
-		return fmt.Errorf("set tmpfile modification time: %w", err)
+		return nil, fmt.Errorf("set tmpfile modification time: %w", err)
 	}
 
 	var syncd syncDirs
@@ -157,9 +157,9 @@ func (tmp *tmpfile) link() error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return tmp.syncNamespace(syncd)
+	return syncd, nil
 }
 
 func (tmp *tmpfile) cleanup() {
