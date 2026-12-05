@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -28,6 +29,7 @@ func TestAction_IsValid(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid exact action", GetObjectAction, false},
+		{"incomplete upload action", GetIncompleteUploadAction, false},
 		{"valid all actions", AllActions, false},
 		{"invalid prefix", "invalid:Action", true},
 		{"unsupported action 1", "s3:Unsupported", true},
@@ -87,6 +89,7 @@ func TestAction_IsObjectAction(t *testing.T) {
 	}{
 		{"all actions", AllActions, nil},
 		{"object action exact", GetObjectAction, getBoolPtr(true)},
+		{"incomplete upload action", GetIncompleteUploadAction, getBoolPtr(true)},
 		{"object action wildcard", "s3:Get*", getBoolPtr(true)},
 		{"non object action", GetBucketAclAction, getBoolPtr(false)},
 	}
@@ -172,4 +175,44 @@ func TestActions_FindMatch(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestGetPartActions(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    types.MultipartUploadStatus
+		versionId string
+		want      []Action
+	}{
+		{"in progress", types.MultipartUploadStatusInProgress, "", []Action{GetObjectAction, GetIncompleteUploadAction}},
+		{"in progress null version", types.MultipartUploadStatusInProgress, "null", []Action{GetObjectAction, GetIncompleteUploadAction}},
+		{"in progress with a version", types.MultipartUploadStatusInProgress, "01BX5ZZKBKACTAV9WEVGEMMVRZ", []Action{GetObjectVersionAction, GetIncompleteUploadAction}},
+		{"completed", types.MultipartUploadStatusCompleted, "", []Action{GetObjectAction}},
+		{"completed null version", types.MultipartUploadStatusCompleted, "null", []Action{GetObjectAction}},
+		{"completed with a version", types.MultipartUploadStatusCompleted, "01BX5ZZKBKACTAV9WEVGEMMVRZ", []Action{GetObjectVersionAction}},
+		// an upload that isn't known to be completed is read as one in progress
+		{"unknown status", "", "", []Action{GetObjectAction, GetIncompleteUploadAction}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, GetPartActions(tt.status, tt.versionId))
+		})
+	}
+}
+
+// An ACL grants access to objects, and an upload in progress isn't one yet
+func TestGetIncompleteUploadNotGrantedByACL(t *testing.T) {
+	acl := ACL{
+		Owner: "owner",
+		Grantees: []Grantee{
+			{Access: "reader", Permission: PermissionRead, Type: types.TypeCanonicalUser},
+			{Access: "admin", Permission: PermissionFullControl, Type: types.TypeCanonicalUser},
+		},
+	}
+
+	for _, access := range []string{"reader", "admin"} {
+		assert.True(t, aclAllows(acl, access, GetObjectAction, false), access)
+		assert.False(t, aclAllows(acl, access, GetIncompleteUploadAction, false), access)
+	}
+	assert.True(t, aclAllows(acl, "owner", GetIncompleteUploadAction, false))
 }

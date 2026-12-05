@@ -55,6 +55,40 @@ func TestMpUploadMetadataRawGzipRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMpUploadMetadataETagsRoundTrip(t *testing.T) {
+	want := MpUploadMetadata{
+		UploadID: "upload-id",
+		Parts:    []int64{5, 12},
+		ETags:    []string{`"9a0364b9e99bb480dd25e1f0284c8555"`, `"CRC64NVME-6vsXkKTdGtY="`},
+	}
+
+	stored, err := MarshalMpUploadMetadata(want, false)
+	if err != nil {
+		t.Fatalf("MarshalMpUploadMetadata: %v", err)
+	}
+	got, err := UnmarshalMpUploadMetadata(stored, false)
+	if err != nil {
+		t.Fatalf("UnmarshalMpUploadMetadata: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("metadata mismatch: got %+v want %+v", got, want)
+	}
+
+	// metadata stored without the ETags reads as it always did
+	want.ETags = nil
+	stored, err = MarshalMpUploadMetadata(want, false)
+	if err != nil {
+		t.Fatalf("MarshalMpUploadMetadata: %v", err)
+	}
+	decompressed, err := DecompressData(stored)
+	if err != nil {
+		t.Fatalf("DecompressData: %v", err)
+	}
+	if bytes.Contains(decompressed, []byte("etags")) {
+		t.Fatalf("stored metadata should leave the etags out when there are none")
+	}
+}
+
 func TestMpUploadMetadataBase64RoundTrip(t *testing.T) {
 	want := MpUploadMetadata{
 		UploadID: "azure-upload-id",
@@ -626,6 +660,51 @@ func TestEvaluateCopySourcePreconditions(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestIsValidRange(t *testing.T) {
+	for _, rng := range []string{
+		"bytes=0-9",
+		"bytes=0-0",
+		"bytes=10-",
+		"bytes=-5",
+		"bytes=-0",
+		"bytes=00-09",
+		"bytes=5-5",
+		"bytes=0-9223372036854775807",
+	} {
+		if !IsValidRange(rng) {
+			t.Errorf("expected %q to be a valid range", rng)
+		}
+	}
+
+	for _, rng := range []string{
+		"",
+		"bytes=",
+		"bytes=-",
+		"bytes=5-2",
+		"bytes=abc",
+		"bytes=a-b",
+		"bytes=0-1,3-4",
+		"bytes=0-9,",
+		"bytes=+0-9",
+		"bytes=0-+9",
+		"bytes=-+5",
+		"bytes=--5",
+		"bytes= 0-9",
+		"bytes=0 - 9",
+		"bytes=0-9 ",
+		"bytes 0-9",
+		"BYTES=0-9",
+		"bites=0-9",
+		"0-9",
+		"bytes=9223372036854775808-",
+		"bytes=0-9223372036854775808",
+	} {
+		if IsValidRange(rng) {
+			t.Errorf("expected %q to be an invalid range", rng)
 		}
 	}
 }

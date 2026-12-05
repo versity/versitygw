@@ -57,3 +57,12 @@ func GetNoSuchUploadErr(uploadId string) NoSuchUploadError {
 		UploadId: uploadId,
 	}
 }
+
+// GetNoSuchPartUploadErr is the NoSuchUpload error of GetPart. A completed
+// upload can still be read, so its message differs from the other actions'.
+func GetNoSuchPartUploadErr(uploadId string) NoSuchUploadError {
+	return NoSuchUploadError{
+		APIError: GetAPIError(ErrNoSuchPartUpload),
+		UploadId: uploadId,
+	}
+}

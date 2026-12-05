@@ -24,6 +24,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -54,8 +55,9 @@ import (
 type Posix struct {
 	backend.BackendUnsupported
 
-	// bucket/object metadata storage facility
-	meta meta.MetadataStorer
+	// bucket/object metadata storage facility: the storer given to New,
+	// wrapped. Its optional interfaces are asserted on meta.Unwrap().
+	meta partETagsMeta
 
 	rootfd  *os.File
 	rootdir string
@@ -77,6 +79,10 @@ type Posix struct {
 	// bucketlinks is a flag to enable symlinks to directories at the top
 	// level gateway directory to be treated as buckets the same as directories
 	bucketlinks bool
+
+	// outsideLinks follows the symlinks in a bucket that lead outside of the
+	// bucket directory, instead of rejecting the object keys through them
+	outsideLinks bool
 
 	// bucket versioning directory path
 	versioningDir string
@@ -104,6 +110,11 @@ type Posix struct {
 	// fallocUnsupported holds bucket paths whose filesystem rejected
 	// fallocate; per path since buckets can be on different filesystems.
 	fallocUnsupported sync.Map
+
+	// otmpProbe holds, per bucket path, whether an O_TMPFILE can be used for
+	// uploads there: it takes xattrs and can be linked (false: use a named
+	// temp file). Removed when the bucket is deleted.
+	otmpProbe sync.Map
 
 	// forceNoCopyFileRange is a flag to disable the use of io.Copy to
 	// reassemble multipart upload parts, which uses copy_file_range on
@@ -194,34 +205,37 @@ const (
 	MetaTmpMultipartDir = MetaTmpDir + "/multipart"
 	onameAttr           = "objname"
 	inProgressSuffix    = ".inprogress"
-	tagHdr              = "X-Amz-Tagging"
-	oldMetaHdr          = "X-Amz-Meta"
-	metadataHdr         = "metadata"
-	contentTypeHdr      = "content-type"
-	contentEncHdr       = "content-encoding"
-	contentLangHdr      = "content-language"
-	contentDispHdr      = "content-disposition"
-	cacheCtrlHdr        = "cache-control"
-	expiresHdr          = "expires"
-	websiteRedirectHdr  = "website-redirect-location"
-	emptyMD5            = "\"d41d8cd98f00b204e9800998ecf8427e\""
-	aclkey              = "acl"
-	ownershipkey        = "ownership"
-	etagkey             = "etag"
-	checksumsKey        = "checksums"
-	policykey           = "policy"
-	bucketLockKey       = "bucket-lock"
-	objectRetentionKey  = "object-retention"
-	objectLegalHoldKey  = "object-legal-hold"
-	corskey             = "cors"
-	websitekey          = "website"
-	versioningKey       = "versioning"
-	deleteMarkerKey     = "delete-marker"
-	versionIdKey        = "version-id"
-	nullVersionPrevKey  = "null-version-prev"
-	partCrc64nvme       = "part-crc64nvme"
-	mpMetaKey           = "mp-metadata"
-	mpObjectLockKey     = "mp-object-lock"
+	// abortingSuffix marks a multipart upload directory retired by
+	// AbortMultipartUpload until its sidecar metadata and part files are removed.
+	abortingSuffix     = ".aborting"
+	tagHdr             = "X-Amz-Tagging"
+	oldMetaHdr         = "X-Amz-Meta"
+	metadataHdr        = "metadata"
+	contentTypeHdr     = "content-type"
+	contentEncHdr      = "content-encoding"
+	contentLangHdr     = "content-language"
+	contentDispHdr     = "content-disposition"
+	cacheCtrlHdr       = "cache-control"
+	expiresHdr         = "expires"
+	websiteRedirectHdr = "website-redirect-location"
+	emptyMD5           = "\"d41d8cd98f00b204e9800998ecf8427e\""
+	aclkey             = "acl"
+	ownershipkey       = "ownership"
+	etagkey            = "etag"
+	checksumsKey       = "checksums"
+	policykey          = "policy"
+	bucketLockKey      = "bucket-lock"
+	objectRetentionKey = "object-retention"
+	objectLegalHoldKey = "object-legal-hold"
+	corskey            = "cors"
+	websitekey         = "website"
+	versioningKey      = "versioning"
+	deleteMarkerKey    = "delete-marker"
+	versionIdKey       = "version-id"
+	nullVersionPrevKey = "null-version-prev"
+	partCrc64nvme      = "part-crc64nvme"
+	mpMetaKey          = "mp-metadata"
+	mpObjectLockKey    = "mp-object-lock"
 
 	nullVersionId = "null"
 
@@ -247,6 +261,18 @@ type PosixOpts struct {
 	ChownGID bool
 	// BucketLinks enables symlinks to directories to be treated as buckets
 	BucketLinks bool
+	// AllowOutsideSymlinks follows the symlinks in a bucket wherever they
+	// lead. By default a symlink is followed only while it stays in its
+	// bucket directory, with BucketLinks the directory the bucket links to:
+	// an object key that resolves through a symlink with an absolute target,
+	// one that climbs out of the bucket with "..", or a symlink loop is
+	// rejected with AccessDenied, and the listings leave these symlinks out.
+	// The gateway doesn't create symlinks, so this only matters when the
+	// root directory is also written to outside of the gateway. Whoever can
+	// create a symlink there can, with this option, read, replace and delete
+	// through the gateway any file the gateway process can, in another
+	// bucket or anywhere else on the host.
+	AllowOutsideSymlinks bool
 	// AbsolutePaths makes the backend address every bucket and object by an
 	// absolute path under the root directory instead of changing the
 	// process working directory to the root and using relative paths. Use it
@@ -313,7 +339,10 @@ type PosixOpts struct {
 	ForceNoObjLockFile bool
 	// ObjectLockMode selects flock, fcntl, local, or none for conditional object
 	// publishes. An empty value defaults to flock. Local locking is only atomic
-	// within a single gateway process; none rejects conditional writes.
+	// within a single gateway process; none rejects conditional writes. With
+	// sidecar metadata and more than one gateway sharing the filesystem, the
+	// lock keeps an object's data and metadata in step: use flock or fcntl on
+	// a filesystem whose locks exclude across nodes.
 	ObjectLockMode ObjectLockMode
 	// EnableODirect enables best-effort O_DIRECT for object data reads/writes.
 	// Disabled by default.
@@ -406,10 +435,6 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		return nil, fmt.Errorf("get absolute path of %v: %w", rootdir, err)
 	}
 
-	if opts.SideCarDir != "" && strings.HasPrefix(opts.SideCarDir, rootdir) {
-		return nil, fmt.Errorf("sidecar directory cannot be inside the gateway root directory")
-	}
-
 	// A storer that keeps metadata on the object files (xattr) resolves
 	// bucket names the same way this backend does: relative to the working
 	// directory by default, under the absolute root with AbsolutePaths.
@@ -433,20 +458,20 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	}
 
 	var versioningdirAbs string
-	// Ensure the versioning directory isn't within the root directory
+	// Ensure the versioning directory is neither the root directory, inside it, nor contains it
 	if opts.VersioningDir != "" {
 		versioningdirAbs, err = validateSubDir(rootdirAbs, opts.VersioningDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid versioning directory: %w", err)
 		}
 	}
 
 	var sidecardirAbs string
-	// Ensure the sidecar directory isn't within the root directory
+	// Ensure the sidecar directory is neither the root directory, inside it, nor contains it
 	if opts.SideCarDir != "" {
 		sidecardirAbs, err = validateSubDir(rootdirAbs, opts.SideCarDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid sidecar directory: %w", err)
 		}
 	}
 
@@ -473,6 +498,14 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 
 	if sidecardirAbs != "" {
 		fmt.Println("Using sidecar directory for metadata:", sidecardirAbs)
+		// Sidecar metadata is stored at the object path before the object's
+		// data is published, so only the publish lock keeps an object's
+		// data and metadata in step.
+		if objectLockMode == ObjectLockModeLocal || objectLockMode == ObjectLockModeNone {
+			fmt.Printf("Warning: --sidecar with --object-lock-mode %v only serializes object publishes within this gateway: "+
+				"gateways sharing the filesystem can leave an object's data and metadata out of step, "+
+				"use flock or fcntl on a filesystem whose locks exclude across nodes\n", objectLockMode)
+		}
 	}
 
 	// A gateway that is not root can only chown a file to an account whose
@@ -507,7 +540,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	}
 
 	p := &Posix{
-		meta:                 ms,
+		meta:                 partETagsMeta{ms},
 		rootfd:               f,
 		rootdir:              rootdirAbs,
 		pathRoot:             pathRoot,
@@ -516,6 +549,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		chownuid:             opts.ChownUID,
 		chowngid:             opts.ChownGID,
 		bucketlinks:          opts.BucketLinks,
+		outsideLinks:         opts.AllowOutsideSymlinks,
 		versioningDir:        versioningdirAbs,
 		newDirPerm:           newDirPerm,
 		newFilePerm:          newFilePerm,
@@ -618,11 +652,6 @@ func validateSubDir(root, dir string) (string, error) {
 			dir, err)
 	}
 
-	if isDirBelowRoot(root, absDir) {
-		return "", fmt.Errorf("the root directory %v contains the directory %v",
-			root, dir)
-	}
-
 	vDir, err := os.Stat(absDir)
 	if err != nil {
 		return "", fmt.Errorf("stat %q: %w", absDir, err)
@@ -632,25 +661,60 @@ func validateSubDir(root, dir string) (string, error) {
 		return "", fmt.Errorf("path %q is not a directory", absDir)
 	}
 
+	if err := CheckDirsNotNested(root, absDir); err != nil {
+		return "", err
+	}
+
 	return absDir, nil
 }
 
-func isDirBelowRoot(root, dir string) bool {
-	// Ensure the paths ends with a separator
-	if !strings.HasSuffix(root, string(filepath.Separator)) {
-		root += string(filepath.Separator)
+// ErrDirsNested is returned when the gateway root directory and an auxiliary
+// directory (sidecar or versioning) are the same, or one is inside the other.
+var ErrDirsNested = errors.New("must not be the same as, inside, or contain the root directory")
+
+// CheckDirsNotNested returns an error wrapping ErrDirsNested if root and dir
+// are equal or one contains the other. Both must exist, because symlinks are
+// resolved first so that a symlinked path segment cannot hide the nesting.
+func CheckDirsNotNested(root, dir string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("get absolute path of %v: %w", root, err)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("get absolute path of %v: %w", dir, err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return fmt.Errorf("resolve root directory %q: %w", absRoot, err)
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", absDir, err)
 	}
 
-	if !strings.HasSuffix(dir, string(filepath.Separator)) {
-		dir += string(filepath.Separator)
+	if isWithin(realDir, realRoot) || isWithin(realRoot, realDir) {
+		return fmt.Errorf("%v %w %v", dir, ErrDirsNested, root)
 	}
+	return nil
+}
 
-	// Ensure the root directory doesn't contain the directory
-	if strings.HasPrefix(dir, root) {
-		return true
+// isWithin reports whether child is parent or below it. Directories are compared
+// by file identity rather than by name, so that a different spelling of the same
+// directory (case-insensitive filesystem, bind mount) is still detected.
+func isWithin(child, parent string) bool {
+	pfi, err := os.Stat(parent)
+	if err != nil {
+		return false
 	}
-
-	return false
+	for d := child; ; d = filepath.Dir(d) {
+		if fi, err := os.Stat(d); err == nil && os.SameFile(fi, pfi) {
+			return true
+		}
+		if filepath.Dir(d) == d {
+			return false
+		}
+	}
 }
 
 func (p *Posix) Shutdown() {
@@ -713,8 +777,9 @@ func (p *Posix) validateVersionId(versionId string) error {
 }
 
 // ValidateObjectKey returns ReservedObjectKey if key can't name an object of
-// bucket. Backends built on Posix that add their own object entry points must
-// check keys with it before resolving them to paths.
+// bucket, and AccessDenied if it resolves through a symlink that leads
+// outside of bucket. Backends built on Posix that add their own object entry
+// points must check keys with it before resolving them to paths.
 func (p *Posix) ValidateObjectKey(bucket, key string) error {
 	return p.validateObjectName(bucket, p.encodeKey(key))
 }
@@ -732,6 +797,11 @@ func (p *Posix) ValidateObjectKey(bucket, key string) error {
 // and on ZFS the .zfs directory would otherwise expose snapshot contents
 // under keys that bucket policies on the live keys don't cover. A file with
 // an excluded name is still a valid object, as the listings report it.
+//
+// It returns AccessDenied if the path resolves through a symlink that leads
+// outside of the bucket directory, unless PosixOpts.AllowOutsideSymlinks is
+// set. The file the key names is then not in the bucket: it may belong to
+// another bucket, or be any file on the host the gateway process can open.
 func (p *Posix) validateObjectName(bucket, object string) error {
 	rel, err := filepath.Rel(p.BucketPath(bucket), p.ObjectPath(bucket, object))
 	if err != nil {
@@ -744,6 +814,9 @@ func (p *Posix) validateObjectName(bucket, object string) error {
 	}
 	if p.inExcludedDir(rel, strings.HasSuffix(object, "/")) {
 		return s3err.GetAPIError(s3err.ErrExcludedObjectKey)
+	}
+	if !p.resolvesInBucket(bucket, rel) {
+		return s3err.GetAPIError(s3err.ErrOutsideSymlinkObjectKey)
 	}
 	return nil
 }
@@ -1223,8 +1296,10 @@ func (p *Posix) DeleteBucket(ctx context.Context, bucket string) (err error) {
 	if err = p.meta.DeleteAttributes(bucket, ""); err != nil {
 		debuglogger.Logf("failed to delete bucket sidecar attributes (%q): %v", bucket, err)
 	}
+	p.otmpProbe.Delete(p.BucketPath(bucket))
 	// Remove the bucket from versioning directory
 	if p.versioningEnabled() {
+		p.otmpProbe.Delete(filepath.Join(p.versioningDir, bucket))
 		err = os.RemoveAll(filepath.Join(p.versioningDir, bucket))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("remove bucket version: %w", err)
@@ -1498,15 +1573,6 @@ func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 	return nil
 }
 
-func isRemovableAttr(attr string) bool {
-	switch attr {
-	case objectLegalHoldKey, objectRetentionKey:
-		return true
-	default:
-		return false
-	}
-}
-
 // dirObjectAttrs are the attributes that make up the state of a directory
 // object. The directory is kept across versions and is also the parent of
 // other objects, so it may carry attributes that don't belong to the object:
@@ -1647,7 +1713,7 @@ func (p *Posix) clearDirObjectAttrs(bucket, key string) error {
 }
 
 // Creates a new copy(version) of an object in the versioning directory
-func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account, removeAttributes bool) (versionPath string, err error) {
+func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account) (versionPath string, err error) {
 	sf, err := os.Open(p.ObjectPath(bucket, key))
 	if err != nil {
 		return "", err
@@ -1726,14 +1792,6 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 		err = p.meta.StoreAttribute(f.File(), versionPath, "", attr, data)
 		if err != nil {
 			return versionPath, fmt.Errorf("store %v attribute: %w", attr, err)
-		}
-
-		// remove object lock attributes in delete marker
-		if removeAttributes && isRemovableAttr(attr) {
-			err := p.meta.DeleteAttribute(bucket, key, attr)
-			if err != nil {
-				return versionPath, fmt.Errorf("remove %s attribute: %w", attr, err)
-			}
 		}
 	}
 
@@ -1871,6 +1929,39 @@ func (p *Posix) isObjDeleteMarker(bucket, object string) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// currentDeleteMarkerVersionId returns the version id of the delete marker
+// that the caller found to be the current version of object. A PUT can
+// replace the marker after that check, and a version id read by path would
+// then be the new object's: a response naming it as the delete marker
+// could make a client delete the live object. So the marker is checked again
+// and its version id read on one open file. A marker removed or replaced in
+// between gives NoSuchKey. A directory object has no open file, so its
+// attributes are read by path.
+func (p *Posix) currentDeleteMarkerVersionId(ctx context.Context, bucket, object string) (string, error) {
+	var f *os.File
+	if !strings.HasSuffix(object, "/") {
+		var err error
+		f, err = openForRead(p.ObjectPath(bucket, object), false)
+		if IsEntryGone(err) {
+			return "", s3err.GetAPIError(s3err.ErrNoSuchKey)
+		}
+		if err != nil {
+			return "", fmt.Errorf("open delete marker: %w", err)
+		}
+		defer f.Close()
+	}
+
+	_, err := p.meta.RetrieveAttribute(f, bucket, object, deleteMarkerKey)
+	if errors.Is(err, meta.ErrNoSuchKey) || IsEntryGone(err) {
+		return "", s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if err != nil {
+		return "", fmt.Errorf("get object delete-marker: %w", err)
+	}
+
+	return p.liveObjVersionId(ctx, f, bucket, object)
 }
 
 // checkCopySourceDeleteMarker rejects a copy whose source resolves to a
@@ -2280,7 +2371,7 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 
 	// set object tagging
 	if tags != nil {
-		err := p.storeObjectTags(bucket, filepath.Join(objdir, uploadID), tags)
+		err := p.storeObjectTags(nil, bucket, filepath.Join(objdir, uploadID), tags)
 		if err != nil {
 			// cleanup object if returning error
 			_ = p.removeUpload(bucket, object, uploadID)
@@ -2751,7 +2842,9 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	newMetaObj := filepath.Join(metaObjDir, activeUploadName)
 	if err := p.meta.RenameObject(bucket, oldMetaObj, newMetaObj); err != nil {
 		// Roll back the data directory rename so a future retry can succeed.
-		os.Rename(uploadIDInProgress, uploadIDDir)
+		if rbErr := os.Rename(uploadIDInProgress, uploadIDDir); rbErr != nil {
+			debuglogger.Logf("rollback rename multipart upload dir (%q -> %q): %v", uploadIDInProgress, uploadIDDir, rbErr)
+		}
 		return res, "", fmt.Errorf("rename metadata for in-progress: %w", err)
 	}
 
@@ -2766,10 +2859,17 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		}
 		if abortOnErr {
 			_ = p.removeUpload(bucket, key, activeUploadName)
+			if rmErr := p.removeUploadMetaRetry(bucket, filepath.Join(objdir, uploadID)); rmErr != nil {
+				debuglogger.Logf("failed to remove multipart upload metadata (%q/%q): %v", bucket, filepath.Join(objdir, uploadID), rmErr)
+			}
 			return
 		}
-		p.meta.RenameObject(bucket, newMetaObj, oldMetaObj)
-		os.Rename(uploadIDInProgress, uploadIDDir)
+		if rbErr := p.restoreClaimedUploadMeta(bucket, newMetaObj, oldMetaObj); rbErr != nil {
+			debuglogger.Logf("rollback rename multipart metadata (%q -> %q): %v", newMetaObj, oldMetaObj, rbErr)
+		}
+		if rbErr := os.Rename(uploadIDInProgress, uploadIDDir); rbErr != nil {
+			debuglogger.Logf("rollback rename multipart upload dir (%q -> %q): %v", uploadIDInProgress, uploadIDDir, rbErr)
+		}
 	}()
 
 	// Fast-fail precondition and directory checks before the parts are
@@ -2822,10 +2922,12 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	var totalsize int64
 	// cumulative byte offsets: partSizes[i] = sum of sizes of parts 1..i+1
 	var partSizes []int64
+	var partETags []string
 	var composableCsum string
 
 	// The initial value is the lower limit of partNumber: 0
 	var partNumber int32
+	var nonConsecutive bool
 	for i, part := range parts {
 		if part.PartNumber == nil {
 			return res, "", s3err.GetAPIError(s3err.ErrMalformedXML)
@@ -2835,6 +2937,9 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		}
 		if *part.PartNumber <= partNumber {
 			return res, "", s3err.GetInvalidPartOrderErr(uploadID)
+		}
+		if *part.PartNumber != int32(i+1) {
+			nonConsecutive = true
 		}
 
 		partNumber = *part.PartNumber
@@ -2865,6 +2970,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		if !backend.AreEtagsSame(etag, *parts[i].ETag) {
 			return res, "", s3err.GetInvalidPartErr(uploadID, *part.PartNumber, *parts[i].ETag)
 		}
+		partETags = append(partETags, etag)
 
 		partChecksum, err := p.retrieveChecksums(nil, bucket, partObjPath)
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
@@ -3194,7 +3300,13 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 	// Store multipart upload metadata on the final object so that GetObject /
 	// HeadObject can serve individual parts by part-number.
-	mpMeta := backend.MpUploadMetadata{UploadID: uploadID, Parts: partSizes}
+	mpMeta := backend.MpUploadMetadata{UploadID: uploadID, Parts: partSizes, Consecutive: !nonConsecutive}
+	if mpMeta.Consecutive {
+		// GetPart answers with the ETags of the parts, and never for an upload
+		// with non-consecutive parts. The storer leaves them out when the
+		// metadata doesn't fit with them.
+		mpMeta.ETags = partETags
+	}
 	mpMetaBytes, err := backend.MarshalMpUploadMetadata(mpMeta, false)
 	if err != nil {
 		return res, "", fmt.Errorf("marshal object multipart metadata: %w", err)
@@ -3205,13 +3317,20 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		return res, "", fmt.Errorf("set object multipart metadata: %w", err)
 	}
 
-	err = f.link()
+	syncd, err := f.publish()
 	if err != nil {
+		return res, "", publishErr(objname, err)
+	}
+	unlock()
+	if err := f.syncNamespace(syncd); err != nil {
 		return res, "", publishErr(objname, err)
 	}
 
 	// cleanup tmp dirs
 	_ = p.removeUpload(bucket, key, activeUploadName)
+	if rmErr := p.removeUploadMetaRetry(bucket, filepath.Join(objdir, uploadID)); rmErr != nil {
+		debuglogger.Logf("failed to remove multipart upload metadata (%q/%q): %v", bucket, filepath.Join(objdir, uploadID), rmErr)
+	}
 
 	return s3response.CompleteMultipartUploadResult{
 		Bucket:            &bucket,
@@ -3602,21 +3721,54 @@ func (p *Posix) AbortMultipartUpload(ctx context.Context, mpu *s3.AbortMultipart
 	}
 
 	sum := sha256.Sum256([]byte(object))
-	objdir := filepath.Join(p.BucketPath(bucket), MetaTmpMultipartDir, fmt.Sprintf("%x", sum))
+	objdirRel := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", sum))
+	upiddir := filepath.Join(objdirRel, uploadID)
+	upiddirPath := p.ObjectPath(bucket, upiddir)
+	abortingPath := p.ObjectPath(bucket, filepath.Join(objdirRel, uploadID+abortingSuffix))
 
-	f, err := os.Stat(filepath.Join(objdir, uploadID))
-	if err != nil {
-		return s3err.GetNoSuchUploadErr(uploadID)
-	}
-
-	if mpu.IfMatchInitiatedTime != nil {
-		if mpu.IfMatchInitiatedTime.Unix() != f.ModTime().Unix() {
-			return s3err.GetPreconditionFailedErr(s3err.ConditionIfMatchInitiatedTime)
+	fi, err := os.Stat(upiddirPath)
+	if err == nil {
+		if mpu.IfMatchInitiatedTime != nil {
+			if mpu.IfMatchInitiatedTime.Unix() != fi.ModTime().Unix() {
+				return s3err.GetPreconditionFailedErr(s3err.ConditionIfMatchInitiatedTime)
+			}
 		}
+		if err := os.Rename(upiddirPath, abortingPath); err != nil {
+			if !isParentDirGone(err) {
+				return fmt.Errorf("retire multipart upload container: %w", err)
+			}
+			if _, statErr := os.Stat(abortingPath); statErr != nil {
+				if isParentDirGone(statErr) {
+					return s3err.GetNoSuchUploadErr(uploadID)
+				}
+				return fmt.Errorf("stat aborting multipart upload: %w", statErr)
+			}
+		}
+	} else if isParentDirGone(err) {
+		if _, statErr := os.Stat(abortingPath); statErr != nil {
+			if isParentDirGone(statErr) {
+				return s3err.GetNoSuchUploadErr(uploadID)
+			}
+			return fmt.Errorf("stat aborting multipart upload: %w", statErr)
+		}
+	} else {
+		return fmt.Errorf("stat multipart upload: %w", err)
 	}
 
-	return p.removeUpload(bucket, object, uploadID)
+	if err := p.removeUploadMetaRetry(bucket, upiddir); err != nil {
+		return fmt.Errorf("remove multipart upload metadata: %w", err)
+	}
+	if err := removeDirRetry(abortingPath); err != nil {
+		return fmt.Errorf("remove multipart upload container: %w", err)
+	}
+	p.cleanupEmptyMultipartObjDir(bucket, object, objdirRel)
+	return nil
 }
+
+// maxDirRemoveRetries bounds how many times removing a retired multipart
+// upload directory or its sidecar metadata is retried when a concurrent
+// operation leaves it non-empty or invalidates a directory handle.
+const maxDirRemoveRetries = 10
 
 // removeUpload removes the directory of the upload uploadName of key with its
 // parts, and the directory of key once no other upload of key remains. The
@@ -3625,22 +3777,41 @@ func (p *Posix) AbortMultipartUpload(ctx context.Context, mpu *s3.AbortMultipart
 func (p *Posix) removeUpload(bucket, key, uploadName string) error {
 	objdir := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
 	upiddir := filepath.Join(objdir, uploadName)
+	upiddirPath := p.ObjectPath(bucket, upiddir)
 
-	err := os.RemoveAll(p.ObjectPath(bucket, upiddir))
-	if err != nil {
+	if err := removeDirRetry(upiddirPath); err != nil {
 		return fmt.Errorf("remove multipart upload container: %w", err)
 	}
-	err = p.meta.RemoveObject(bucket, upiddir)
-	if err != nil {
+	if err := p.removeUploadMetaRetry(bucket, upiddir); err != nil {
 		debuglogger.Logf("failed to remove multipart upload metadata (%q/%q): %v", bucket, upiddir, err)
 	}
+	p.cleanupEmptyMultipartObjDir(bucket, key, objdir)
+	return nil
+}
 
+// removeDirRetry removes path recursively, retrying when a concurrent write
+// leaves the directory non-empty or invalidates a directory handle.
+func removeDirRetry(path string) error {
+	var err error
+	backoffMs := initialBackoffMs
+	for attempt := 0; ; attempt++ {
+		err = os.RemoveAll(path)
+		if err == nil || !(isErrDirNotEmpty(err) || isErrStale(err)) || attempt == maxDirRemoveRetries {
+			return err
+		}
+		sleepWithJitter(backoffMs)
+		backoffMs = min(backoffMs*2, maxBackoffMs)
+	}
+}
+
+// cleanupEmptyMultipartObjDir removes the per-object multipart directory and
+// its object-name attribute when no uploads remain for key.
+func (p *Posix) cleanupEmptyMultipartObjDir(bucket, key, objdir string) {
 	// Remove fails while other uploads of key remain
 	if os.Remove(p.ObjectPath(bucket, objdir)) != nil {
-		return nil
+		return
 	}
-	err = p.meta.DeleteAttributes(bucket, objdir)
-	if err != nil {
+	if err := p.meta.DeleteAttributes(bucket, objdir); err != nil {
 		debuglogger.Logf("failed to remove multipart object name metadata (%q/%q): %v", bucket, objdir, err)
 	}
 	// A new upload of key can make the directory again and store the name
@@ -3648,7 +3819,39 @@ func (p *Posix) removeUpload(bucket, key, uploadName string) error {
 	if _, err := os.Stat(p.ObjectPath(bucket, objdir)); err == nil {
 		_ = p.meta.StoreAttribute(nil, bucket, objdir, onameAttr, []byte(key))
 	}
-	return nil
+}
+
+// removeUploadMetaRetry removes the stored metadata for upiddir, retrying when
+// a concurrent part write leaves a sidecar directory non-empty or invalidates
+// a directory handle.
+func (p *Posix) removeUploadMetaRetry(bucket, upiddir string) error {
+	var err error
+	backoffMs := initialBackoffMs
+	for attempt := 0; ; attempt++ {
+		err = p.meta.RemoveObject(bucket, upiddir)
+		if err == nil || !(isErrDirNotEmpty(err) || isErrStale(err)) || attempt == maxDirRemoveRetries {
+			return err
+		}
+		sleepWithJitter(backoffMs)
+		backoffMs = min(backoffMs*2, maxBackoffMs)
+	}
+}
+
+// restoreClaimedUploadMeta moves an in-progress upload's sidecar metadata back
+// to oldMetaObj when CompleteMultipartUpload rolls back, clearing any stale
+// entries created at oldMetaObj while the upload was claimed.
+func (p *Posix) restoreClaimedUploadMeta(bucket, newMetaObj, oldMetaObj string) error {
+	var err error
+	backoffMs := initialBackoffMs
+	for attempt := 0; ; attempt++ {
+		_ = p.removeUploadMetaRetry(bucket, oldMetaObj)
+		err = p.meta.RenameObject(bucket, newMetaObj, oldMetaObj)
+		if err == nil || !(isErrDirNotEmpty(err) || errors.Is(err, fs.ErrExist) || isDirDeletePending(err)) || attempt == maxDirRemoveRetries {
+			return err
+		}
+		sleepWithJitter(backoffMs)
+		backoffMs = min(backoffMs*2, maxBackoffMs)
+	}
 }
 
 func (p *Posix) ListMultipartUploads(ctx context.Context, mpu *s3.ListMultipartUploadsInput) (s3response.ListMultipartUploadsResult, error) {
@@ -3723,13 +3926,16 @@ func (p *Posix) ListMultipartUploads(ctx context.Context, mpu *s3.ListMultipartU
 			if !upid.IsDir() {
 				continue
 			}
-			// skip directories that are currently being completed
-			if strings.HasSuffix(upid.Name(), inProgressSuffix) {
+			// skip directories that are currently being completed or aborted
+			if strings.HasSuffix(upid.Name(), inProgressSuffix) || strings.HasSuffix(upid.Name(), abortingSuffix) {
 				continue
 			}
 
 			fi, err := upid.Info()
 			if err != nil {
+				if isParentDirGone(err) {
+					continue
+				}
 				return lmu, fmt.Errorf("stat %q: %w", upid.Name(), err)
 			}
 
@@ -3737,6 +3943,9 @@ func (p *Posix) ListMultipartUploads(ctx context.Context, mpu *s3.ListMultipartU
 
 			checksum, err := p.retrieveChecksums(nil, bucket, filepath.Join(MetaTmpMultipartDir, obj.Name(), uploadID))
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+				if isParentDirGone(err) {
+					continue
+				}
 				return lmu, fmt.Errorf("get mp checksum: %w", err)
 			}
 
@@ -3938,6 +4147,543 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 	}, nil
 }
 
+func (p *Posix) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	return p.GetPartWithPreReadFunc(ctx, input, nil)
+}
+
+// GetPartWithPreReadFunc is GetPart with a hook that can reject the read of
+// a completed upload's part. preRead gets the opened object file after the
+// part and the range are resolved, so their errors come first. A nil preRead
+// is skipped.
+//
+// The output is returned with an error too whenever the upload is found, for
+// the caller to tell what kind of upload the part belongs to.
+func (p *Posix) GetPartWithPreReadFunc(ctx context.Context, input *s3.GetPartInput, preRead func(f *os.File) error) (*s3.GetPartOutput, error) {
+	release, err := p.acquireActionSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if input.Key == nil {
+		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if input.UploadId == nil || input.PartNumber == nil {
+		return nil, s3err.GetNoSuchPartUploadErr(getString(input.UploadId))
+	}
+
+	bucket := *input.Bucket
+	key := *input.Key
+	uploadID := *input.UploadId
+
+	if !p.isBucketValid(bucket) {
+		return nil, s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
+	}
+	err = p.doesBucketExist(bucket)
+	if err != nil {
+		return nil, err
+	}
+
+	object := p.encodeKey(key)
+	err = p.validateObjectName(bucket, object)
+	if err != nil {
+		return nil, err
+	}
+
+	if p.ValidateUploadID(uploadID) != nil {
+		return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+	}
+
+	objdir := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
+	uploadDir := filepath.Join(objdir, uploadID)
+
+	// An upload is in its directory until it's completed. Then the directory
+	// is renamed while the object is assembled, and removed once the object
+	// is linked, or renamed back when it can't be.
+	for range 2 {
+		res, err := p.getUploadPart(bucket, uploadDir, input)
+		if !errors.Is(err, errUploadDirGone) {
+			return res, err
+		}
+
+		// The parts stay in the renamed directory until the object is
+		// linked, and are removed right after. So a part that can't be read
+		// there is looked for in the object before that is reported.
+		claimedDir := p.claimedUploadDir(bucket, objdir, uploadID)
+		var claimedRes *s3.GetPartOutput
+		claimedErr := errUploadDirGone
+		if claimedDir != "" {
+			claimedRes, claimedErr = p.getUploadPart(bucket, claimedDir, input)
+			if claimedErr == nil {
+				return claimedRes, nil
+			}
+		}
+
+		res, err = p.getCompletedPart(ctx, bucket, object, input, preRead)
+		if !errors.Is(err, errNoUploadObject) {
+			return res, err
+		}
+		if !errors.Is(claimedErr, errUploadDirGone) {
+			return claimedRes, claimedErr
+		}
+		if claimedDir != "" {
+			// the upload is between its directory and its object
+			return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+		}
+
+		// a failed CompleteMultipartUpload puts the directory back
+		if _, err := os.Stat(p.ObjectPath(bucket, uploadDir)); err != nil {
+			break
+		}
+	}
+
+	return nil, s3err.GetNoSuchPartUploadErr(uploadID)
+}
+
+var (
+	// errUploadDirGone is returned for an upload without a directory of its
+	// own: it never existed, was aborted, or is past its completion
+	errUploadDirGone = errors.New("upload directory is gone")
+	// errNoUploadObject is returned when no object was written by the upload
+	errNoUploadObject = errors.New("no object of the upload")
+)
+
+// getUploadPart reads a part of an upload that hasn't been completed, from
+// the directory of the upload mpPath. The part file is opened first and
+// everything else is read from the open file: an UploadPart replacing the
+// part links a new file in its place, and an abort or a completion takes the
+// directory away, while this one keeps its own ETag, checksum and data.
+func (p *Posix) getUploadPart(bucket, mpPath string, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	uploadID := *input.UploadId
+	partNumber := *input.PartNumber
+	partPath := filepath.Join(mpPath, fmt.Sprintf("%v", partNumber))
+	fullPartPath := p.ObjectPath(bucket, partPath)
+
+	found := &s3.GetPartOutput{
+		MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+	}
+
+	f, err := openForRead(fullPartPath, p.enableODirect)
+	if IsEntryGone(err) {
+		// the part is missing, or the whole upload is
+		_, err := os.Stat(p.ObjectPath(bucket, mpPath))
+		if IsEntryGone(err) {
+			return nil, errUploadDirGone
+		}
+		if err != nil {
+			return nil, fmt.Errorf("stat upload: %w", err)
+		}
+		return found, s3err.GetNoSuchPartErr(uploadID, partNumber)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open part: %w", err)
+	}
+	bodyOwned := false
+	defer func() {
+		if !bodyOwned {
+			f.Close()
+		}
+	}()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat part: %w", err)
+	}
+
+	b, err := p.meta.RetrieveAttribute(f, bucket, partPath, etagkey)
+	if IsEntryGone(err) || errors.Is(err, meta.ErrNoSuchKey) {
+		// A part is stored with its ETag, so the ETag is missing only when
+		// the metadata is kept apart from the part file and went away with
+		// the directory
+		return nil, errUploadDirGone
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get part etag: %w", err)
+	}
+	etag := string(b)
+
+	size := fi.Size()
+	start, length, isValid, err := backend.ParseObjectRange(size, getString(input.Range))
+	if err != nil {
+		return found, err
+	}
+	var contentRange *string
+	if isValid {
+		contentRange = backend.GetPtrFromString(fmt.Sprintf("bytes %v-%v/%v", start, start+length-1, size))
+	}
+
+	// the checksum is of the whole part
+	var checksums s3response.Checksum
+	if input.ChecksumMode == types.ChecksumModeEnabled && length == size {
+		checksums, err = p.retrieveChecksums(f, bucket, partPath)
+		if IsEntryGone(err) {
+			return nil, errUploadDirGone
+		}
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return nil, fmt.Errorf("get part checksum: %w", err)
+		}
+		if checksums.Algorithm == "" {
+			// a part of an upload without a checksum algorithm has the
+			// crc64nvme its object's checksum is built from
+			crc64nvme, err := p.meta.RetrieveAttribute(f, bucket, partPath, partCrc64nvme)
+			if IsEntryGone(err) {
+				return nil, errUploadDirGone
+			}
+			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+				return nil, fmt.Errorf("get part crc64nvme: %w", err)
+			}
+			if err == nil {
+				checksums.CRC64NVME = backend.GetPtrFromString(string(crc64nvme))
+			}
+		}
+	}
+
+	body, err := buildGetObjectBody(f, fullPartPath, start, length, size, p.enableODirect, p.ioBufferSize)
+	if err != nil {
+		return nil, fmt.Errorf("build part body: %w", err)
+	}
+	// The body owns the file and closes it when the response is consumed.
+	bodyOwned = true
+
+	return &s3.GetPartOutput{
+		AcceptRanges:          backend.GetPtrFromString("bytes"),
+		Body:                  body,
+		ContentLength:         &length,
+		ContentRange:          contentRange,
+		ETag:                  &etag,
+		MultipartUploadStatus: types.MultipartUploadStatusInProgress,
+		StorageClass:          types.StorageClassStandard,
+		ChecksumCRC32:         checksums.CRC32,
+		ChecksumCRC32C:        checksums.CRC32C,
+		ChecksumSHA1:          checksums.SHA1,
+		ChecksumSHA256:        checksums.SHA256,
+		ChecksumCRC64NVME:     checksums.CRC64NVME,
+		ChecksumSHA512:        checksums.SHA512,
+		ChecksumMD5:           checksums.MD5,
+		ChecksumXXHASH64:      checksums.XXHASH64,
+		ChecksumXXHASH3:       checksums.XXHASH3,
+		ChecksumXXHASH128:     checksums.XXHASH128,
+	}, nil
+}
+
+// claimedUploadDir returns the directory of the upload while a
+// CompleteMultipartUpload has it renamed to assemble the object, and "" when
+// none has
+func (p *Posix) claimedUploadDir(bucket, objdir, uploadID string) string {
+	ents, err := os.ReadDir(p.ObjectPath(bucket, objdir))
+	if err != nil {
+		return ""
+	}
+
+	prefix := uploadID + "."
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), inProgressSuffix) {
+			return filepath.Join(objdir, e.Name())
+		}
+	}
+	return ""
+}
+
+// getCompletedPart reads a part of a completed upload from the object the
+// upload was assembled into
+func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, input *s3.GetPartInput, preRead func(f *os.File) error) (*s3.GetPartOutput, error) {
+	uploadID := *input.UploadId
+	partNumber := *input.PartNumber
+
+	upload, err := p.openUploadObject(ctx, bucket, object, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	f := upload.f
+	bodyOwned := false
+	defer func() {
+		if !bodyOwned {
+			f.Close()
+		}
+	}()
+
+	found := &s3.GetPartOutput{
+		MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+	}
+	if upload.versionId != "" {
+		found.VersionId = &upload.versionId
+	}
+
+	// The offsets are of parts 1..len(parts) only when the upload is known to
+	// have been completed with those part numbers. An object completed before
+	// that was recorded is answered the same as one completed with others.
+	if !upload.mpMeta.Consecutive {
+		return found, s3err.GetAPIError(s3err.ErrGetPartNonConsecutiveParts)
+	}
+	parts := upload.mpMeta.Parts
+	if int(partNumber) > len(parts) {
+		return found, s3err.GetNoSuchPartErr(uploadID, partNumber)
+	}
+
+	// parts holds the offsets the parts end at
+	var offset int64
+	if partNumber > 1 {
+		offset = parts[partNumber-2]
+	}
+	size := parts[partNumber-1] - offset
+
+	start, length, isValid, err := backend.ParseObjectRange(size, getString(input.Range))
+	if err != nil {
+		return found, err
+	}
+	var contentRange *string
+	if isValid {
+		contentRange = backend.GetPtrFromString(fmt.Sprintf("bytes %v-%v/%v", start, start+length-1, size))
+	}
+
+	if preRead != nil {
+		err = preRead(f)
+		if err != nil {
+			return found, err
+		}
+	}
+
+	// Only the parts of a composite checksum are checksums of their own
+	var algo types.ChecksumAlgorithm
+	if input.ChecksumMode == types.ChecksumModeEnabled && length == size {
+		objChecksums, err := p.retrieveChecksums(f, upload.bucket, upload.object)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return nil, fmt.Errorf("get object checksums: %w", err)
+		}
+		if objChecksums.Type == types.ChecksumTypeComposite {
+			algo = objChecksums.Algorithm
+		}
+	}
+
+	// The ETag the part was uploaded with is stored with the object when it
+	// fits there. The part is read for it otherwise, and for its checksum.
+	var etag string
+	if len(upload.mpMeta.ETags) == len(parts) {
+		etag = upload.mpMeta.ETags[partNumber-1]
+	}
+	var checksums s3response.Checksum
+	if etag == "" || algo != "" {
+		hashedETag, sum, err := p.hashObjectPart(f, offset, size, etag == "", algo)
+		if err != nil {
+			return nil, err
+		}
+		if etag == "" {
+			etag = hashedETag
+		}
+		if algo != "" {
+			checksums.SetSum(algo, &sum)
+		}
+	}
+
+	body, err := buildGetObjectBody(f, upload.path, offset+start, length, upload.size, false, p.ioBufferSize)
+	if err != nil {
+		return nil, fmt.Errorf("build part body: %w", err)
+	}
+	// The body owns the file and closes it when the response is consumed.
+	bodyOwned = true
+
+	return &s3.GetPartOutput{
+		AcceptRanges:          backend.GetPtrFromString("bytes"),
+		Body:                  body,
+		ContentLength:         &length,
+		ContentRange:          contentRange,
+		ETag:                  &etag,
+		MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+		StorageClass:          types.StorageClassStandard,
+		VersionId:             found.VersionId,
+		ChecksumCRC32:         checksums.CRC32,
+		ChecksumCRC32C:        checksums.CRC32C,
+		ChecksumSHA1:          checksums.SHA1,
+		ChecksumSHA256:        checksums.SHA256,
+		ChecksumCRC64NVME:     checksums.CRC64NVME,
+		ChecksumSHA512:        checksums.SHA512,
+		ChecksumMD5:           checksums.MD5,
+		ChecksumXXHASH64:      checksums.XXHASH64,
+		ChecksumXXHASH3:       checksums.XXHASH3,
+		ChecksumXXHASH128:     checksums.XXHASH128,
+	}, nil
+}
+
+// uploadObject is the open file of an object written by a multipart upload.
+// bucket and object are the names its attributes are stored under, which are
+// those of its place in the versioning directory for a noncurrent version.
+type uploadObject struct {
+	f         *os.File
+	path      string
+	size      int64
+	bucket    string
+	object    string
+	versionId string
+	mpMeta    backend.MpUploadMetadata
+}
+
+// openUploadObject opens the object the upload was completed into: the
+// object at the key, or one of its versions when the object was replaced or
+// deleted since. It returns errNoUploadObject when there is none.
+func (p *Posix) openUploadObject(ctx context.Context, bucket, object, uploadID string) (*uploadObject, error) {
+	upload, err := p.openObjectOfUpload(bucket, object, uploadID)
+	if err == nil {
+		if p.versioningEnabled() {
+			upload.versionId, err = p.liveObjVersionId(ctx, upload.f, bucket, object)
+			if err != nil {
+				upload.f.Close()
+				return nil, err
+			}
+		}
+		return upload, nil
+	}
+	if !errors.Is(err, errNoUploadObject) || !p.versioningEnabled() {
+		return nil, err
+	}
+
+	versionBucket := filepath.Join(p.versioningDir, bucket)
+	versionDir := genObjVersionKey(object)
+	ents, err := os.ReadDir(p.ObjectPath(versionBucket, versionDir))
+	if IsEntryGone(err) {
+		return nil, errNoUploadObject
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read object versions: %w", err)
+	}
+
+	for i, e := range ents {
+		if i%128 == 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+			}
+		}
+
+		upload, err := p.openObjectOfUpload(versionBucket, filepath.Join(versionDir, e.Name()), uploadID)
+		if errors.Is(err, errNoUploadObject) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		upload.versionId = e.Name()
+		return upload, nil
+	}
+
+	return nil, errNoUploadObject
+}
+
+// openObjectOfUpload opens the object file at bucket/object when it holds
+// the data of the upload. The upload ID is read from the open file, so the
+// data served is the one of that upload even if the object is replaced
+// right after.
+func (p *Posix) openObjectOfUpload(bucket, object, uploadID string) (_ *uploadObject, err error) {
+	path := p.ObjectPath(bucket, object)
+
+	// The part may have to be hashed before it's sent, which takes buffered
+	// reads: the file isn't opened with O_DIRECT.
+	f, err := openForRead(path, false)
+	if IsEntryGone(err) || isErrNameTooLong(err) {
+		return nil, errNoUploadObject
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open object: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+		}
+	}()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat object: %w", err)
+	}
+	if fi.IsDir() {
+		return nil, errNoUploadObject
+	}
+
+	mpMetaBytes, err := p.meta.RetrieveAttribute(f, bucket, object, mpMetaKey)
+	if errors.Is(err, meta.ErrNoSuchKey) || IsEntryGone(err) {
+		return nil, errNoUploadObject
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get object multipart metadata: %w", err)
+	}
+	mpMeta, err := backend.UnmarshalMpUploadMetadata(mpMetaBytes, false)
+	if err != nil {
+		return nil, fmt.Errorf("parse object multipart metadata: %w", err)
+	}
+	if mpMeta.UploadID != uploadID {
+		return nil, errNoUploadObject
+	}
+
+	return &uploadObject{
+		f:      f,
+		path:   path,
+		size:   fi.Size(),
+		bucket: bucket,
+		object: object,
+		mpMeta: mpMeta,
+	}, nil
+}
+
+// hashObjectPart reads the size bytes at offset of a completed upload's
+// object for what isn't stored about the part there: with withETag the ETag
+// it was uploaded with, and with algo its checksum
+func (p *Posix) hashObjectPart(f *os.File, offset, size int64, withETag bool, algo types.ChecksumAlgorithm) (etag string, checksum string, err error) {
+	var rdr io.Reader = io.NewSectionReader(f, offset, size)
+
+	// the ETag of a part is its MD5, or its crc64nvme with dataIntegrityEtag
+	var md5hash hash.Hash
+	var crc64nvmeRdr *utils.HashReader
+	if withETag && p.dataIntegrityEtag {
+		crc64nvmeRdr, err = utils.NewHashReader(rdr, "", utils.HashTypeCRC64NVME)
+		if err != nil {
+			return "", "", fmt.Errorf("initialize crc64nvme hash reader: %w", err)
+		}
+		rdr = crc64nvmeRdr
+	} else if withETag {
+		md5hash = md5.New()
+		rdr = io.TeeReader(rdr, md5hash)
+	}
+
+	var checksumRdr *utils.HashReader
+	if algo != "" {
+		checksumRdr, err = utils.NewHashReader(rdr, "", utils.HashType(strings.ToLower(string(algo))))
+		if err != nil {
+			return "", "", fmt.Errorf("initialize hash reader: %w", err)
+		}
+		rdr = checksumRdr
+	}
+
+	buf := p.getIOBuffer()
+	defer p.putIOBuffer(buf)
+
+	var read int64
+	for {
+		n, err := rdr.Read(buf)
+		read += int64(n)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("read part: %w", err)
+		}
+	}
+	if read != size {
+		return "", "", fmt.Errorf("read part: %w", io.ErrUnexpectedEOF)
+	}
+
+	switch {
+	case crc64nvmeRdr != nil:
+		etag = fmt.Sprintf("\"CRC64NVME-%s\"", crc64nvmeRdr.Sum())
+	case md5hash != nil:
+		etag = backend.GenerateEtag(md5hash)
+	}
+	if checksumRdr != nil {
+		checksum = checksumRdr.Sum()
+	}
+
+	return etag, checksum, nil
+}
+
 type hashConfig struct {
 	value    *string
 	hashType utils.HashType
@@ -3997,7 +4743,7 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 	mpPath := filepath.Join(objdir, uploadID)
 
 	_, err = os.Stat(p.ObjectPath(bucket, mpPath))
-	if errors.Is(err, fs.ErrNotExist) {
+	if isParentDirGone(err) {
 		return nil, s3err.GetNoSuchUploadErr(uploadID)
 	}
 	if err != nil {
@@ -4012,13 +4758,23 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 			return nil, s3err.GetAPIError(s3err.ErrObjectLockPartChecksumRequired)
 		}
 		if !errors.Is(err, meta.ErrNoSuchKey) {
+			if noSuch := p.noSuchUploadIfGone(bucket, mpPath, uploadID, err); noSuch != nil {
+				return nil, noSuch
+			}
 			return nil, fmt.Errorf("get mp object lock: %w", err)
 		}
 	}
 
 	partPath := filepath.Join(mpPath, fmt.Sprintf("%v", *part))
+	partTarget := uploadPartTarget{
+		bucket:   bucket,
+		objdir:   objdir,
+		mpPath:   mpPath,
+		partPath: partPath,
+		uploadID: uploadID,
+	}
 
-	f, err := p.openTmpFile(p.ObjectPath(bucket, objdir),
+	f, err := p.openTmpFile(p.ObjectPath(bucket, MetaTmpDir),
 		bucket, partPath, length, acct, doFalloc, odirectAllowed)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
@@ -4031,6 +4787,7 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 		}
 		return nil, fmt.Errorf("open temp file: %w", err)
 	}
+	f.setNoRecreateDir()
 	defer f.cleanup()
 
 	// When dataIntegrityEtag is enabled, MD5 is never used for the part ETag,
@@ -4081,6 +4838,9 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 
 	checksums, err := p.retrieveChecksums(nil, bucket, mpPath)
 	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+		if noSuch := p.noSuchUploadIfGone(bucket, mpPath, uploadID, err); noSuch != nil {
+			return nil, noSuch
+		}
 		return nil, fmt.Errorf("retrieve mp checksum: %w", err)
 	}
 
@@ -4203,9 +4963,19 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 	} else {
 		etag = backend.GenerateEtag(md5hash)
 	}
+
+	err = postprocess(f.File())
+	if err != nil {
+		return nil, fmt.Errorf("upload part post process failed: %w", err)
+	}
+
+	if _, err := os.Stat(p.ObjectPath(bucket, mpPath)); isParentDirGone(err) {
+		return nil, s3err.GetNoSuchUploadErr(uploadID)
+	}
+
 	err = p.meta.StoreAttribute(f.File(), bucket, partPath, etagkey, []byte(etag))
 	if err != nil {
-		return nil, fmt.Errorf("set etag attr: %w", err)
+		return nil, p.uploadPartMetaErr(partTarget, "set etag attr", err)
 	}
 
 	res := &s3.UploadPartOutput{
@@ -4235,7 +5005,7 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 
 		err := p.storeChecksums(f.File(), bucket, partPath, checksum)
 		if err != nil {
-			return nil, fmt.Errorf("store checksum: %w", err)
+			return nil, p.uploadPartMetaErr(partTarget, "store checksum", err)
 		}
 	} else {
 		var internalCrc64NvmeSum string
@@ -4251,7 +5021,7 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 
 		err := p.meta.StoreAttribute(f.File(), bucket, partPath, partCrc64nvme, []byte(internalCrc64NvmeSum))
 		if err != nil {
-			return nil, fmt.Errorf("store part internal crc64nvme: %w", err)
+			return nil, p.uploadPartMetaErr(partTarget, "store part internal crc64nvme", err)
 		}
 
 		if exposeChecksum {
@@ -4287,17 +5057,75 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 		}
 	}
 
-	err = postprocess(f.File())
-	if err != nil {
-		return nil, fmt.Errorf("upload part post process failed: %w", err)
-	}
-
 	err = f.link()
 	if err != nil {
-		return nil, fmt.Errorf("link object in namespace: %w", err)
+		return nil, p.uploadPartMetaErr(partTarget, "link object in namespace", err)
 	}
 
 	return res, nil
+}
+
+// uploadPartTarget identifies a multipart upload and a part within it for
+// error mapping and sidecar cleanup when an upload disappears concurrently.
+type uploadPartTarget struct {
+	bucket   string
+	objdir   string
+	mpPath   string
+	partPath string
+	uploadID string
+}
+
+// noSuchUploadIfGone returns NoSuchUpload when err indicates a missing
+// upload directory or a follow-up stat confirms mpPath is gone. Otherwise
+// it returns nil so the caller can return the original error.
+func (p *Posix) noSuchUploadIfGone(bucket, mpPath, uploadID string, err error) error {
+	if isParentDirGone(err) {
+		return s3err.GetNoSuchUploadErr(uploadID)
+	}
+	if _, statErr := os.Stat(p.ObjectPath(bucket, mpPath)); isParentDirGone(statErr) {
+		return s3err.GetNoSuchUploadErr(uploadID)
+	}
+	return nil
+}
+
+// uploadMissingAndUnclaimed reports whether the upload directory is gone and
+// has no active CompleteMultipartUpload claim (.inprogress). Aborting
+// tombstones (.aborting) are not live claims.
+func (p *Posix) uploadMissingAndUnclaimed(part uploadPartTarget) bool {
+	if _, err := os.Stat(p.ObjectPath(part.bucket, part.mpPath)); !isParentDirGone(err) {
+		return false
+	}
+	entries, err := os.ReadDir(p.ObjectPath(part.bucket, part.objdir))
+	if err != nil {
+		return isParentDirGone(err)
+	}
+	prefix := part.uploadID + "."
+	for _, e := range entries {
+		if e.Name() == part.uploadID || (strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), inProgressSuffix)) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanupAbortedPartMeta deletes stale part sidecar attributes written after
+// the upload was aborted or finished, leaving attributes untouched while an
+// active upload or .inprogress completion claim still exists.
+func (p *Posix) cleanupAbortedPartMeta(part uploadPartTarget) {
+	if p.uploadMissingAndUnclaimed(part) {
+		_ = p.meta.DeleteAttributes(part.bucket, part.partPath)
+	}
+}
+
+// uploadPartMetaErr maps a part metadata or publish error to NoSuchUpload
+// when the upload directory is gone, cleaning up any orphaned part sidecar
+// metadata before returning.
+func (p *Posix) uploadPartMetaErr(part uploadPartTarget, op string, err error) error {
+	if noSuch := p.noSuchUploadIfGone(part.bucket, part.mpPath, part.uploadID, err); noSuch != nil {
+		p.cleanupAbortedPartMeta(part)
+		return noSuch
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput) (_ s3response.CopyPartResult, err error) {
@@ -4338,9 +5166,10 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 
 	sum := sha256.Sum256([]byte(*upi.Key))
 	objdir := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", sum))
+	mpPath := filepath.Join(objdir, *upi.UploadId)
 
-	_, err = os.Stat(filepath.Join(p.BucketPath(*upi.Bucket), objdir, *upi.UploadId))
-	if errors.Is(err, fs.ErrNotExist) {
+	_, err = os.Stat(p.ObjectPath(*upi.Bucket, mpPath))
+	if isParentDirGone(err) {
 		return s3response.CopyPartResult{}, s3err.GetNoSuchUploadErr(*upi.UploadId)
 	}
 	if isErrNameTooLong(err) {
@@ -4350,7 +5179,14 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, fmt.Errorf("stat uploadid: %w", err)
 	}
 
-	partPath := filepath.Join(objdir, *upi.UploadId, fmt.Sprintf("%v", *upi.PartNumber))
+	partPath := filepath.Join(mpPath, fmt.Sprintf("%v", *upi.PartNumber))
+	partTarget := uploadPartTarget{
+		bucket:   *upi.Bucket,
+		objdir:   objdir,
+		mpPath:   mpPath,
+		partPath: partPath,
+		uploadID: *upi.UploadId,
+	}
 
 	srcBucket, srcKey, srcVersionId, err := backend.ParseCopySource(*upi.CopySource)
 	if err != nil {
@@ -4479,7 +5315,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, err
 	}
 
-	f, err := p.openTmpFile(p.ObjectPath(*upi.Bucket, objdir),
+	f, err := p.openTmpFile(p.ObjectPath(*upi.Bucket, MetaTmpDir),
 		*upi.Bucket, partPath, length, acct, doFalloc, odirectNotAllowed)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
@@ -4490,6 +5326,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		}
 		return s3response.CopyPartResult{}, fmt.Errorf("open temp file: %w", err)
 	}
+	f.setNoRecreateDir()
 	defer f.cleanup()
 
 	rdr := io.NewSectionReader(srcf, startOffset, length)
@@ -4500,8 +5337,11 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		tr = io.TeeReader(rdr, md5hash)
 	}
 
-	mpChecksums, err := p.retrieveChecksums(nil, *upi.Bucket, filepath.Join(objdir, *upi.UploadId))
+	mpChecksums, err := p.retrieveChecksums(nil, *upi.Bucket, mpPath)
 	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+		if noSuch := p.noSuchUploadIfGone(*upi.Bucket, mpPath, *upi.UploadId, err); noSuch != nil {
+			return s3response.CopyPartResult{}, noSuch
+		}
 		return s3response.CopyPartResult{}, fmt.Errorf("retrieve mp checksums: %w", err)
 	}
 
@@ -4552,6 +5392,10 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, fmt.Errorf("copy part data: %w", err)
 	}
 
+	if _, err := os.Stat(p.ObjectPath(*upi.Bucket, mpPath)); isParentDirGone(err) {
+		return s3response.CopyPartResult{}, s3err.GetNoSuchUploadErr(*upi.UploadId)
+	}
+
 	if checksums.Algorithm != "" {
 		if mpChecksums.Algorithm == "" {
 			checksums = s3response.Checksum{}
@@ -4559,7 +5403,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 			if hashRdr == nil {
 				err := p.storeChecksums(f.File(), *upi.Bucket, partPath, checksums)
 				if err != nil {
-					return s3response.CopyPartResult{}, fmt.Errorf("store part checksum: %w", err)
+					return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part checksum", err)
 				}
 			}
 		}
@@ -4576,7 +5420,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 
 		err := p.storeChecksums(f.File(), *upi.Bucket, partPath, checksums)
 		if err != nil {
-			return s3response.CopyPartResult{}, fmt.Errorf("store part checksum: %w", err)
+			return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part checksum", err)
 		}
 	}
 
@@ -4585,7 +5429,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		internalCrc64NvmeSum := crc64nvmeRdr.Sum()
 		err := p.meta.StoreAttribute(f.File(), *upi.Bucket, partPath, partCrc64nvme, []byte(internalCrc64NvmeSum))
 		if err != nil {
-			return s3response.CopyPartResult{}, fmt.Errorf("store part internal crc64nvme: %w", err)
+			return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part internal crc64nvme", err)
 		}
 	}
 
@@ -4597,17 +5441,17 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 	err = p.meta.StoreAttribute(f.File(), *upi.Bucket, partPath, etagkey, []byte(etag))
 	if err != nil {
-		return s3response.CopyPartResult{}, fmt.Errorf("set etag attr: %w", err)
+		return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "set etag attr", err)
 	}
 
 	err = f.link()
 	if err != nil {
-		return s3response.CopyPartResult{}, fmt.Errorf("link object in namespace: %w", err)
+		return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "link object in namespace", err)
 	}
 
 	fi, err = os.Stat(p.ObjectPath(*upi.Bucket, partPath))
 	if err != nil {
-		return s3response.CopyPartResult{}, fmt.Errorf("stat part path: %w", err)
+		return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "stat part path", err)
 	}
 
 	return s3response.CopyPartResult{
@@ -4675,7 +5519,8 @@ func (p *Posix) checkPutPreconditions(bucket, object string, ifMatch, ifNoneMatc
 	}
 
 	// A delete marker as the current version leaves the key without an
-	// object, although the entry keeps the etag of the version it hides.
+	// object, although the directory of a directory object's delete marker
+	// keeps the etag of the version it hides.
 	isDel, err := p.isObjDeleteMarker(bucket, object)
 	if isDel || errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
 		return backend.EvaluateObjectPutPreconditions("", ifMatch, ifNoneMatch, false)
@@ -4713,7 +5558,8 @@ func (p *Posix) checkDeletePreconditions(bucket, object string, conds backend.Ob
 		return fmt.Errorf("stat object: %w", err)
 	}
 
-	// a delete marker keeps the etag of the version it hides
+	// the directory of a directory object's delete marker keeps the etag
+	// of the version it hides
 	isDel, err := p.isObjDeleteMarker(bucket, object)
 	if err != nil {
 		return err
@@ -4764,7 +5610,7 @@ func (p *Posix) snapshotObjVersion(bucket, key string, vStatus types.BucketVersi
 		isVersionIdMissing = len(vIdBytes) == 0
 	}
 	if !isVersionIdMissing {
-		_, err := p.createObjVersion(bucket, key, d.Size(), acct, false)
+		_, err := p.createObjVersion(bucket, key, d.Size(), acct)
 		if err != nil {
 			return fmt.Errorf("create object version: %w", err)
 		}
@@ -4783,7 +5629,15 @@ func (p *Posix) PutObject(ctx context.Context, po s3response.PutObjectInput) (s3
 	return p.PutObjectWithPostFunc(ctx, po, func(*os.File) error { return nil })
 }
 
-func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObjectInput, postprocess func(f *os.File) error) (_ s3response.PutObjectOutput, err error) {
+func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObjectInput, postprocess func(f *os.File) error) (s3response.PutObjectOutput, error) {
+	return p.putObject(ctx, po, nil, postprocess)
+}
+
+// putObject is PutObjectWithPostFunc, with copiedTags, when not nil, used as
+// the object's tags instead of po.Tagging. CopyObject passes the source
+// object's stored tags this way, so they are not validated again as if a
+// client had sent them.
+func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, copiedTags map[string]string, postprocess func(f *os.File) error) (_ s3response.PutObjectOutput, err error) {
 	defer backend.MapPermissionErr(&err)
 
 	if backend.HasSSEC(po.SSECustomerAlgorithm, po.SSECustomerKey, po.SSECustomerKeyMD5) {
@@ -4812,9 +5666,12 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 		return s3response.PutObjectOutput{}, err
 	}
 
-	tags, err := backend.ParseObjectTags(getString(po.Tagging))
-	if err != nil {
-		return s3response.PutObjectOutput{}, err
+	tags := copiedTags
+	if tags == nil {
+		tags, err = backend.ParseObjectTags(getString(po.Tagging))
+		if err != nil {
+			return s3response.PutObjectOutput{}, err
+		}
 	}
 
 	name := p.ObjectPath(*po.Bucket, object)
@@ -5025,6 +5882,12 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 
 		err = p.putObjectLockSettings(ctx, po)
 		if err != nil {
+			return s3response.PutObjectOutput{}, err
+		}
+
+		// A directory object has no staged file to carry these attributes
+		// before it is visible, so flush them here.
+		if err := p.syncObjectMeta(*po.Bucket, object); err != nil {
 			return s3response.PutObjectOutput{}, err
 		}
 
@@ -5283,28 +6146,23 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 		versionID = ""
 	}
 
-	err = f.link()
+	// Tags and Object Lock settings go on the staged file, so that the object
+	// is published with them: stored by path after the link, a GET could see
+	// the new object without them, or a competing PUT's object could get
+	// them. A failure here publishes nothing, and link flushes the file, and
+	// with it these attributes.
+	err = p.storeStagedPutAttrs(f.File(), po, object, tags)
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
+	}
+
+	syncd, err := f.publish()
 	if err != nil {
 		return s3response.PutObjectOutput{}, publishErr(name, err)
 	}
-
-	// Set object tagging
-	if tags != nil {
-		err := p.PutObjectTagging(withCtxNoSlot(ctx), *po.Bucket, *po.Key, "", tags)
-		if errors.Is(err, fs.ErrNotExist) {
-			return s3response.PutObjectOutput{
-				ETag:      etag,
-				VersionID: versionID,
-			}, nil
-		}
-		if err != nil {
-			return s3response.PutObjectOutput{}, err
-		}
-	}
-
-	err = p.putObjectLockSettings(ctx, po)
-	if err != nil {
-		return s3response.PutObjectOutput{}, err
+	unlock()
+	if err := f.syncNamespace(syncd); err != nil {
+		return s3response.PutObjectOutput{}, publishErr(name, err)
 	}
 
 	return s3response.PutObjectOutput{
@@ -5351,12 +6209,78 @@ func publishErr(name string, err error) error {
 	return fmt.Errorf("link object in namespace: %w", err)
 }
 
+// objectLockSettings resolves the legal hold and retention a put asks for. A
+// put without Object Lock parameters of its own gets the retention of the
+// bucket's default rule. The retention is nil if there is none.
+func (p *Posix) objectLockSettings(po s3response.PutObjectInput) (legalHold bool, retention []byte, err error) {
+	legalHold = po.ObjectLockLegalHoldStatus == types.ObjectLockLegalHoldStatusOn
+	switch {
+	case po.ObjectLockMode != "":
+		retention, err = json.Marshal(types.ObjectLockRetention{
+			Mode:            types.ObjectLockRetentionMode(po.ObjectLockMode),
+			RetainUntilDate: po.ObjectLockRetainUntilDate,
+		})
+		if err != nil {
+			return false, nil, fmt.Errorf("parse object lock retention: %w", err)
+		}
+	case po.ObjectLockLegalHoldStatus == "":
+		retention, err = p.bucketDefaultRetention(*po.Bucket)
+		if err != nil {
+			return false, nil, err
+		}
+	}
+	return legalHold, retention, nil
+}
+
+// storeStagedPutAttrs stores the tags, legal hold and retention of a put on
+// the staged file, before it is published. It resolves the Object Lock
+// settings as putObjectLockSettings does for an object already in place, and
+// checks them before anything is stored, so a rejected put stores nothing.
+func (p *Posix) storeStagedPutAttrs(f *os.File, po s3response.PutObjectInput, object string, tags map[string]string) error {
+	legalHold, retention, err := p.objectLockSettings(po)
+	if err != nil {
+		return err
+	}
+	if legalHold || retention != nil {
+		err = p.isBucketObjectLockEnabled(*po.Bucket)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
+			return s3err.GetAPIError(s3err.ErrMissingObjectLockConfigurationNoSpaces)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	if tags != nil {
+		err = p.storeObjectTags(f, *po.Bucket, object, tags)
+		if err != nil {
+			return fmt.Errorf("set tags: %w", err)
+		}
+	}
+	if legalHold {
+		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectLegalHoldKey, []byte{1})
+		if err != nil {
+			return fmt.Errorf("set object legal hold: %w", err)
+		}
+	}
+	if retention != nil {
+		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectRetentionKey, retention)
+		if err != nil {
+			return fmt.Errorf("set object lock config: %w", err)
+		}
+	}
+	return nil
+}
+
 // putObjectLockSettings sets the legal hold and retention requested with
-// the put on the object that was just published. A put without Object Lock
-// parameters of its own gets the retention of the bucket's default rule.
+// the put on the object that was just published.
 func (p *Posix) putObjectLockSettings(ctx context.Context, po s3response.PutObjectInput) error {
-	// Set object legal hold
-	if po.ObjectLockLegalHoldStatus == types.ObjectLockLegalHoldStatusOn {
+	legalHold, retention, err := p.objectLockSettings(po)
+	if err != nil {
+		return err
+	}
+
+	if legalHold {
 		err := p.PutObjectLegalHold(withCtxNoSlot(ctx), *po.Bucket, *po.Key, "", true)
 		if err != nil {
 			if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
@@ -5366,24 +6290,6 @@ func (p *Posix) putObjectLockSettings(ctx context.Context, po s3response.PutObje
 		}
 	}
 
-	// Set object retention
-	var retention []byte
-	var err error
-	switch {
-	case po.ObjectLockMode != "":
-		retention, err = json.Marshal(types.ObjectLockRetention{
-			Mode:            types.ObjectLockRetentionMode(po.ObjectLockMode),
-			RetainUntilDate: po.ObjectLockRetainUntilDate,
-		})
-		if err != nil {
-			return fmt.Errorf("parse object lock retention: %w", err)
-		}
-	case po.ObjectLockLegalHoldStatus == "":
-		retention, err = p.bucketDefaultRetention(*po.Bucket)
-		if err != nil {
-			return err
-		}
-	}
 	if retention == nil {
 		return nil
 	}
@@ -5468,7 +6374,7 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 	if p.versioningEnabled() && vStatus != "" {
 		if getString(input.VersionId) == "" {
-			err := p.checkDeletePreconditions(bucket, object, conds)
+			err = p.checkDeletePreconditions(bucket, object, conds)
 			if err != nil {
 				return nil, err
 			}
@@ -5510,40 +6416,40 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				vId = []byte(nullVersionId)
 			}
 
-			// Creates a new object version in the versioning directory
+			// Creates a new object version in the versioning directory. The
+			// version keeps its object lock settings until it's replaced by
+			// the delete marker, which has none.
 			if p.isBucketVersioningEnabled(vStatus) || string(vId) != nullVersionId {
-				_, err = p.createObjVersion(bucket, object, fi.Size(), acct, true)
+				_, err = p.createObjVersion(bucket, object, fi.Size(), acct)
 				if err != nil {
 					return nil, err
 				}
 			}
 
-			// Mark the object as a delete marker
-			err = p.meta.StoreAttribute(nil, bucket, object, deleteMarkerKey, []byte{})
-			if err != nil {
-				return nil, fmt.Errorf("set delete marker: %w", err)
-			}
-
 			versionId := nullVersionId
 			if p.isBucketVersioningEnabled(vStatus) {
-				// Generate & set a unique versionId for the delete marker
+				// Generate a unique versionId for the delete marker
 				versionId = ulid.Make().String()
-				err = p.meta.StoreAttribute(nil, bucket, object, versionIdKey, []byte(versionId))
-				if err != nil {
-					return nil, fmt.Errorf("set versionId: %w", err)
-				}
-			} else {
-				err = p.meta.DeleteAttribute(bucket, object, versionIdKey)
-				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-					return nil, fmt.Errorf("delete versionId: %w", err)
-				}
 			}
 
-			// The delete marker is last modified when it's created, not
-			// when the version it hides was. Setting the time needs the
-			// entry to be owned by the gateway, otherwise it's left as is.
-			now := time.Now()
-			_ = os.Chtimes(objpath, now, now)
+			if isDir {
+				err = p.markDeleteMarker(bucket, object, versionId)
+			} else {
+				err = p.publishDeleteMarker(bucket, object, versionId, acct)
+				if isErrNameTooLong(err) || isErrFileInUse(err) {
+					// The version's file can't be replaced on Linux when its
+					// name leaves no room for the temporary name an
+					// overwrite takes, or on Windows while it's open for
+					// reading. The file is made the delete marker then,
+					// which keeps the version's data.
+					log.Printf("WARNING: delete marker of %v/%v keeps the version's data, it can't replace the version's file: %v",
+						bucket, object, err)
+					err = p.markDeleteMarker(bucket, object, versionId)
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
 
 			return &s3.DeleteObjectOutput{
 				DeleteMarker: getBoolPtr(true),
@@ -5820,6 +6726,108 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 	p.removeParents(bucket, object)
 
 	return &s3.DeleteObjectOutput{}, nil
+}
+
+// publishDeleteMarker publishes the delete marker versionId of the file key
+// object in place of its current version, which the caller has archived if
+// it is kept. A delete marker holds no data: it is a new empty file, so the
+// space of the version it replaces is released, and reads of that version
+// already in progress finish with it, as they do when an object is
+// overwritten.
+func (p *Posix) publishDeleteMarker(bucket, object, versionId string, acct auth.Account) error {
+	f, err := p.openObjectTmpFile(bucket, object, 0, acct, skipFalloc, odirectNotAllowed)
+	if err != nil {
+		return fmt.Errorf("open tmp file: %w", err)
+	}
+	defer f.cleanup()
+
+	keep := []string{deleteMarkerKey}
+	if versionId != nullVersionId {
+		keep = append(keep, versionIdKey)
+	}
+
+	// path-based metadata still holds the attributes of the replaced
+	// version, which the delete marker doesn't have
+	err = p.meta.ReplaceObject(bucket, object, keep)
+	if err != nil {
+		return fmt.Errorf("remove replaced version attributes: %w", err)
+	}
+
+	// Path-based metadata is stored at the object path right away, while the
+	// file waits for its publish: the delete marker's attributes are stored
+	// right before it, so that they're out of step with the file at the
+	// path for as short a time as possible.
+	err = p.meta.StoreAttribute(f.File(), bucket, object, deleteMarkerKey, []byte{})
+	if err != nil {
+		return fmt.Errorf("set delete marker: %w", err)
+	}
+	if versionId != nullVersionId {
+		err = p.meta.StoreAttribute(f.File(), bucket, object, versionIdKey, []byte(versionId))
+		if err != nil {
+			return fmt.Errorf("set versionId: %w", err)
+		}
+	}
+
+	err = linkDeleteMarker(f)
+	if err != nil {
+		return fmt.Errorf("link delete marker: %w", err)
+	}
+
+	// A publish that the publish lock doesn't exclude, such as one of
+	// another gateway sharing the filesystem, can leave the delete
+	// marker's file at the object path with another object's attributes.
+	_, dmErr := p.meta.RetrieveAttribute(nil, bucket, object, deleteMarkerKey)
+	vId, vErr := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
+	if errors.Is(vErr, meta.ErrNoSuchKey) {
+		vId, vErr = []byte(nullVersionId), nil
+	}
+	if dmErr != nil || vErr != nil || string(vId) != versionId {
+		return fmt.Errorf("delete marker %v of %v/%v lost its attributes to a concurrent publish: delete marker: %v, versionId %q: %v",
+			versionId, bucket, object, dmErr, vId, vErr)
+	}
+	return nil
+}
+
+// linkDeleteMarker publishes the file of a delete marker, a variable so that
+// tests can make it fail
+var linkDeleteMarker = (*tmpfile).link
+
+// markDeleteMarker makes the entry at the path of object the delete marker
+// versionId in place, keeping what the entry holds: the directory of a
+// directory object, which is kept across versions and holds no data, or the
+// file of a version that couldn't be replaced with an empty one.
+func (p *Posix) markDeleteMarker(bucket, object, versionId string) error {
+	err := p.meta.StoreAttribute(nil, bucket, object, deleteMarkerKey, []byte{})
+	if err != nil {
+		return fmt.Errorf("set delete marker: %w", err)
+	}
+
+	if versionId != nullVersionId {
+		err = p.meta.StoreAttribute(nil, bucket, object, versionIdKey, []byte(versionId))
+		if err != nil {
+			return fmt.Errorf("set versionId: %w", err)
+		}
+	} else {
+		err = p.meta.DeleteAttribute(bucket, object, versionIdKey)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return fmt.Errorf("delete versionId: %w", err)
+		}
+	}
+
+	// a delete marker has no object lock settings
+	for _, attr := range []string{objectLegalHoldKey, objectRetentionKey} {
+		err = p.meta.DeleteAttribute(bucket, object, attr)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return fmt.Errorf("remove %v attribute: %w", attr, err)
+		}
+	}
+
+	// The delete marker is last modified when it's created, not when the
+	// version it hides was. Setting the time needs the entry to be owned
+	// by the gateway, otherwise it's left as is.
+	now := time.Now()
+	_ = os.Chtimes(p.ObjectPath(bucket, object), now, now)
+	return nil
 }
 
 // newestObjVersionId returns the id of the newest version, other than the
@@ -6104,7 +7112,7 @@ func (p *Posix) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput)
 // HeadObject have not read when they evaluate the preconditions: the tag
 // count, and with partNumber the parts count of a multipart object.
 func (p *Posix) notModifiedCounts(f *os.File, bucket, object, versionId string, partNumber *int32) (tagCount, partsCount *int32, err error) {
-	tags, err := p.getAttrTags(bucket, object, versionId)
+	tags, err := p.getAttrTags(f, bucket, object, versionId)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -6244,17 +7252,27 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 			return nil, err
 		}
 
-		// if the specified object version is a delete marker, return MethodNotAllowed
+		// if the current version, or the requested version, is a delete marker,
+		// return NoSuchKey (no versionId) or MethodNotAllowed (versionId)
 		if isDelMarker {
 			if versionId != "" {
-				err = s3err.GetAPIError(s3err.ErrMethodNotAllowed)
-			} else {
-				err = s3err.GetAPIError(s3err.ErrNoSuchKey)
+				return &s3.GetObjectOutput{
+					DeleteMarker: getBoolPtr(true),
+					VersionId:    &versionId,
+					LastModified: backend.GetTimePtr(fid.ModTime()),
+				}, s3err.GetMethodNotAllowedErr(http.MethodGet, s3err.ResourceTypeDeleteMarker, []string{http.MethodDelete})
+			}
+
+			// S3 names the delete marker by its version id, without a
+			// Last-Modified, when it is the current version
+			dmVersionId, err := p.currentDeleteMarkerVersionId(ctx, bucket, object)
+			if err != nil {
+				return nil, err
 			}
 			return &s3.GetObjectOutput{
 				DeleteMarker: getBoolPtr(true),
-				LastModified: backend.GetTimePtr(fid.ModTime()),
-			}, err
+				VersionId:    &dmVersionId,
+			}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
 	}
 
@@ -6334,8 +7352,9 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 			if err == nil {
 				return &s3.GetObjectOutput{
 					DeleteMarker: getBoolPtr(true),
+					VersionId:    &requestedVersionId,
 					LastModified: backend.GetTimePtr(fi.ModTime()),
-				}, s3err.GetAPIError(s3err.ErrMethodNotAllowed)
+				}, s3err.GetMethodNotAllowedErr(http.MethodGet, s3err.ResourceTypeDeleteMarker, []string{http.MethodDelete})
 			}
 			if IsEntryGone(err) {
 				return nil, goneErr()
@@ -6418,7 +7437,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 		objMeta := p.loadObjectMetaProperties(nil, bucket, object, &fid)
 
 		var tagCount *int32
-		tags, err := p.getAttrTags(bucket, object, requestedVersionId)
+		tags, err := p.getAttrTags(f, bucket, object, requestedVersionId)
 		if err != nil {
 			return nil, err
 		}
@@ -6542,7 +7561,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 	objMeta := p.loadObjectMetaProperties(f, bucket, object, &fi)
 
 	var tagCount *int32
-	tags, err := p.getAttrTags(bucket, object, requestedVersionId)
+	tags, err := p.getAttrTags(f, bucket, object, requestedVersionId)
 	if err != nil {
 		return nil, err
 	}
@@ -6716,10 +7735,10 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 					DeleteMarker: getBoolPtr(true),
 					VersionId:    &versionId,
 					LastModified: backend.GetTimePtr(fi.ModTime()),
-				}, s3err.GetAPIError(s3err.ErrMethodNotAllowed)
+				}, s3err.GetMethodNotAllowedErr(http.MethodHead, s3err.ResourceTypeDeleteMarker, []string{http.MethodDelete})
 			}
 
-			dmVersionId, err := p.liveObjVersionId(ctx, nil, bucket, object)
+			dmVersionId, err := p.currentDeleteMarkerVersionId(ctx, bucket, object)
 			if err != nil {
 				return nil, err
 			}
@@ -6850,7 +7869,7 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 	}
 
 	var tagCount *int32
-	tags, err := p.getAttrTags(bucket, object, versionId)
+	tags, err := p.getAttrTags(nil, bucket, object, versionId)
 	if err != nil {
 		return nil, err
 	}
@@ -7379,6 +8398,12 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		if err != nil {
 			return s3response.CopyObjectOutput{}, err
 		}
+
+		// The object is rewritten in place, so nothing flushes these
+		// attributes before it is acknowledged.
+		if err := p.syncObjectMeta(dstBucket, dstObject); err != nil {
+			return s3response.CopyObjectOutput{}, err
+		}
 	} else {
 		contentLength := srcSize
 
@@ -7424,7 +8449,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 
 		// load and pass the source object meta properties, if metadata directive is "COPY"
 		if input.MetadataDirective != types.MetadataDirectiveReplace {
-			metaProps := p.loadObjectMetaProperties(nil, srcBucket, srcObject, &fi)
+			metaProps := p.loadObjectMetaProperties(f, srcBucket, srcObject, &fi)
 			putObjectInput.ContentEncoding = metaProps.ContentEncoding
 			putObjectInput.ContentDisposition = metaProps.ContentDisposition
 			putObjectInput.ContentLanguage = metaProps.ContentLanguage
@@ -7439,30 +8464,25 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			putObjectInput.Tagging = input.Tagging
 		}
 
-		// read the source tagging before the destination is written, as a
-		// self copy replaces the source object's metadata
-		var srcTagging []byte
-		var hasSrcTagging bool
+		// read the tags of the opened source before the destination is
+		// written, as a self copy replaces the source object's metadata, and
+		// pass them to PutObject so the destination is published with them
+		var srcTags map[string]string
 		if input.TaggingDirective == types.TaggingDirectiveCopy {
-			tagging, err := p.meta.RetrieveAttribute(nil, srcBucket, srcObject, tagHdr)
+			tagging, err := p.meta.RetrieveAttribute(f, srcBucket, srcObject, tagHdr)
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 				return s3response.CopyObjectOutput{}, fmt.Errorf("get source object tagging: %w", err)
 			}
-			srcTagging, hasSrcTagging = tagging, err == nil
+			if err == nil {
+				if err := json.Unmarshal(tagging, &srcTags); err != nil {
+					return s3response.CopyObjectOutput{}, fmt.Errorf("unmarshal source object tagging: %w", err)
+				}
+			}
 		}
 
-		res, err := p.PutObject(withCtxNoSlot(ctx), putObjectInput)
+		res, err := p.putObject(ctx, putObjectInput, srcTags, func(*os.File) error { return nil })
 		if err != nil {
 			return s3response.CopyObjectOutput{}, err
-		}
-
-		// the source tagging is stored after the destination object creation,
-		// if tagging directive is "COPY"
-		if hasSrcTagging {
-			err := p.meta.StoreAttribute(nil, dstBucket, dstObject, tagHdr, srcTagging)
-			if err != nil {
-				return s3response.CopyObjectOutput{}, fmt.Errorf("set destination object tagging: %w", err)
-			}
 		}
 
 		etag = res.ETag
@@ -7864,7 +8884,7 @@ func (p *Posix) GetBucketTagging(ctx context.Context, bucket string) (map[string
 		return nil, err
 	}
 
-	tags, err := p.getAttrTags(bucket, "", "")
+	tags, err := p.getAttrTags(nil, bucket, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -7918,13 +8938,13 @@ func (p *Posix) GetObjectTagging(ctx context.Context, bucket, object, versionId 
 		return nil, err
 	}
 
-	return p.getAttrTags(bucket, object, versionId)
+	return p.getAttrTags(nil, bucket, object, versionId)
 }
 
-func (p *Posix) getAttrTags(bucket, object, versionId string) (map[string]string, error) {
+func (p *Posix) getAttrTags(f *os.File, bucket, object, versionId string) (map[string]string, error) {
 	tags := make(map[string]string)
-	b, err := p.meta.RetrieveAttribute(nil, bucket, object, tagHdr)
-	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+	b, err := p.meta.RetrieveAttribute(f, bucket, object, tagHdr)
+	if IsEntryGone(err) {
 		if versionId != "" {
 			return nil, s3err.GetNoSuchVersionErr(object, versionId)
 		}
@@ -8007,7 +9027,7 @@ func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId 
 		return nil
 	}
 
-	err = p.storeObjectTags(bucket, object, tags)
+	err = p.storeObjectTags(nil, bucket, object, tags)
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 		if versionId != "" {
 			return s3err.GetNoSuchVersionErr(object, versionId)
@@ -8021,14 +9041,15 @@ func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId 
 	return nil
 }
 
-// storeObjectTags stores tags as the tagging attribute of bucket/object
-func (p *Posix) storeObjectTags(bucket, object string, tags map[string]string) error {
+// storeObjectTags stores tags as the tagging attribute of bucket/object, on
+// f when it is not nil
+func (p *Posix) storeObjectTags(f *os.File, bucket, object string, tags map[string]string) error {
 	b, err := json.Marshal(tags)
 	if err != nil {
 		return fmt.Errorf("marshal tags: %w", err)
 	}
 
-	return p.meta.StoreAttribute(nil, bucket, object, tagHdr, b)
+	return p.meta.StoreAttribute(f, bucket, object, tagHdr, b)
 }
 
 func (p *Posix) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) error {

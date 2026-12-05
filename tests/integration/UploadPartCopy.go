@@ -17,6 +17,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -815,6 +816,20 @@ func UploadPartCopy_conditional_reads(s *S3Conf) error {
 	})
 }
 
+func UploadPartCopy_conditional_reads_date_formats(s *S3Conf) error {
+	testName := "UploadPartCopy_conditional_reads_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		mpKey := "mp-key"
+		mp, err := createMp(s3client, bucket, mpKey)
+		if err != nil {
+			return err
+		}
+
+		return testCopySourceDateFormats(s, s3client, bucket,
+			fmt.Sprintf("%s/%s?partNumber=1&uploadId=%s", bucket, mpKey, *mp.UploadId))
+	})
+}
+
 func UploadPartCopy_should_copy_the_checksum(s *S3Conf) error {
 	testName := "UploadPartCopy_should_copy_the_checksum"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -1032,8 +1047,15 @@ func UploadPartCopy_data_integrity_etag(s *S3Conf) error {
 	})
 }
 
+func UploadPartCopy_source_bucket_expected_owner(s *S3Conf) error {
+	return uploadPartCopySourceBucketExpectedOwner(s, "UploadPartCopy_source_bucket_expected_owner", s.awsID, nil)
+}
+
 func UploadPartCopy_incorrect_source_bucket_expected_owner(s *S3Conf) error {
-	testName := "UploadPartCopy_incorrect_source_bucket_expected_owner"
+	return uploadPartCopySourceBucketExpectedOwner(s, "UploadPartCopy_incorrect_source_bucket_expected_owner", "incorrect-owner", s3err.GetAPIError(s3err.ErrAccessDenied))
+}
+
+func uploadPartCopySourceBucketExpectedOwner(s *S3Conf, testName, owner string, expectedErr s3err.S3Error) error {
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcBucket := getBucketName()
 		err := setup(s, srcBucket)
@@ -1063,9 +1085,26 @@ func UploadPartCopy_incorrect_source_bucket_expected_owner(s *S3Conf) error {
 			CopySource:                getPtr(fmt.Sprintf("%v/%v", srcBucket, srcObj)),
 			UploadId:                  mp.UploadId,
 			PartNumber:                getPtr(int32(1)),
-			ExpectedSourceBucketOwner: getPtr("incorrect-owner"),
+			ExpectedSourceBucketOwner: &owner,
 		})
 		cancel()
-		return checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
+		if expectedErr == nil {
+			return err
+		}
+		return checkApiErr(err, expectedErr)
+	})
+}
+
+// The action takes no body, and refuses any.
+func UploadPartCopy_non_empty_body(s *S3Conf) error {
+	testName := "UploadPartCopy_non_empty_body"
+	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {
+		return checkRequestBodyRefused(s, bucket, requestBodyLimit{
+			method:  http.MethodPut,
+			object:  true,
+			query:   "partNumber=1&uploadId=my-upload",
+			headers: map[string]string{"X-Amz-Copy-Source": bucket + "/source-obj"},
+			err:     s3err.GetAPIError(s3err.ErrNonEmptyRequestBody),
+		})
 	})
 }

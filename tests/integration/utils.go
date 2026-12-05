@@ -612,8 +612,10 @@ type APIErrorResponse struct {
 	MaxSizeAllowed              int64                      `xml:"MaxSizeAllowed,omitempty"`
 	MinSizeAllowed              int64                      `xml:"MinSizeAllowed,omitempty"`
 	MaxPostPreDataLengthBytes   int64                      `xml:"MaxPostPreDataLengthBytes,omitempty"`
+	MaxMessageLengthBytes       int64                      `xml:"MaxMessageLengthBytes,omitempty"`
 	ServerTime                  string                     `xml:"ServerTime,omitempty"`
 	XAmzExpires                 int                        `xml:"X-Amz-Expires,omitempty"`
+	XAmzDate                    int64                      `xml:"X-Amz-Date,omitempty"`
 	Expires                     string                     `xml:"Expires,omitempty"`
 	AWSAccessKeyId              string                     `xml:"AWSAccessKeyId,omitempty"`
 	Chunk                       int                        `xml:"Chunk,omitempty"`
@@ -1019,6 +1021,12 @@ func compareS3ApiErr(expected s3err.S3Error, received *APIErrorResponse) error {
 			compareErrField("X-Amz-Expires", err.XAmzExpires, received.XAmzExpires),
 			checkErrFieldEmptiness("Expires", received.Expires, true),
 		)
+	case s3err.NotYetValidPresignedURLError:
+		return compareS3ApiErrFields(
+			compareErrField("X-Amz-Date", err.XAmzDate, received.XAmzDate),
+			checkErrFieldEmptiness("Expires", received.Expires, true),
+			checkErrFieldEmptiness("ServerTime", received.ServerTime, true),
+		)
 	case s3err.InvalidAccessKeyIdError:
 		return compareErrField("AWSAccessKeyId", err.AWSAccessKeyId, received.AWSAccessKeyId)
 	case s3err.InvalidArgumentError:
@@ -1068,6 +1076,8 @@ func compareS3ApiErr(expected s3err.S3Error, received *APIErrorResponse) error {
 		)
 	case s3err.MaxPostPreDataLengthExceededError:
 		return compareErrField("MaxPostPreDataLengthBytes", err.MaxPostPreDataLengthBytes, received.MaxPostPreDataLengthBytes)
+	case s3err.MaxMessageLengthExceeded:
+		return compareErrField("MaxMessageLengthBytes", err.MaxMessageLengthBytes, received.MaxMessageLengthBytes)
 	case s3err.MetadataTooLargeError:
 		return compareS3ApiErrFields(
 			compareErrField("Size", int64(err.Size), received.Size),
@@ -1088,6 +1098,11 @@ func compareS3ApiErr(expected s3err.S3Error, received *APIErrorResponse) error {
 		return compareErrField("HeadersNotSigned", err.HeadersNotSigned, received.HeadersNotSigned)
 	case s3err.NoSuchUploadError:
 		return compareErrField("UploadId", err.UploadId, received.UploadId)
+	case s3err.NoSuchPartError:
+		return compareS3ApiErrFields(
+			compareErrField("UploadId", err.UploadId, received.UploadId),
+			compareErrField("PartNumber", err.PartNumber, received.PartNumber),
+		)
 	case s3err.InvalidPartOrderError:
 		return compareErrField("UploadId", err.UploadId, received.UploadId)
 	case s3err.NoSuchVersionError:
@@ -1202,6 +1217,55 @@ func checkNotModifiedValidators(err error, etag string, lastModified time.Time) 
 	if ct := respErr.Response.Header.Get("Content-Type"); ct != "" {
 		return fmt.Errorf("expected no Content-Type header, instead got %q", ct)
 	}
+	return nil
+}
+
+// checkDeleteMarkerResponse checks that err is the GET or HEAD error S3
+// sends for a delete marker. A request without a versionId for a key whose
+// current version is a delete marker gets a 404 with x-amz-delete-marker and
+// the marker's x-amz-version-id, but no Last-Modified. A request whose
+// versionId names a delete marker (isVersion) gets a 405 that also carries
+// the marker's Last-Modified and "Allow: DELETE".
+func checkDeleteMarkerResponse(err error, versionId string, isVersion bool) error {
+	var respErr *awshttp.ResponseError
+	if !errors.As(err, &respErr) {
+		return fmt.Errorf("expected an HTTP response error, instead got %w", err)
+	}
+
+	wantStatus := http.StatusNotFound
+	if isVersion {
+		wantStatus = http.StatusMethodNotAllowed
+	}
+	if status := respErr.HTTPStatusCode(); status != wantStatus {
+		return fmt.Errorf("expected the response status code to be %v, instead got %v", wantStatus, status)
+	}
+
+	header := respErr.Response.Header
+	if dm := header.Get("x-amz-delete-marker"); dm != "true" {
+		return fmt.Errorf("expected the x-amz-delete-marker header to be true, instead got %q", dm)
+	}
+	if vId := header.Get("x-amz-version-id"); vId != versionId {
+		return fmt.Errorf("expected the x-amz-version-id header to be %q, instead got %q", versionId, vId)
+	}
+
+	lastModified, allow := header.Get("Last-Modified"), header.Get("Allow")
+	if !isVersion {
+		if lastModified != "" {
+			return fmt.Errorf("expected no Last-Modified header, instead got %q", lastModified)
+		}
+		if allow != "" {
+			return fmt.Errorf("expected no Allow header, instead got %q", allow)
+		}
+		return nil
+	}
+
+	if _, err := http.ParseTime(lastModified); err != nil {
+		return fmt.Errorf("expected a Last-Modified header, instead got %q", lastModified)
+	}
+	if allow != http.MethodDelete {
+		return fmt.Errorf("expected the Allow header to be %q, instead got %q", http.MethodDelete, allow)
+	}
+
 	return nil
 }
 
@@ -1724,6 +1788,9 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 	after := time.Now()
 	// a date in the future is ignored
 	future := time.Now().AddDate(0, 0, 3)
+	// so is a date before the Unix epoch
+	epoch := time.Unix(0, 0)
+	preEpoch := time.Unix(-1, 0)
 	etag := obj.res.ETag
 	etagTrimmed := strings.Trim(*etag, `"`)
 
@@ -1904,6 +1971,10 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		{nil, nil, &future, nil, nil},
 		{etag, nil, &future, nil, nil},
 		{nil, etag, &future, nil, errIfNoneMatch},
+
+		// an if-unmodified-since before the Unix epoch is ignored
+		{nil, nil, nil, &preEpoch, nil},
+		{nil, nil, nil, &epoch, errIfUnmodSince},
 	} {
 		headers := map[string]string{
 			"X-Amz-Copy-Source": fmt.Sprintf("%s/%s", bucket, key),
@@ -2480,6 +2551,21 @@ func setPutObjectChecksum(in *s3.PutObjectInput, algo types.ChecksumAlgorithm, c
 }
 
 func getGetObjectChecksum(out *s3.GetObjectOutput, algo types.ChecksumAlgorithm) *string {
+	return getChecksum(algo, checksumFields{
+		CRC32:     &out.ChecksumCRC32,
+		CRC32C:    &out.ChecksumCRC32C,
+		SHA1:      &out.ChecksumSHA1,
+		SHA256:    &out.ChecksumSHA256,
+		CRC64NVME: &out.ChecksumCRC64NVME,
+		SHA512:    &out.ChecksumSHA512,
+		MD5:       &out.ChecksumMD5,
+		XXHASH64:  &out.ChecksumXXHASH64,
+		XXHASH3:   &out.ChecksumXXHASH3,
+		XXHASH128: &out.ChecksumXXHASH128,
+	})
+}
+
+func getGetPartChecksum(out *s3.GetPartOutput, algo types.ChecksumAlgorithm) *string {
 	return getChecksum(algo, checksumFields{
 		CRC32:     &out.ChecksumCRC32,
 		CRC32C:    &out.ChecksumCRC32C,
@@ -5300,4 +5386,514 @@ func putGetDeleteRace(s3client *s3.Client, bucket string, keyFn func(worker, ite
 		}
 		return nil
 	})
+}
+
+// requestBodyLimit is the limit S3 sets the body of an action that takes it
+// whole, with the request that reaches the action.
+type requestBodyLimit struct {
+	method string
+	// object addresses the request to an object rather than the bucket
+	object bool
+	query  string
+	// headers route the request to the action
+	headers map[string]string
+	// limit is the largest body accepted, in bytes
+	limit int
+	// err is the error a larger body is refused with, MaxMessageLengthExceeded
+	// when nil
+	err s3err.S3Error
+}
+
+func (l requestBodyLimit) path(bucket string) string {
+	path := bucket
+	if l.object {
+		path += "/my-obj"
+	}
+	if l.query != "" {
+		path += "?" + l.query
+	}
+
+	return path
+}
+
+func (l requestBodyLimit) tooLarge() s3err.S3Error {
+	if l.err != nil {
+		return l.err
+	}
+
+	return s3err.GetMaxMessageLengthExceeded(int64(l.limit))
+}
+
+// checkRequestBodyLimit checks that the action takes a body of exactly its
+// limit, and refuses one byte more. The size check comes before anything the
+// action does with the body, so neither the object nor the upload the requests
+// name has to exist.
+func checkRequestBodyLimit(s *S3Conf, bucket string, l requestBodyLimit) error {
+	// a blank document of the limit passes the size check, to be refused by
+	// the action for what it is
+	resp, err := sendBodyLimitRequest(s, l, bucket, bytes.Repeat([]byte(" "), l.limit), false)
+	if err != nil {
+		return err
+	}
+	if err := checkNotHTTPResponseApiErr(resp, l.tooLarge()); err != nil {
+		return fmt.Errorf("a body of the limit: %w", err)
+	}
+
+	return checkRequestBodyRefused(s, bucket, l)
+}
+
+// checkRequestBodyRefused checks that the action refuses a body one byte past
+// its limit, sent with a Content-Length, chunked, and as the head of a body
+// its Content-Length declares far larger.
+func checkRequestBodyRefused(s *S3Conf, bucket string, l requestBodyLimit) error {
+	body := bytes.Repeat([]byte(" "), l.limit+1)
+	for _, chunked := range []bool{false, true} {
+		resp, err := sendBodyLimitRequest(s, l, bucket, body, chunked)
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, l.tooLarge()); err != nil {
+			return fmt.Errorf("a body past the limit (chunked: %v): %w", chunked, err)
+		}
+	}
+
+	req, err := createSignedReq(l.method, s.endpoint, l.path(bucket), s.awsID, s.awsSecret,
+		"s3", s.awsRegion, "UNSIGNED-PAYLOAD", nil, time.Now(), l.headers)
+	if err != nil {
+		return err
+	}
+	// the gateway reads up to 8 KiB of a body ahead of the handlers, whatever
+	// its limit, and waits for it
+	resp, err := sendPartialBody(s, req, 1<<30, bytes.Repeat([]byte(" "), max(l.limit+1, 8<<10)))
+	if err != nil {
+		return err
+	}
+	if err := checkHTTPResponseApiErr(resp, l.tooLarge()); err != nil {
+		return fmt.Errorf("a body declared past the limit: %w", err)
+	}
+
+	return nil
+}
+
+// sendBodyLimitRequest sends the action a signed request carrying body. A
+// chunked body is sent with UNSIGNED-PAYLOAD, as a client that does not know
+// the length of its body up front does not know its hash either.
+func sendBodyLimitRequest(s *S3Conf, l requestBodyLimit, bucket string, body []byte, chunked bool) (*http.Response, error) {
+	payloadHash := ""
+	signedBody := body
+	if chunked {
+		payloadHash = "UNSIGNED-PAYLOAD"
+		signedBody = nil
+	}
+	req, err := createSignedReq(l.method, s.endpoint, l.path(bucket), s.awsID, s.awsSecret,
+		"s3", s.awsRegion, payloadHash, signedBody, time.Now(), l.headers)
+	if err != nil {
+		return nil, err
+	}
+	if chunked {
+		// an unknown length makes net/http frame the body as chunked
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.ContentLength = -1
+		req.GetBody = nil
+	}
+
+	return s.httpClient.Do(req)
+}
+
+// sendPartialBody sends req declaring a body of declared bytes, but carries
+// only body, then shuts down the write side of the connection and reads the
+// response.
+func sendPartialBody(s *S3Conf, req *http.Request, declared int64, body []byte) (*http.Response, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	addr := req.URL.Host
+	if req.URL.Port() == "" {
+		port := "80"
+		if req.URL.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(req.URL.Hostname(), port)
+	}
+
+	var conn net.Conn
+	var err error
+	if req.URL.Scheme == "https" {
+		dialer := &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: s.tlsStatus}}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("connect to %v: %w", addr, err)
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(deadline)
+	}
+
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.ContentLength = declared
+	// Request.Write sends the headers and the body, then fails because the
+	// body is shorter than ContentLength. That failure is the point, so only
+	// a failed flush counts.
+	bw := bufio.NewWriter(conn)
+	_ = req.Write(bw)
+	if err := bw.Flush(); err != nil {
+		return nil, fmt.Errorf("send the request: %w", err)
+	}
+
+	// Both *net.TCPConn and *tls.Conn can shut down just their write side.
+	if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		return nil, fmt.Errorf("close the write side: %w", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return nil, fmt.Errorf("read the response: %w", err)
+	}
+	// the body is read off the connection before it's closed
+	respBody, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read the response body: %w", err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+
+	return resp, nil
+}
+
+// checkNotHTTPResponseApiErr fails if resp is the error unexpected.
+func checkNotHTTPResponseApiErr(resp *http.Response, unexpected s3err.S3Error) error {
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return err
+	}
+
+	var errResp APIErrorResponse
+	if xml.Unmarshal(body, &errResp) != nil {
+		// not an error response at all
+		return nil
+	}
+	apiErr := unexpected.BaseError()
+	if errResp.Code == apiErr.Code && errResp.Message == apiErr.Description {
+		return fmt.Errorf("unexpected %v error: %s", apiErr.Code, body)
+	}
+
+	return nil
+}
+
+// httpDateFormat writes a date in one format, and tells whether S3 parses
+// that format in the header the date is sent in.
+type httpDateFormat struct {
+	name   string
+	format func(time.Time) string
+	parsed bool
+}
+
+// conditionalReadDateFormats are the If-Modified-Since and
+// If-Unmodified-Since date formats: the three HTTP-date forms and the
+// IMF-fixdate with a UTC zone or a numeric offset are parsed, an RFC 3339
+// date and a value that isn't a date are ignored, so the precondition
+// doesn't apply.
+var conditionalReadDateFormats = []httpDateFormat{
+	{"IMF-fixdate", func(t time.Time) string { return t.UTC().Format(http.TimeFormat) }, true},
+	{"RFC 850", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05 GMT") }, true},
+	{"asctime", func(t time.Time) string { return t.UTC().Format(time.ANSIC) }, true},
+	{"IMF-fixdate UTC zone", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 2006 15:04:05 UTC") }, true},
+	{"IMF-fixdate numeric offset", func(t time.Time) string { return t.In(time.FixedZone("", 3600)).Format(time.RFC1123Z) }, true},
+	{"RFC 3339", func(t time.Time) string { return t.UTC().Format(time.RFC3339) }, false},
+	{"not a date", func(time.Time) string { return "not-a-date" }, false},
+}
+
+// testCopySourceDateFormats copies to path with an
+// x-amz-copy-source-if-modified-since equal to the source Last-Modified and
+// an x-amz-copy-source-if-unmodified-since a second before it, in each of
+// the conditionalReadDateFormats. A parsed date fails the copy, an ignored
+// one lets it through.
+func testCopySourceDateFormats(s *S3Conf, s3client *s3.Client, bucket, path string) error {
+	key := "my-obj"
+	_, err := putObjectWithData(10, &s3.PutObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	}, s3client)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	head, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	lastModified := *head.LastModified
+
+	for _, format := range conditionalReadDateFormats {
+		for _, test := range []struct {
+			header string
+			date   time.Time
+			err    s3err.S3Error
+		}{
+			{"X-Amz-Copy-Source-If-Modified-Since", lastModified,
+				s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfModifiedSince)},
+			{"X-Amz-Copy-Source-If-Unmodified-Since", lastModified.Add(-time.Second),
+				s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfUnmodifiedSince)},
+		} {
+			value := format.format(test.date)
+			req, err := createSignedReq(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+				"s3", s.awsRegion, "", nil, time.Now(), map[string]string{
+					"X-Amz-Copy-Source": fmt.Sprintf("%s/%s", bucket, key),
+					test.header:         value,
+				})
+			if err != nil {
+				return err
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return err
+			}
+
+			if format.parsed {
+				if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+					return fmt.Errorf("%s %s %q: %w", format.name, test.header, value, err)
+				}
+				continue
+			}
+
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("%s %s %q: expected the date to be ignored, instead got %v: %s",
+					format.name, test.header, value, resp.StatusCode, body)
+			}
+		}
+	}
+
+	return nil
+}
+
+// uploadPartsWithData creates a multipart upload of key and uploads a part
+// of random data for each of sizes. It returns the upload ID, the uploaded
+// parts and their data.
+func uploadPartsWithData(client *s3.Client, bucket, key string, sizes []int64, opts ...mpOpt) (string, []types.Part, [][]byte, error) {
+	cfg := new(mpCfg)
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
+	mp, err := createMp(client, bucket, key, opts...)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	uploadId := *mp.UploadId
+
+	var partHasher hash.Hash
+	if cfg.checksumAlgorithm != "" {
+		partHasher, err = NewHasher(cfg.checksumAlgorithm)
+		if err != nil {
+			return uploadId, nil, nil, err
+		}
+	}
+
+	parts := make([]types.Part, 0, len(sizes))
+	data := make([][]byte, 0, len(sizes))
+	for i, size := range sizes {
+		body := make([]byte, size)
+		rand.Read(body)
+
+		partNumber := int32(i + 1)
+		input := &s3.UploadPartInput{
+			Bucket:            &bucket,
+			Key:               &key,
+			UploadId:          &uploadId,
+			PartNumber:        &partNumber,
+			Body:              bytes.NewReader(body),
+			ChecksumAlgorithm: cfg.checksumAlgorithm,
+		}
+		if partHasher != nil {
+			partHasher.Reset()
+			partHasher.Write(body)
+			checksum := base64.StdEncoding.EncodeToString(partHasher.Sum(nil))
+			setUploadPartChecksum(input, cfg.checksumAlgorithm, &checksum)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := client.UploadPart(ctx, input)
+		cancel()
+		if err != nil {
+			return uploadId, nil, nil, err
+		}
+
+		part := types.Part{
+			ETag:       out.ETag,
+			PartNumber: &partNumber,
+			Size:       &size,
+		}
+		setPartChecksum(&part, cfg.checksumAlgorithm, getUploadPartChecksum(out, cfg.checksumAlgorithm))
+
+		parts = append(parts, part)
+		data = append(data, body)
+	}
+
+	return uploadId, parts, data, nil
+}
+
+// completeMp completes the multipart upload with the given parts
+func completeMp(client *s3.Client, bucket, key, uploadId string, parts []types.Part) (*s3.CompleteMultipartUploadOutput, error) {
+	completed := make([]types.CompletedPart, 0, len(parts))
+	for _, part := range parts {
+		completed = append(completed, completedPartFromPart(part))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   &bucket,
+		Key:      &key,
+		UploadId: &uploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: completed,
+		},
+	})
+}
+
+// getPart sends a GetPart request and reads the part it returns
+func getPart(client *s3.Client, input *s3.GetPartInput, optFns ...func(*s3.Options)) (*s3.GetPartOutput, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	out, err := client.GetPart(ctx, input, optFns...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer out.Body.Close()
+
+	body, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the part: %w", err)
+	}
+
+	return out, body, nil
+}
+
+// checkPart checks that a GetPart response is the whole uploaded part: its
+// data, its ETag and the status of its upload
+func checkPart(out *s3.GetPartOutput, body []byte, part types.Part, data []byte, status types.MultipartUploadStatus) error {
+	if !isSameData(body, data) {
+		return fmt.Errorf("part %v: the data differs from what was uploaded: got %v bytes, expected %v", getInt32(part.PartNumber), len(body), len(data))
+	}
+	if getString(out.ETag) != getString(part.ETag) {
+		return fmt.Errorf("part %v: expected the ETag to be %v, instead got %v", getInt32(part.PartNumber), getString(part.ETag), getString(out.ETag))
+	}
+	if out.MultipartUploadStatus != status {
+		return fmt.Errorf("part %v: expected the upload status to be %v, instead got %v", getInt32(part.PartNumber), status, out.MultipartUploadStatus)
+	}
+	if out.ContentLength == nil || *out.ContentLength != int64(len(data)) {
+		return fmt.Errorf("part %v: expected the content length to be %v, instead got %v", getInt32(part.PartNumber), len(data), out.ContentLength)
+	}
+	if out.ContentRange != nil {
+		return fmt.Errorf("part %v: expected no content range, instead got %v", getInt32(part.PartNumber), *out.ContentRange)
+	}
+	if getString(out.AcceptRanges) != "bytes" {
+		return fmt.Errorf("part %v: expected accept ranges to be bytes, instead got %q", getInt32(part.PartNumber), getString(out.AcceptRanges))
+	}
+	if out.StorageClass != types.StorageClassStandard {
+		return fmt.Errorf("part %v: expected the storage class to be %v, instead got %v", getInt32(part.PartNumber), types.StorageClassStandard, out.StorageClass)
+	}
+
+	return nil
+}
+
+// ifMatchTimeResult is what S3 makes of an x-amz-if-match-*-time date.
+type ifMatchTimeResult int
+
+const (
+	// ifMatchTimeExact parses to the instant written.
+	ifMatchTimeExact ifMatchTimeResult = iota
+	// ifMatchTimeYearAsWritten parses with its two-digit year read as
+	// written, so the date never matches and its precondition fails.
+	ifMatchTimeYearAsWritten
+	// ifMatchTimeInvalid fails the request with Invalid Date.
+	ifMatchTimeInvalid
+)
+
+// ifMatchTimeFormat writes an x-amz-if-match-*-time date in one format.
+type ifMatchTimeFormat struct {
+	name   string
+	format func(time.Time) string
+	result ifMatchTimeResult
+}
+
+// ifMatchTimeDateFormats are x-amz-if-match-last-modified-time and
+// x-amz-if-match-initiated-time date formats, as S3 reads them: RFC 2822
+// dates with names in any case, RFC 822 zones and comments, full day and
+// month names with a GMT or Z zone, RFC 850 and asctime dates.
+var ifMatchTimeDateFormats = []ifMatchTimeFormat{
+	{"IMF-fixdate", func(t time.Time) string { return t.UTC().Format(http.TimeFormat) }, ifMatchTimeExact},
+	{"RFC 850", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"asctime", func(t time.Time) string { return t.UTC().Format(time.ANSIC) }, ifMatchTimeExact},
+	{"IMF-fixdate lowercase", func(t time.Time) string { return strings.ToLower(t.UTC().Format(http.TimeFormat)) }, ifMatchTimeExact},
+	{"IMF-fixdate numeric offset", func(t time.Time) string { return t.In(time.FixedZone("", 3600)).Format(time.RFC1123Z) }, ifMatchTimeExact},
+	{"IMF-fixdate PST zone", func(t time.Time) string {
+		return t.In(time.FixedZone("PST", -8*3600)).Format("Mon, 02 Jan 2006 15:04:05 MST")
+	}, ifMatchTimeExact},
+	{"IMF-fixdate lowercase EDT zone", func(t time.Time) string {
+		return strings.ToLower(t.In(time.FixedZone("EDT", -4*3600)).Format("Mon, 02 Jan 2006 15:04:05 MST"))
+	}, ifMatchTimeExact},
+	{"IMF-fixdate two-digit year", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate no weekday", func(t time.Time) string { return t.UTC().Format("02 Jan 2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate full weekday", func(t time.Time) string { return t.UTC().Format("Monday, 02 Jan 2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate full month", func(t time.Time) string { return t.UTC().Format("Mon, 02 January 2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"IMF-fixdate comment", func(t time.Time) string { return t.UTC().Format(http.TimeFormat) + " (comment)" }, ifMatchTimeExact},
+	{"IMF-fixdate repeated spaces", func(t time.Time) string { return t.UTC().Format("Mon,  02  Jan  2006  15:04:05  GMT") }, ifMatchTimeExact},
+	{"RFC 850 four-digit year", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 abbreviated weekday", func(t time.Time) string { return t.UTC().Format("Mon, 02-Jan-06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 one-digit day", func(t time.Time) string { return t.UTC().Format("Monday, 2-Jan-06 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 no comma", func(t time.Time) string { return t.UTC().Format("Monday 02-Jan-2006 15:04:05 GMT") }, ifMatchTimeExact},
+	{"RFC 850 Z zone", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-2006 15:04:05 Z") }, ifMatchTimeExact},
+	{"asctime lowercase", func(t time.Time) string { return strings.ToLower(t.UTC().Format(time.ANSIC)) }, ifMatchTimeExact},
+	{"asctime full names", func(t time.Time) string { return t.UTC().Format("Monday January _2 15:04:05 2006") }, ifMatchTimeExact},
+	{"IMF-fixdate full weekday two-digit year", func(t time.Time) string {
+		return t.UTC().Format("Monday, 02 Jan 06 15:04:05 GMT")
+	}, ifMatchTimeYearAsWritten},
+	{"RFC 850 Z zone two-digit year", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05 Z") }, ifMatchTimeYearAsWritten},
+	{"asctime two-digit year", func(t time.Time) string { return t.UTC().Format("Mon Jan _2 15:04:05 06") }, ifMatchTimeYearAsWritten},
+	{"IMF-fixdate UTC zone", func(t time.Time) string { return t.UTC().Format("Mon, 02 Jan 2006 15:04:05 UTC") }, ifMatchTimeInvalid},
+	{"IMF-fixdate wrong weekday", func(t time.Time) string {
+		return t.UTC().Add(24*time.Hour).Format("Mon") + t.UTC().Format(", 02 Jan 2006 15:04:05 GMT")
+	}, ifMatchTimeInvalid},
+	{"IMF-fixdate comment before the zone", func(t time.Time) string {
+		return t.UTC().Format("Mon, 02 Jan 2006 15:04:05") + " (comment) GMT"
+	}, ifMatchTimeInvalid},
+	{"IMF-fixdate full weekday PST zone", func(t time.Time) string {
+		return t.In(time.FixedZone("PST", -8*3600)).Format("Monday, 02 Jan 2006 15:04:05 MST")
+	}, ifMatchTimeInvalid},
+	{"RFC 850 PST zone", func(t time.Time) string {
+		return t.In(time.FixedZone("PST", -8*3600)).Format("Monday, 02-Jan-06 15:04:05 MST")
+	}, ifMatchTimeInvalid},
+	{"RFC 850 lowercase gmt", func(t time.Time) string { return t.UTC().Format("Monday, 02-Jan-06 15:04:05") + " gmt" }, ifMatchTimeInvalid},
+	{"RFC 3339", func(t time.Time) string { return t.UTC().Format(time.RFC3339) }, ifMatchTimeInvalid},
+	{"not a date", func(time.Time) string { return "not-a-date" }, ifMatchTimeInvalid},
+	{"empty", func(time.Time) string { return "" }, ifMatchTimeInvalid},
+}
+
+// sendGetPartRequest sends a signed GET of the object with the query string
+// and the headers as given, for the GetPart requests the SDK can't build
+func sendGetPartRequest(s *S3Conf, bucket, key, query string, headers map[string]string) (*http.Response, error) {
+	req, err := createSignedReq(http.MethodGet, s.endpoint,
+		fmt.Sprintf("%v/%v?%v", bucket, key, query), s.awsID, s.awsSecret,
+		"s3", s.awsRegion, "", nil, time.Now(), headers)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.httpClient.Do(req)
 }

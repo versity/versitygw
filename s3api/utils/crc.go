@@ -29,13 +29,7 @@
 
 package utils
 
-import (
-	"hash/crc64"
-)
-
 const crc64NVME = 0x9a6c_9329_ac4b_c9b5
-
-var crc64NVMETable = crc64.MakeTable(crc64NVME)
 
 func gf2MatrixTimes(mat []uint64, vec uint64) uint64 {
 	var sum uint64

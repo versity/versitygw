@@ -1501,6 +1501,191 @@ func TestVerifyAccess_NoActionsFailsClosed(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// TestVerifyActionsAccess covers a request that asks about several actions
+// without needing them all, the way GetPart does. Each action is settled on
+// its own, by the rules VerifyAccess applies to them together.
+func TestVerifyActionsAccess(t *testing.T) {
+	const resourceArn = "arn:aws:s3:::bucket/key.txt"
+	arn := acUser().Arn
+	get, version, incomplete := GetObjectAction, GetObjectVersionAction, GetIncompleteUploadAction
+	actions := []Action{get, version, incomplete}
+	implicit := func(action Action) error {
+		return s3err.GetImplicitDenyAccessErr(arn, string(action), resourceArn)
+	}
+	explicit := func(action Action, source string) error {
+		return s3err.GetExplicitDenyAccessErr(arn, string(action), resourceArn, source)
+	}
+
+	tests := []struct {
+		name          string
+		bucketAllow   []Action
+		bucketDeny    []Action
+		identity      map[Action]policyDecision
+		session       map[Action]policyDecision
+		want          map[Action]error
+		skipsIdentity bool
+	}{
+		{
+			name:        "every action allowed",
+			bucketAllow: actions,
+			want:        map[Action]error{},
+		},
+		{
+			name:        "no action allowed",
+			bucketAllow: []Action{PutObjectAction},
+			want:        map[Action]error{get: implicit(get), version: implicit(version), incomplete: implicit(incomplete)},
+		},
+		{
+			name:        "one action allowed by the bucket policy",
+			bucketAllow: []Action{get},
+			want:        map[Action]error{version: implicit(version), incomplete: implicit(incomplete)},
+		},
+		{
+			name:        "actions split between the two policies",
+			bucketAllow: []Action{get},
+			identity:    map[Action]policyDecision{incomplete: policyDecisionAllow},
+			want:        map[Action]error{version: implicit(version)},
+		},
+		{
+			name:        "bucket deny on one action leaves the others",
+			bucketAllow: []Action{get, version},
+			bucketDeny:  []Action{incomplete},
+			identity:    map[Action]policyDecision{incomplete: policyDecisionAllow},
+			want:        map[Action]error{incomplete: explicit(incomplete, "a resource-based policy")},
+		},
+		{
+			name:        "identity deny on one action leaves the others",
+			bucketAllow: actions,
+			identity:    map[Action]policyDecision{version: policyDecisionDeny},
+			want:        map[Action]error{version: explicit(version, "an identity-based policy")},
+		},
+		{
+			name:        "session policy filters each action",
+			bucketAllow: actions,
+			session:     map[Action]policyDecision{get: policyDecisionAllow, incomplete: policyDecisionDeny},
+			want: map[Action]error{
+				version:    implicit(version),
+				incomplete: explicit(incomplete, "an identity-based policy"),
+			},
+		},
+		{
+			name:       "bucket deny on every action leaves nothing for the identity policy",
+			bucketDeny: actions,
+			identity:   map[Action]policyDecision{get: policyDecisionAllow},
+			want: map[Action]error{
+				get:        explicit(get, "a resource-based policy"),
+				version:    explicit(version, "a resource-based policy"),
+				incomplete: explicit(incomplete, "a resource-based policy"),
+			},
+			skipsIdentity: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			be := &countingPolicyBackend{policy: splitPolicy(tt.bucketAllow, tt.bucketDeny)}
+			pe := &actionPolicyEvaluator{identity: tt.identity, session: tt.session, principalArn: arn}
+
+			denials, err := VerifyActionsAccess(testFiberCtx(t), be, AccessOptions{
+				Acc:     acUser(),
+				Bucket:  "bucket",
+				Object:  "key.txt",
+				Actions: actions,
+				Iam:     pe,
+			})
+
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, denials)
+			assert.Equal(t, 1, be.calls, "the bucket policy is read once for all the actions")
+			if tt.skipsIdentity {
+				assert.Empty(t, pe.calls)
+			} else if assert.Len(t, pe.calls, 1, "every action is evaluated in one round trip") {
+				assert.Equal(t, actions, pe.calls[0].actions)
+			}
+		})
+	}
+}
+
+// TestVerifyActionsAccess_NoPolicyEvaluator is the same split for the IAM
+// backends with no identity policies, which keep their generic message.
+func TestVerifyActionsAccess_NoPolicyEvaluator(t *testing.T) {
+	accessDenied := s3err.GetAPIError(s3err.ErrAccessDenied)
+	be := &countingPolicyBackend{policy: splitPolicy([]Action{GetObjectAction}, []Action{GetIncompleteUploadAction})}
+
+	denials, err := VerifyActionsAccess(testFiberCtx(t), be, AccessOptions{
+		Acc:     acUser(),
+		Bucket:  "bucket",
+		Object:  "key.txt",
+		Actions: []Action{GetObjectAction, GetObjectVersionAction, GetIncompleteUploadAction},
+		Iam:     NewIAMServiceSingle(Account{}),
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, map[Action]error{
+		GetObjectVersionAction:    accessDenied,
+		GetIncompleteUploadAction: s3err.GetExplicitDenyAccessErr(acUser().Arn, string(GetIncompleteUploadAction), "arn:aws:s3:::bucket/key.txt", "a resource-based policy"),
+	}, denials)
+	assert.Equal(t, 1, be.calls)
+}
+
+// TestVerifyActionsAccess_Bypass pins who isn't evaluated at all: root,
+// admin and a request the public-access check already let through.
+func TestVerifyActionsAccess_Bypass(t *testing.T) {
+	tests := []struct {
+		name string
+		opts AccessOptions
+	}{
+		{name: "root", opts: AccessOptions{IsRoot: true, Acc: Account{Access: "root", Role: RoleAdmin}}},
+		{name: "admin", opts: AccessOptions{Acc: Account{Access: "admin", Role: RoleAdmin}}},
+		{name: "public request", opts: AccessOptions{IsPublicRequest: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			be := &countingPolicyBackend{policy: splitPolicy(nil, []Action{GetObjectAction})}
+			pe := &actionPolicyEvaluator{}
+			tt.opts.Bucket = "bucket"
+			tt.opts.Object = "key.txt"
+			tt.opts.Actions = []Action{GetObjectAction, GetIncompleteUploadAction}
+			tt.opts.Iam = pe
+
+			denials, err := VerifyActionsAccess(testFiberCtx(t), be, tt.opts)
+
+			assert.NoError(t, err)
+			assert.Empty(t, denials)
+			assert.Zero(t, be.calls)
+			assert.Empty(t, pe.calls)
+		})
+	}
+}
+
+// TestVerifyActionsAccess_NoActionsFailsClosed pins that asking about no
+// action is an error, not an empty set of denials.
+func TestVerifyActionsAccess_NoActionsFailsClosed(t *testing.T) {
+	be := &countingPolicyBackend{policy: splitPolicy([]Action{GetObjectAction}, nil)}
+
+	_, err := VerifyActionsAccess(testFiberCtx(t), be, AccessOptions{
+		Acc:    acUser(),
+		Bucket: "bucket",
+		Object: "key.txt",
+		Iam:    &actionPolicyEvaluator{},
+	})
+
+	assert.Error(t, err)
+}
+
+// countingPolicyBackend serves one bucket policy and counts how often it
+// is read.
+type countingPolicyBackend struct {
+	backend.BackendUnsupported
+	policy string
+	calls  int
+}
+
+func (b *countingPolicyBackend) GetBucketPolicy(_ context.Context, _ string) ([]byte, error) {
+	b.calls++
+	return []byte(b.policy), nil
+}
+
 // TestVerifyAccess_BucketPolicyAndACL pins how a bucket's policy and ACL
 // combine for a backend with no identity-policy layer: an explicit policy
 // Deny wins, and otherwise each action is allowed by either the policy or

@@ -133,17 +133,16 @@ func (az *Azure) serverSideCopyObject(
 		opts.Metadata = parseMetadata(meta)
 	} else {
 		// MetadataDirective COPY: StartCopyFromURL would otherwise copy the
-		// source blob's metadata verbatim, including the internal website-redirect
-		// key. Set the metadata explicitly so that key is dropped from the
-		// destination, matching the download+reupload fallback.
+		// source blob's metadata verbatim, including internal keys such as
+		// the website redirect and the multipart metadata. Set the metadata
+		// explicitly so those keys are dropped from the destination, matching
+		// the download+reupload fallback.
 		if srcProps == nil {
 			return s3response.CopyObjectOutput{}, fmt.Errorf(
 				"%w: source properties required to filter metadata", errServerSideCopyFallback)
 		}
 		if meta := parseAzMetadata(srcProps.Metadata); meta != nil {
-			delete(meta, string(keyWebsiteRedirect))
-			delete(meta, string(keyObjRetention))
-			delete(meta, string(keyObjLegalHold))
+			deleteUncopiedMetadata(meta)
 			opts.Metadata = parseMetadata(meta)
 			clearMetadata = len(meta) == 0
 		}
@@ -310,4 +309,16 @@ func (az *Azure) applyCopyObjectLock(ctx context.Context, bucket, key string, in
 	}
 
 	return nil
+}
+
+// deleteUncopiedMetadata removes from the metadata of a copy's source the
+// keys the copy doesn't take with the COPY metadata directive: the website
+// redirect and the Object Lock settings, which are the source's own, and the
+// parts of the multipart upload the source was completed from, as a copy is
+// an object of a single part that no upload wrote.
+func deleteUncopiedMetadata(meta map[string]string) {
+	delete(meta, string(keyWebsiteRedirect))
+	delete(meta, string(keyObjRetention))
+	delete(meta, string(keyObjLegalHold))
+	delete(meta, string(keyMpMetadata))
 }

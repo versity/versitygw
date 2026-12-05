@@ -17,6 +17,8 @@ package auth
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 type Action string
@@ -37,6 +39,7 @@ const (
 	PutObjectAction                          Action = "s3:PutObject"
 	GetObjectAction                          Action = "s3:GetObject"
 	GetObjectVersionAction                   Action = "s3:GetObjectVersion"
+	GetIncompleteUploadAction                Action = "s3:GetIncompleteUpload"
 	DeleteObjectAction                       Action = "s3:DeleteObject"
 	DeleteObjectVersionAction                Action = "s3:DeleteObjectVersion"
 	GetObjectAclAction                       Action = "s3:GetObjectAcl"
@@ -122,6 +125,7 @@ var supportedActionList = map[Action]struct{}{
 	PutObjectAction:                          {},
 	GetObjectAction:                          {},
 	GetObjectVersionAction:                   {},
+	GetIncompleteUploadAction:                {},
 	DeleteObjectAction:                       {},
 	DeleteObjectVersionAction:                {},
 	GetObjectAclAction:                       {},
@@ -192,6 +196,7 @@ var supportedObjectActionList = map[Action]struct{}{
 	PutObjectAction:                  {},
 	GetObjectAction:                  {},
 	GetObjectVersionAction:           {},
+	GetIncompleteUploadAction:        {},
 	DeleteObjectAction:               {},
 	DeleteObjectVersionAction:        {},
 	GetObjectAclAction:               {},
@@ -374,4 +379,18 @@ func ObjectAttributesActions(versionId string) []Action {
 		return []Action{GetObjectVersionAttributesAction, GetObjectVersionAction}
 	}
 	return []Action{GetObjectAttributesAction, GetObjectAction}
+}
+
+// GetPartActions returns the actions GetPart is authorized as: s3:GetObject,
+// or s3:GetObjectVersion when the upload has a version ID, and
+// s3:GetIncompleteUpload as well unless the upload is completed.
+func GetPartActions(status types.MultipartUploadStatus, versionId string) []Action {
+	read := GetObjectAction
+	if versionId != "" && versionId != "null" {
+		read = GetObjectVersionAction
+	}
+	if status == types.MultipartUploadStatusCompleted {
+		return []Action{read}
+	}
+	return []Action{read, GetIncompleteUploadAction}
 }

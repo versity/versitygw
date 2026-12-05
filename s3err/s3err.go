@@ -107,6 +107,9 @@ const (
 	ErrNoSuchBucket
 	ErrNoSuchKey
 	ErrNoSuchUpload
+	ErrNoSuchPartUpload
+	ErrNoSuchPart
+	ErrGetPartNonConsecutiveParts
 	ErrInvalidBucketName
 	ErrInvalidDigest
 	ErrBadDigest
@@ -131,6 +134,7 @@ const (
 	ErrMalformedXML
 	ErrMalformedCredentialDate
 	ErrExpiredPresignRequest
+	ErrPresignRequestNotYetValid
 	ErrSignatureDoesNotMatch
 	ErrContentSHA256Mismatch
 	ErrInvalidSHA256PayloadUsage
@@ -144,6 +148,8 @@ const (
 	ErrGetUploadsWithKey
 	ErrVersionsWithKey
 	ErrCopySourceDeleteMarker
+	ErrInvalidDate
+	ErrInvalidSize
 	ErrInvalidRequest
 	ErrAuthNotSetup
 	ErrNotImplemented
@@ -195,6 +201,7 @@ const (
 	ErrInvalidRedirectLocation
 	ErrBothReplaceKeyAndPrefix
 	ErrMaxMessageLengthExceeded
+	ErrRequestBodyTooLarge
 	ErrNotModified
 	ErrInvalidLocationConstraint
 	ErrMalformedTrailer
@@ -216,6 +223,7 @@ const (
 	ErrNoSpaceLeftOnDevice
 	ErrReservedObjectKey
 	ErrExcludedObjectKey
+	ErrOutsideSymlinkObjectKey
 
 	// Admin api errors
 	ErrAdminAccessDenied
@@ -323,6 +331,21 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "The specified multipart upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.",
 		HTTPStatusCode: http.StatusNotFound,
 	},
+	ErrNoSuchPartUpload: {
+		Code:           "NoSuchUpload",
+		Description:    "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or deleted.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPart: {
+		Code:           "NoSuchPart",
+		Description:    "The specified part does not exist.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrGetPartNonConsecutiveParts: {
+		Code:           "UnsupportedOperation",
+		Description:    "GetPart is not supported for this object because its multipart upload was completed with non-consecutive part numbers. Use GetObject instead.",
+		HTTPStatusCode: http.StatusMethodNotAllowed,
+	},
 	ErrInternalError: {
 		Code:           "InternalError",
 		Description:    "We encountered an internal error, please try again.",
@@ -420,7 +443,12 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	},
 	ErrExpiredPresignRequest: {
 		Code:           "AccessDenied",
-		Description:    "Request has expired.",
+		Description:    "Request has expired",
+		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrPresignRequestNotYetValid: {
+		Code:           "AccessDenied",
+		Description:    "Request is not yet valid",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrInvalidAccessKeyID: {
@@ -486,6 +514,16 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrCopySourceDeleteMarker: {
 		Code:           "InvalidRequest",
 		Description:    "The source of a copy request may not specifically refer to a delete marker by version id.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidDate: {
+		Code:           "InvalidRequest",
+		Description:    "Invalid Date",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidSize: {
+		Code:           "InvalidRequest",
+		Description:    "Invalid Size",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrInvalidRequest: {
@@ -743,6 +781,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Your request was too big.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
+	ErrRequestBodyTooLarge: {
+		Code:           "RequestBodyTooLarge",
+		Description:    "The request body was too large.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrNotModified: {
 		Code:           "NotModified",
 		Description:    "Not Modified",
@@ -840,6 +883,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Object keys in a directory excluded from object listings are reserved.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
+	ErrOutsideSymlinkObjectKey: {
+		Code:           "AccessDenied",
+		Description:    "The object key resolves through a symbolic link that leads outside of the bucket.",
+		HTTPStatusCode: http.StatusForbidden,
+	},
 
 	// Admin api errors
 	ErrAdminAccessDenied: {
@@ -934,6 +982,15 @@ func GetInvalidChecksumHeaderErr(header string) APIError {
 	return APIError{
 		Code:           "InvalidRequest",
 		Description:    fmt.Sprintf("Value for %v header is invalid.", header),
+		HTTPStatusCode: http.StatusBadRequest,
+	}
+}
+
+// Returns the error for a request missing a required query parameter
+func GetMissingQueryParamErr(param string) APIError {
+	return APIError{
+		Code:           "InvalidRequest",
+		Description:    fmt.Sprintf("Missing required query parameter for this request: %v.", param),
 		HTTPStatusCode: http.StatusBadRequest,
 	}
 }
@@ -1148,7 +1205,9 @@ const (
 	ResourceTypeService      ResourceType = "SERVICE"
 	ResourceTypeBucketPolicy ResourceType = "BUCKETPOLICY"
 	ResourceTypeUpload       ResourceType = "UPLOAD"
+	ResourceTypePart         ResourceType = "PART"
 	ResourceTypeTorrent      ResourceType = "TORRENT"
+	ResourceTypeDeleteMarker ResourceType = "DeleteMarker"
 )
 
 func ObjectDeleteError(key, versionId *string, err error) types.Error {

@@ -29,7 +29,9 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +41,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
+	"github.com/pkg/xattr"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -106,6 +109,44 @@ func TrimEtag(etag *string) *string {
 var (
 	errNotModified = s3err.GetAPIError(s3err.ErrNotModified)
 )
+
+// IsValidRange reports whether rng is a single byte range: bytes=first-last,
+// bytes=first- or bytes=-suffix
+func IsValidRange(rng string) bool {
+	spec, ok := strings.CutPrefix(rng, "bytes=")
+	if !ok {
+		return false
+	}
+	first, last, ok := strings.Cut(spec, "-")
+	if !ok || first == "" && last == "" {
+		return false
+	}
+
+	var start, end int64
+	var err error
+	if first != "" {
+		start, err = parseRangeOffset(first)
+		if err != nil {
+			return false
+		}
+	}
+	if last != "" {
+		end, err = parseRangeOffset(last)
+		if err != nil {
+			return false
+		}
+	}
+
+	return first == "" || last == "" || start <= end
+}
+
+// parseRangeOffset parses an offset of a byte range, which is digits only
+func parseRangeOffset(s string) (int64, error) {
+	if strings.TrimLeft(s, "0123456789") != "" {
+		return 0, strconv.ErrSyntax
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
 
 // ParseObjectRange parses input range header and returns startoffset, length, isValid
 // and error. If no endoffset specified, then length is set to the object size
@@ -485,10 +526,18 @@ func md5String(data []byte) string {
 // upload completes. It records the uploadId and the cumulative byte offsets
 // of each part: parts[i] = sum of sizes of parts 1..i+1. This allows O(1)
 // total size lookup (parts[last]) and O(1) part-start/size derivation for
-// GetObject/HeadObject part-number requests.
+// GetObject/HeadObject part-number requests. Consecutive is set when the
+// upload was completed with the part numbers 1..len(parts), the only ones
+// the offsets alone can be matched with. It's false for an upload completed
+// with other part numbers, and for metadata stored before it was recorded,
+// whose part numbers are unknown. ETags holds the ETag each part was
+// uploaded with, for GetPart: it's optional, and left out where the metadata
+// is stored with a size limit it wouldn't fit in.
 type MpUploadMetadata struct {
-	UploadID string  `json:"uploadId"`
-	Parts    []int64 `json:"parts"`
+	UploadID    string   `json:"uploadId"`
+	Parts       []int64  `json:"parts"`
+	Consecutive bool     `json:"consecutive,omitempty"`
+	ETags       []string `json:"etags,omitempty"`
 }
 
 // MarshalMpUploadMetadata returns a compressed representation of multipart
@@ -627,8 +676,9 @@ func (f *FileSectionReadCloser) Close() error {
 	return f.F.Close()
 }
 
-// MoveFile moves a file from source to destination.
-func MoveFile(source, destination string, perm os.FileMode) error {
+// MoveFile moves a file from source to destination. When the move has to fall
+// back to a copy, fsync makes the copy durable before the source is removed.
+func MoveFile(source, destination string, perm os.FileMode, fsync bool) error {
 	// We use Rename as the atomic operation for object puts. The upload is
 	// written to a temp file to not conflict with any other simultaneous
 	// uploads. The final operation is to move the temp file into place for
@@ -640,9 +690,11 @@ func MoveFile(source, destination string, perm os.FileMode) error {
 	}
 
 	// Rename can fail if the source and destination are not on the same
-	// filesystem. The fallback is to copy the file and then remove the source.
-	// We need to be careful that the desination does not exist before copying
-	// to prevent any other simultaneous writes to the file.
+	// filesystem. The fallback is to copy the file next to the destination
+	// under a hidden temporary name, with its attributes, and then rename the
+	// copy into place. The destination therefore never appears without the
+	// attributes (such as Object Lock) that the staged file carries, and
+	// simultaneous writers cannot interleave.
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return fmt.Errorf("open source: %w", err)
@@ -650,31 +702,91 @@ func MoveFile(source, destination string, perm os.FileMode) error {
 	defer sourceFile.Close()
 
 	var destFile *os.File
-	for {
-		destFile, err = os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	var tmpName string
+	for retries := 1; ; retries++ {
+		tmpName = filepath.Join(filepath.Dir(destination),
+			fmt.Sprintf(".%s.sgwtmp.%d", filepath.Base(destination), time.Now().UnixNano()))
+		destFile, err = os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if errors.Is(err, fs.ErrExist) && retries < 10 {
+			continue
+		}
 		if err != nil {
-			if errors.Is(err, fs.ErrExist) {
-				if removeErr := os.Remove(destination); removeErr != nil {
-					return fmt.Errorf("remove existing destination: %w", removeErr)
-				}
-				continue
-			}
-			return fmt.Errorf("create destination: %w", err)
+			return fmt.Errorf("create temporary destination: %w", err)
 		}
 		break
 	}
-	defer destFile.Close()
+	published := false
+	defer func() {
+		destFile.Close()
+		if !published {
+			os.Remove(tmpName)
+		}
+	}()
 
 	_, err = io.Copy(destFile, sourceFile)
 	if err != nil {
 		return fmt.Errorf("copy data: %w", err)
 	}
 
+	// The staged file carries the object's attributes (etag, checksums, tags,
+	// Object Lock), which rename keeps and a copy does not.
+	err = copyUserXattrs(sourceFile, destFile)
+	if err != nil {
+		return fmt.Errorf("copy attributes: %w", err)
+	}
+
+	if fsync {
+		// Make the copy durable before the only other copy is removed.
+		err = destFile.Sync()
+		if err != nil {
+			return fmt.Errorf("sync destination: %w", err)
+		}
+	}
+
+	// Close before publishing: on NFS a failed write-back can surface only at
+	// close(), and the copy must not go live with missing data.
+	err = destFile.Close()
+	if err != nil {
+		return fmt.Errorf("close temporary destination: %w", err)
+	}
+
+	err = os.Rename(tmpName, destination)
+	if err != nil {
+		return fmt.Errorf("publish destination: %w", err)
+	}
+	published = true
+
 	err = os.Remove(source)
 	if err != nil {
 		return fmt.Errorf("remove source: %w", err)
 	}
 
+	return nil
+}
+
+// copyUserXattrs copies the user extended attributes of src onto dst. A
+// filesystem without xattr support has none to copy.
+func copyUserXattrs(src, dst *os.File) error {
+	attrs, err := xattr.FList(src)
+	if err != nil {
+		if errors.Is(err, syscall.ENOTSUP) {
+			return nil
+		}
+		return fmt.Errorf("list: %w", err)
+	}
+	for _, attr := range attrs {
+		// the gateway's own attributes; FreeBSD lists the user namespace unprefixed
+		if runtime.GOOS != "freebsd" && !strings.HasPrefix(attr, "user.") {
+			continue
+		}
+		value, err := xattr.FGet(src, attr)
+		if err != nil {
+			return fmt.Errorf("get %q: %w", attr, err)
+		}
+		if err := xattr.FSet(dst, attr, value); err != nil {
+			return fmt.Errorf("set %q: %w", attr, err)
+		}
+	}
 	return nil
 }
 

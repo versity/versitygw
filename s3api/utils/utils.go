@@ -1015,6 +1015,62 @@ func ValidateVersionId(ctx fiber.Ctx) error {
 	return nil
 }
 
+// getPartUnsupportedHeaders are the request headers GetPart rejects: it
+// takes no preconditions and no encryption parameters
+var getPartUnsupportedHeaders = []string{
+	"if-match",
+	"if-modified-since",
+	"if-none-match",
+	"if-unmodified-since",
+	"if-range",
+	"x-amz-server-side-encryption",
+	"x-amz-server-side-encryption-aws-kms-key-id",
+	"x-amz-server-side-encryption-bucket-key-enabled",
+	"x-amz-server-side-encryption-context",
+	"x-amz-server-side-encryption-customer-algorithm",
+	"x-amz-server-side-encryption-customer-key",
+	"x-amz-server-side-encryption-customer-key-md5",
+	"x-amz-copy-source",
+}
+
+// getPartUnsupportedQueryParams are the query parameters GetPart rejects: a
+// part is addressed by its upload, and its response headers can't be
+// overridden
+var getPartUnsupportedQueryParams = []string{
+	"response-cache-control",
+	"response-content-disposition",
+	"response-content-encoding",
+	"response-content-language",
+	"response-content-type",
+	"response-expires",
+	"versionId",
+}
+
+// ValidateGetPartParams rejects the request headers and the query
+// parameters GetPart doesn't take, sent with an empty value too. A header is
+// reported before a query parameter.
+func ValidateGetPartParams(ctx fiber.Ctx) error {
+	for _, header := range getPartUnsupportedHeaders {
+		// fasthttp may hold an empty value as a nil slice, so whether the
+		// header is sent is told by the values sent with its name
+		values := ctx.Request().Header.PeekAll(header)
+		if len(values) != 0 {
+			debuglogger.Logf("unsupported request header: %v", header)
+			return s3err.GetUnsupportedHeaderErr(header, string(values[0]))
+		}
+	}
+
+	queryArgs := ctx.Request().URI().QueryArgs()
+	for _, param := range getPartUnsupportedQueryParams {
+		if queryArgs.Has(param) {
+			debuglogger.Logf("unsupported query parameter: %v", param)
+			return s3err.GetUnsupportedQueryParamErr(param, ctx.Query(param))
+		}
+	}
+
+	return nil
+}
+
 // ApplyOverride returns the override value if it exists and status is 200, otherwise returns original
 func ApplyOverride(original, override *string) *string {
 	if override != nil {

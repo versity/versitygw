@@ -525,13 +525,13 @@ func TestSidecarDeleteDirObjectRacingPutFileObjectPreservesMetadata(t *testing.T
 			}
 
 			hook := &lockSlotVerifyMeta{
-				MetadataStorer: p.meta,
+				MetadataStorer: p.meta.Unwrap(),
 				t:              t,
 				slot:           slot,
 				deleteObj:      dirKey,
 				putObj:         fileKey,
 			}
-			p.meta = hook
+			p.meta = partETagsMeta{hook}
 
 			if _, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
 				Bucket: &bucket,
@@ -774,14 +774,14 @@ func TestConditionalDeleteVsOverwriteAtomicityDeterministic(t *testing.T) {
 						releaseOnce.Do(func() { close(releasePut) })
 					}
 
-					p.meta = &etagSyncMeta{
-						MetadataStorer: p.meta,
+					p.meta = partETagsMeta{&etagSyncMeta{
+						MetadataStorer: p.meta.Unwrap(),
 						t:              t,
 						seedKey:        seedKey,
 						slot:           slot,
 						release:        release,
 						putDone:        putDone,
-					}
+					}}
 
 					var putOut s3response.PutObjectOutput
 					var putErr error
@@ -994,6 +994,71 @@ func TestConditionalDeleteVsOverwriteRace(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestDeleteObjectVersionedDeleteMarkerDoesNotDeadlock(t *testing.T) {
+	for mode, mkMeta := range metaModes(t) {
+		t.Run(mode, func(t *testing.T) {
+			p := newVersionedTestPosix(t, mkMeta)
+			defer p.Shutdown()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			bucket := "ver-dm-bucket"
+			createTestBucket(t, p, bucket)
+			if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
+				t.Fatalf("enable versioning: %v", err)
+			}
+
+			t.Run("unconditional", func(t *testing.T) {
+				key := "unconditional-key"
+				if _, err := testPut(p, bucket, key, []byte("v1"), nil, nil); err != nil {
+					t.Fatalf("PutObject: %v", err)
+				}
+				out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket: aws.String(bucket),
+					Key:    aws.String(key),
+				})
+				if err != nil {
+					t.Fatalf("DeleteObject: %v", err)
+				}
+				if !aws.ToBool(out.DeleteMarker) || aws.ToString(out.VersionId) == "" {
+					t.Fatalf("DeleteObject = {DeleteMarker:%v VersionId:%q}, want delete marker with version ID",
+						aws.ToBool(out.DeleteMarker), aws.ToString(out.VersionId))
+				}
+			})
+
+			t.Run("conditional", func(t *testing.T) {
+				key := "conditional-key"
+				putOut, err := testPut(p, bucket, key, []byte("v1"), nil, nil)
+				if err != nil {
+					t.Fatalf("PutObject: %v", err)
+				}
+				_, err = p.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:  aws.String(bucket),
+					Key:     aws.String(key),
+					IfMatch: aws.String(`"wrong-etag"`),
+				})
+				if !isPreconditionFailed(err) {
+					t.Fatalf("DeleteObject with wrong If-Match = %v, want PreconditionFailed", err)
+				}
+
+				out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:  aws.String(bucket),
+					Key:     aws.String(key),
+					IfMatch: aws.String(putOut.ETag),
+				})
+				if err != nil {
+					t.Fatalf("DeleteObject with matching If-Match: %v", err)
+				}
+				if !aws.ToBool(out.DeleteMarker) || aws.ToString(out.VersionId) == "" {
+					t.Fatalf("DeleteObject = {DeleteMarker:%v VersionId:%q}, want delete marker with version ID",
+						aws.ToBool(out.DeleteMarker), aws.ToString(out.VersionId))
+				}
+			})
 		})
 	}
 }

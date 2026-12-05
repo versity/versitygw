@@ -64,6 +64,7 @@ type Backend interface {
 	ListParts(context.Context, *s3.ListPartsInput) (s3response.ListPartsResult, error)
 	UploadPart(context.Context, *s3.UploadPartInput) (*s3.UploadPartOutput, error)
 	UploadPartCopy(context.Context, *s3.UploadPartCopyInput) (s3response.CopyPartResult, error)
+	GetPart(context.Context, *s3.GetPartInput) (*s3.GetPartOutput, error)
 
 	// standard object operations
 	PutObject(context.Context, s3response.PutObjectInput) (s3response.PutObjectOutput, error)
@@ -207,6 +208,9 @@ func (BackendUnsupported) UploadPart(context.Context, *s3.UploadPartInput) (*s3.
 }
 func (BackendUnsupported) UploadPartCopy(context.Context, *s3.UploadPartCopyInput) (s3response.CopyPartResult, error) {
 	return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
+}
+func (BackendUnsupported) GetPart(context.Context, *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 
 func (BackendUnsupported) PutObject(context.Context, s3response.PutObjectInput) (s3response.PutObjectOutput, error) {

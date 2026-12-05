@@ -1977,6 +1977,71 @@ func TestParseEncodingType(t *testing.T) {
 	}
 }
 
+func TestValidateGetPartParams(t *testing.T) {
+	const part = "http://localhost/bucket/object?part&partNumber=1&uploadId=id"
+
+	t.Run("nothing unsupported", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("Range", "bytes=0-9")
+		headers.Set("X-Amz-Checksum-Mode", "ENABLED")
+		ctx := fiberCtxFromURL(t, http.MethodGet, part+"&response-foo=bar&max-parts=1", headers)
+		assert.NoError(t, ValidateGetPartParams(ctx))
+	})
+
+	for _, header := range []string{
+		"If-Match",
+		"If-Modified-Since",
+		"If-None-Match",
+		"If-Unmodified-Since",
+		"If-Range",
+		"X-Amz-Server-Side-Encryption",
+		"X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id",
+		"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled",
+		"X-Amz-Server-Side-Encryption-Context",
+		"X-Amz-Server-Side-Encryption-Customer-Algorithm",
+		"X-Amz-Server-Side-Encryption-Customer-Key",
+		"X-Amz-Server-Side-Encryption-Customer-Key-Md5",
+		"X-Amz-Copy-Source",
+	} {
+		// a header sent with an empty value is rejected too
+		for _, value := range []string{"value", ""} {
+			t.Run(header+": "+strconv.Quote(value), func(t *testing.T) {
+				headers := http.Header{}
+				headers.Set(header, value)
+				ctx := fiberCtxFromURL(t, http.MethodGet, part, headers)
+				// the error names the header in lower case
+				assert.Equal(t, s3err.GetUnsupportedHeaderErr(strings.ToLower(header), value), ValidateGetPartParams(ctx))
+			})
+		}
+	}
+
+	for _, param := range []struct {
+		name, query, value string
+	}{
+		{"versionId", "versionId=abc", "abc"},
+		{"versionId", "versionId=", ""},
+		{"versionId", "versionId", ""},
+		{"response-cache-control", "response-cache-control=no-cache", "no-cache"},
+		{"response-content-disposition", "response-content-disposition=attachment", "attachment"},
+		{"response-content-encoding", "response-content-encoding=gzip", "gzip"},
+		{"response-content-language", "response-content-language=en", "en"},
+		{"response-content-type", "response-content-type=text%2Fplain", "text/plain"},
+		{"response-expires", "response-expires=0", "0"},
+	} {
+		t.Run(param.query, func(t *testing.T) {
+			ctx := fiberCtxFromURL(t, http.MethodGet, part+"&"+param.query, http.Header{})
+			assert.Equal(t, s3err.GetUnsupportedQueryParamErr(param.name, param.value), ValidateGetPartParams(ctx))
+		})
+	}
+
+	t.Run("a header is reported before a query parameter", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("If-Match", "etag")
+		ctx := fiberCtxFromURL(t, http.MethodGet, part+"&versionId=abc", headers)
+		assert.Equal(t, s3err.GetUnsupportedHeaderErr("if-match", "etag"), ValidateGetPartParams(ctx))
+	})
+}
+
 func TestURLEncodeKeyName(t *testing.T) {
 	tests := []struct {
 		name, want string

@@ -55,11 +55,10 @@ const (
 	iso8601TimeFormatExtended = "Mon Jan _2 15:04:05 2006"
 	timefmt                   = "Mon, 02 Jan 2006 15:04:05 GMT"
 
-	maxXMLBodyLen                = 4 * 1024 * 1024
-	minPartNumber                = 1
-	maxPartNumber                = 10000
-	maxWebsiteConfigurationBytes = 131072
-	maxDeleteObjects             = 1000
+	maxXMLBodyLen    = 4 * 1024 * 1024
+	minPartNumber    = 1
+	maxPartNumber    = 10000
+	maxDeleteObjects = 1000
 
 	defaultRegion      = "us-east-1"
 	defaultContentType = "binary/octet-stream"
@@ -139,6 +138,16 @@ func (c S3ApiController) verifyAccess(ctx fiber.Ctx, opts auth.AccessOptions) er
 	opts.Readonly = c.readonly
 	opts.DisableACL = c.disableACL
 	return auth.VerifyAccess(ctx, c.be, opts)
+}
+
+// verifyActionsAccess wraps auth.VerifyActionsAccess, for a request that
+// can't tell which of its actions it needs before the backend is asked. The
+// returned denials are keyed by action.
+func (c S3ApiController) verifyActionsAccess(ctx fiber.Ctx, opts auth.AccessOptions) (map[auth.Action]error, error) {
+	opts.Iam = c.iam
+	opts.Readonly = c.readonly
+	opts.DisableACL = c.disableACL
+	return auth.VerifyActionsAccess(ctx, c.be, opts)
 }
 
 // verifyObjectsAccess wraps auth.VerifyObjectsAccess, for the one request
@@ -251,7 +260,7 @@ func WrapMiddleware(handler fiber.Handler, logger s3log.AuditLogger, mm metrics.
 				mm.Send(ctx, err, metrics.ActionUndetected, 0, 0)
 			}
 			if logger != nil {
-				logger.Log(ctx, err, ctx.BodyRaw(), s3log.LogMeta{
+				logger.Log(ctx, err, nil, s3log.LogMeta{
 					Action: metrics.ActionUndetected,
 				})
 			}

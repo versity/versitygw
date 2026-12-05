@@ -22,6 +22,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/versity/versitygw/backend"
@@ -165,7 +166,10 @@ func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (f
 		return nil, ctx.Err()
 	case <-slot:
 	}
-	releaseLocal := func() { slot <- struct{}{} }
+	var once sync.Once
+	releaseLocal := func() {
+		once.Do(func() { slot <- struct{}{} })
+	}
 	if err := ctx.Err(); err != nil {
 		releaseLocal()
 		return nil, err
@@ -192,9 +196,11 @@ func (p *Posix) lockObjectPublish(ctx context.Context, bucket, object string) (f
 	}
 
 	return func() {
-		// closing the file releases the advisory lock
-		f.Close()
-		releaseLocal()
+		once.Do(func() {
+			// closing the file releases the advisory lock
+			f.Close()
+			slot <- struct{}{}
+		})
 	}, nil
 }
 

@@ -124,6 +124,29 @@ func VerifyAccess(ctx fiber.Ctx, be backend.Backend, opts AccessOptions) error {
 	return errs[0]
 }
 
+// VerifyActionsAccess is VerifyAccess for a request that learns which of
+// opts.Actions it needs only later. Every action is authorized on its own in
+// a single evaluation, and the denials are returned by action: an action
+// that isn't in the result is allowed.
+func VerifyActionsAccess(ctx fiber.Ctx, be backend.Backend, opts AccessOptions) (map[Action]error, error) {
+	if err := verifyAccessGates(opts); err != nil || !authorizationApplies(opts) {
+		return nil, err
+	}
+
+	errs, err := accessErrors(ctx.RequestCtx(), be, opts, []string{opts.Object}, true, requestConditionContext(ctx, opts.Actions))
+	if err != nil {
+		return nil, err
+	}
+
+	denials := make(map[Action]error)
+	for j, action := range opts.Actions {
+		if errs[j] != nil {
+			denials[action] = errs[j]
+		}
+	}
+	return denials, nil
+}
+
 // VerifyObjectsAccess authorizes a multi-object delete — the parsed contents
 // of a DeleteObjects request body, passed straight through. It answers, for
 // every object independently, whether policy allows deleting it and whether
@@ -284,6 +307,20 @@ func authorizationApplies(opts AccessOptions) bool {
 // from the bucket policy and whose s3:PutObjectTagging comes from the
 // identity policy is therefore allowed, though neither source allows both.
 func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOptions, keys []string, condCtx map[string][]string) ([]error, error) {
+	return accessErrors(ctx, be, opts, keys, false, condCtx)
+}
+
+// accessUnit is what one result is given for: a key and a run of actions.
+type accessUnit struct {
+	key    int
+	lo, hi int
+}
+
+// accessErrors is the evaluation behind objectsAccessErrors. With perAction
+// a key isn't settled for all of its actions at once: every action gets a
+// result of its own, so the returned slice has len(opts.Actions) entries
+// per key.
+func accessErrors(ctx context.Context, be backend.Backend, opts AccessOptions, keys []string, perAction bool, condCtx map[string][]string) ([]error, error) {
 	if len(opts.Actions) == 0 {
 		// With every action decided on its own, no actions would leave
 		// nothing to deny. Fail closed rather than allow vacuously.
@@ -295,7 +332,18 @@ func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOpt
 		return nil, err
 	}
 
-	errs := make([]error, len(keys))
+	units := make([]accessUnit, 0, len(keys))
+	for i := range keys {
+		if !perAction {
+			units = append(units, accessUnit{key: i, lo: 0, hi: len(opts.Actions)})
+			continue
+		}
+		for j := range opts.Actions {
+			units = append(units, accessUnit{key: i, lo: j, hi: j + 1})
+		}
+	}
+
+	errs := make([]error, len(units))
 
 	// An explicit deny from the bucket policy wins outright, whatever the
 	// IAM backend is and whatever an identity policy would have said, so
@@ -304,9 +352,9 @@ func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOpt
 	// key says nothing about the next one, which still has to be evaluated
 	// on its own merits.
 	allDenied := true
-	for i, perAction := range resourceDecisions {
-		if j := slices.Index(perAction, policyDecisionDeny); j >= 0 {
-			errs[i] = s3err.GetExplicitDenyAccessErr(principalName(opts.Acc), string(opts.Actions[j]), objectPolicyArn(opts.Bucket, keys[i], be.NormalizeObjectKey), "a resource-based policy")
+	for n, u := range units {
+		if j := slices.Index(resourceDecisions[u.key][u.lo:u.hi], policyDecisionDeny); j >= 0 {
+			errs[n] = s3err.GetExplicitDenyAccessErr(principalName(opts.Acc), string(opts.Actions[u.lo+j]), objectPolicyArn(opts.Bucket, keys[u.key], be.NormalizeObjectKey), "a resource-based policy")
 			continue
 		}
 		allDenied = false
@@ -324,14 +372,14 @@ func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOpt
 		// No identity-policy layer exists for this backend at all: preserve
 		// today's exact behavior and generic message, unconditionally, for
 		// every internal/LDAP/Vault/IPA/S3-IAM deployment.
-		for i, perAction := range resourceDecisions {
-			if errs[i] != nil {
+		for n, u := range units {
+			if errs[n] != nil {
 				// Explicitly denied above — keep that specific message
 				// rather than flattening it to the generic one.
 				continue
 			}
-			if slices.ContainsFunc(perAction, func(d policyDecision) bool { return d != policyDecisionAllow }) {
-				errs[i] = s3err.GetAPIError(s3err.ErrAccessDenied)
+			if slices.ContainsFunc(resourceDecisions[u.key][u.lo:u.hi], func(d policyDecision) bool { return d != policyDecisionAllow }) {
+				errs[n] = s3err.GetAPIError(s3err.ErrAccessDenied)
 			}
 		}
 		return errs, nil
@@ -347,23 +395,23 @@ func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOpt
 		principal = principalName(opts.Acc)
 	}
 
-	for i := range keys {
-		if errs[i] != nil {
+	for n, u := range units {
+		if errs[n] != nil {
 			// Explicitly denied by the bucket policy. An explicit deny is
 			// final, so no identity-policy result can clear it, and the
 			// resource-based message is the one AWS reports for it.
 			continue
 		}
 
-		resourceArn := objectPolicyArn(opts.Bucket, keys[i], be.NormalizeObjectKey)
+		resourceArn := objectPolicyArn(opts.Bucket, keys[u.key], be.NormalizeObjectKey)
 
-		if j := slices.Index(identity.Decisions[i], policyDecisionDeny); j >= 0 {
-			errs[i] = s3err.GetExplicitDenyAccessErr(principal, string(opts.Actions[j]), resourceArn, "an identity-based policy")
+		if j := slices.Index(identity.Decisions[u.key][u.lo:u.hi], policyDecisionDeny); j >= 0 {
+			errs[n] = s3err.GetExplicitDenyAccessErr(principal, string(opts.Actions[u.lo+j]), resourceArn, "an identity-based policy")
 			continue
 		}
 		if identity.HasSessionPolicy {
-			if j := slices.Index(identity.SessionDecisions[i], policyDecisionDeny); j >= 0 {
-				errs[i] = s3err.GetExplicitDenyAccessErr(principal, string(opts.Actions[j]), resourceArn, "an identity-based policy")
+			if j := slices.Index(identity.SessionDecisions[u.key][u.lo:u.hi], policyDecisionDeny); j >= 0 {
+				errs[n] = s3err.GetExplicitDenyAccessErr(principal, string(opts.Actions[u.lo+j]), resourceArn, "an identity-based policy")
 				continue
 			}
 		}
@@ -372,9 +420,9 @@ func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOpt
 		// names, which matches AWS: a tagged PutObject missing both actions
 		// names s3:PutObject, and one missing only the tagging action names
 		// s3:PutObjectTagging.
-		for j, action := range opts.Actions {
-			granted := resourceDecisions[i][j] == policyDecisionAllow ||
-				identity.Decisions[i][j] == policyDecisionAllow
+		for j := u.lo; j < u.hi; j++ {
+			granted := resourceDecisions[u.key][j] == policyDecisionAllow ||
+				identity.Decisions[u.key][j] == policyDecisionAllow
 
 			// A session policy filters everything the session can do —
 			// including what the bucket policy granted it, not just what the
@@ -382,11 +430,11 @@ func objectsAccessErrors(ctx context.Context, be backend.Backend, opts AccessOpt
 			// all, a bucket policy granting it both s3:GetObject and
 			// s3:PutObject, and a session policy allowing only s3:GetObject
 			// yields a successful Get and a denied Put.
-			if identity.HasSessionPolicy && identity.SessionDecisions[i][j] != policyDecisionAllow {
+			if identity.HasSessionPolicy && identity.SessionDecisions[u.key][j] != policyDecisionAllow {
 				granted = false
 			}
 			if !granted {
-				errs[i] = s3err.GetImplicitDenyAccessErr(principal, string(action), resourceArn)
+				errs[n] = s3err.GetImplicitDenyAccessErr(principal, string(opts.Actions[j]), resourceArn)
 				break
 			}
 		}

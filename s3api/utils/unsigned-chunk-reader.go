@@ -25,14 +25,13 @@ import (
 	"errors"
 	"hash"
 	"hash/crc32"
-	"hash/crc64"
 	"io"
-	"math/bits"
 	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/cespare/xxhash/v2"
+	"github.com/minio/crc64nvme"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3err"
 	"github.com/zeebo/xxh3"
@@ -514,8 +513,7 @@ func getHasher(ct checksumType) (hash.Hash, error) {
 	case checksumTypeCrc32c:
 		return crc32.New(crc32.MakeTable(crc32.Castagnoli)), nil
 	case checksumTypeCrc64nvme:
-		table := crc64.MakeTable(bits.Reverse64(0xad93d23594c93659))
-		return crc64.New(table), nil
+		return crc64nvme.New(), nil
 	case checksumTypeSha1:
 		return sha1.New(), nil
 	case checksumTypeSha256:

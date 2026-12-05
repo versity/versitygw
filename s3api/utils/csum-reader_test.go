@@ -21,6 +21,8 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
+	"fmt"
 	"hash"
 	"hash/crc32"
 	"hash/crc64"
@@ -215,5 +217,56 @@ func TestNewCompositeChecksumReader_NewChecksumAlgorithms(t *testing.T) {
 
 			assert.Equal(t, expected, composite.Sum())
 		})
+	}
+}
+
+// TestCRC64NVMEMatchesTable checks the accelerated CRC64NVME against the
+// table-driven one at the library's thresholds: 64 bytes (slicing-by-8),
+// 128 (the vector path) and about 1 KiB (AVX-512). Each size is hashed in one
+// Write, and in three: one byte, so the rest starts unaligned, then the bulk,
+// then a short tail.
+func TestCRC64NVMEMatchesTable(t *testing.T) {
+	data := make([]byte, 1<<20+13)
+	for i := range data {
+		data[i] = byte(i*31 + i>>8)
+	}
+
+	for _, size := range []int{0, 1, 63, 64, 65, 127, 128, 129, 1023, 1024, 1040, 1041, 4097, len(data)} {
+		want := crc64.Checksum(data[:size], crc64NVMETable)
+		writes := map[string][][]byte{"whole": {data[:size]}}
+		if size >= 2 {
+			tail := max(size-13, 1)
+			writes["split"] = [][]byte{data[:1], data[1:tail], data[tail:size]}
+		}
+		for name, ws := range writes {
+			t.Run(fmt.Sprintf("%d/%s", size, name), func(t *testing.T) {
+				h, err := NewHash(HashTypeCRC64NVME)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, w := range ws {
+					_, _ = h.Write(w)
+				}
+				if got := binary.BigEndian.Uint64(h.Sum(nil)); got != want {
+					t.Fatalf("crc64nvme of %d bytes = %016x, want %016x", size, got, want)
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkHashReaderCRC64NVME measures the reader the gateway puts in front of
+// an object body when the checksum is CRC64NVME.
+func BenchmarkHashReaderCRC64NVME(b *testing.B) {
+	buf := make([]byte, 1<<20)
+	b.SetBytes(int64(len(buf)))
+	for b.Loop() {
+		hr, err := NewHashReader(bytes.NewReader(buf), "", HashTypeCRC64NVME)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, hr); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
