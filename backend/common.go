@@ -465,6 +465,11 @@ func validateTag(key, value string) error {
 		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, key, "")
 	}
 
+	// the "aws:" prefix is reserved for AWS-generated tags
+	if strings.HasPrefix(key, "aws:") {
+		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, key, "")
+	}
+
 	if utf16Len(value) > 256 || !isValidTagComponent(value) {
 		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagValue, key, value)
 	}
