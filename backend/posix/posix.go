@@ -6631,7 +6631,11 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
 			}
 			if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-				return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, *input.VersionId)
+				// the versionId is well formed (validated above), but no
+				// such version exists: AWS returns success and deletes nothing
+				return &s3.DeleteObjectOutput{
+					VersionId: input.VersionId,
+				}, nil
 			}
 			if err != nil {
 				return nil, fmt.Errorf("delete object: %w", err)
