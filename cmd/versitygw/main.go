@@ -39,6 +39,7 @@ var (
 	region                                        string
 	allowAnyRegion                                bool
 	maxConnections, maxRequests                   int
+	writeBufferSize                               int
 	adminMaxConnections, adminMaxRequests         int
 	ingressBWLimit, ingressBWBurst                string
 	egressBWLimit, egressBWBurst                  string
@@ -423,6 +424,12 @@ func initFlags() []cli.Flag {
 			Value:       100000,
 			Destination: &maxRequests,
 			Aliases:     []string{"mr"},
+		},
+		&cli.IntFlag{
+			Name:        "write-buffer-size",
+			Usage:       "size in bytes of each s3 api connection's response write buffer; over TLS, the size of each file read and TLS write of an object download (65536 doubled single-stream HTTPS GetObject in testing); each open connection holds one; 0 uses the default of 8 KiB",
+			EnvVars:     []string{"VGW_WRITE_BUFFER_SIZE"},
+			Destination: &writeBufferSize,
 		},
 		&cli.StringFlag{
 			Name:        "ingress-bandwidth-limit",
@@ -1140,6 +1147,7 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		AdminPorts:                  admPorts,
 		MaxConnections:              maxConnections,
 		MaxRequests:                 maxRequests,
+		WriteBufferSize:             writeBufferSize,
 		IngressBandwidthLimit:       bw[0],
 		IngressBandwidthBurst:       bw[1],
 		EgressBandwidthLimit:        bw[2],
