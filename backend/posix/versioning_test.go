@@ -310,11 +310,12 @@ func TestVersionDirNotDir(t *testing.T) {
 type goneAttrMeta struct {
 	meta.XattrMeta
 	object, attribute *string
+	err               error
 }
 
 func (m goneAttrMeta) RetrieveAttribute(f *os.File, bucket, object, attribute string) ([]byte, error) {
 	if object == *m.object && attribute == *m.attribute {
-		return nil, syscall.ENOTDIR
+		return nil, m.err
 	}
 	return m.XattrMeta.RetrieveAttribute(f, bucket, object, attribute)
 }
@@ -323,28 +324,31 @@ func (m goneAttrMeta) RetrieveAttribute(f *os.File, bucket, object, attribute st
 // is being read is left out of the listing on its own, keeping the other
 // versions of the key.
 func TestListObjectVersionsVersionRemoved(t *testing.T) {
+	t.Chdir(t.TempDir())
+
 	for _, tc := range []struct {
 		name      string
 		null      bool
 		attribute string
+		err       error
 	}{
-		{"version etag", false, etagkey},
-		{"version delete marker", false, deleteMarkerKey},
-		{"version checksum", false, checksumsKey},
-		{"null version position", true, nullVersionPrevKey},
-		{"null version delete marker", true, deleteMarkerKey},
-		{"null version etag", true, etagkey},
-		{"null version checksum", true, checksumsKey},
+		{"version etag", false, etagkey, syscall.ENOTDIR},
+		{"version delete marker", false, deleteMarkerKey, syscall.ENOTDIR},
+		{"version delete marker (ESTALE)", false, deleteMarkerKey, syscall.ESTALE},
+		{"version checksum", false, checksumsKey, syscall.ENOTDIR},
+		{"null version position", true, nullVersionPrevKey, syscall.ENOTDIR},
+		{"null version delete marker", true, deleteMarkerKey, syscall.ENOTDIR},
+		{"null version delete marker (ESTALE)", true, deleteMarkerKey, syscall.ESTALE},
+		{"null version etag", true, etagkey, syscall.ENOTDIR},
+		{"null version checksum", true, checksumsKey, syscall.ENOTDIR},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var object, attribute string
-			p, err := New(t.TempDir(), goneAttrMeta{object: &object, attribute: &attribute}, PosixOpts{
+			p, err := New(t.TempDir(), goneAttrMeta{object: &object, attribute: &attribute, err: tc.err}, PosixOpts{
 				VersioningDir: t.TempDir(),
 			})
-			if err != nil {
-				t.Skipf("xattrs not supported: %v", err)
-			}
-			require.NoError(t, os.Mkdir(p.BucketPath("bucket"), 0o755))
+			require.NoError(t, err)
+			createTestBucket(t, p, "bucket")
 
 			put := func() string {
 				out, err := p.PutObject(context.Background(), s3response.PutObjectInput{

@@ -2125,7 +2125,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			nullPos = pos
 
 			isDel, err := p.isObjDeleteMarker(versionPath, nullVersionId)
-			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err) {
 				return nil
 			}
 			if err != nil {
@@ -2259,7 +2259,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			etag := string(etagBytes)
 
 			isDel, err := p.isObjDeleteMarker(versionPath, versionId)
-			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err) {
 				continue
 			}
 			if err != nil {
@@ -6086,6 +6086,10 @@ func (p *Posix) markDeleteMarker(bucket, object, versionId string) error {
 	return nil
 }
 
+// maxVersionDirReadRetries bounds how many times readVersionDir retries
+// ENOTDIR/ESTALE while another node removes the versioning directory.
+const maxVersionDirReadRetries = 10
+
 // readVersionDir returns the entries of the object versioning directory at
 // versionPath, or none if the directory was removed. A shared filesystem can
 // return ENOTDIR or ESTALE while another node removes the directory, possibly
@@ -6104,7 +6108,7 @@ func readVersionDir(versionPath string) ([]fs.DirEntry, error) {
 			// os.ReadDir can return the entries it read before the error
 			return nil, nil
 		}
-		if !IsEntryGone(err) || attempt == maxDirRecreateRetries {
+		if !IsEntryGone(err) || attempt == maxVersionDirReadRetries {
 			return nil, err
 		}
 		if attempt > 0 {
