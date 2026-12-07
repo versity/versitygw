@@ -98,6 +98,9 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 		if errors.Is(err, auth.ErrInvalidSessionToken) {
 			return s3err.GetAPIError(s3err.ErrInvalidToken)
 		}
+		if errors.Is(err, auth.ErrExpiredSessionToken) {
+			return s3err.GetExpiredTokenErr(sessionToken)
+		}
 		if err != nil {
 			return err
 		}

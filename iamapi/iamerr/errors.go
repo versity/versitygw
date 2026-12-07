@@ -54,6 +54,7 @@ const (
 	ErrInvalidRegion
 	ErrMissingHostSignedHeader
 	ErrInvalidClientTokenID
+	ErrExpiredToken
 	ErrInvalidContentLength
 	ErrThrottling
 	ErrTooManyTags
@@ -159,6 +160,12 @@ var errorCodeResponse = map[ErrorCode]Error{
 		Type:           TypeSender,
 		Code:           "InvalidClientTokenId",
 		Message:        "The security token included in the request is invalid.",
+		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrExpiredToken: {
+		Type:           TypeSender,
+		Code:           "ExpiredToken",
+		Message:        "The security token included in the request is expired",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrIncompleteSignature: {

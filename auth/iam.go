@@ -182,6 +182,13 @@ var (
 	// InvalidToken, distinct from the InvalidAccessKeyId that ErrNoSuchUser
 	// produces — matching real S3, which reports the two separately.
 	ErrInvalidSessionToken = errors.New("invalid session token")
+	// ErrExpiredSessionToken is returned when a request's temporary (ASIA…)
+	// access key names a session that has expired and its
+	// X-Amz-Security-Token is that session's own. Callers render it as S3's
+	// ExpiredToken. Only an IAM backend that mints sessions returns it, and
+	// only while it still keeps the expired session's record; after that
+	// the access key is ErrNoSuchUser.
+	ErrExpiredSessionToken = errors.New("expired session token")
 )
 
 type Opts struct {

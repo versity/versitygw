@@ -176,6 +176,10 @@ func AuthorizePostObject(be backend.Backend, root RootUserConfig, iam auth.IAMSe
 				debuglogger.Logf("invalid POST object security token for access key %s", creds.Access)
 				return s3err.GetAPIError(s3err.ErrInvalidToken)
 			}
+			if errors.Is(err, auth.ErrExpiredSessionToken) {
+				debuglogger.Logf("expired POST object security token for access key %s", creds.Access)
+				return s3err.GetExpiredTokenErr(fields[formFieldSecurityToken])
+			}
 			if err != nil {
 				debuglogger.Logf("failed to resolve POST object account %q: %v", creds.Access, err)
 				return err

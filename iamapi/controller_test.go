@@ -4972,28 +4972,80 @@ func TestIAMApiControllerGetCallerIdentityWithSessionWrongToken(t *testing.T) {
 	requireSTSError(t, resp, http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
 }
 
-func TestIAMApiControllerGetCallerIdentityWithExpiredSession(t *testing.T) {
+// TestIAMApiControllerExpiredSession covers a session credential used after
+// it expired, as measured on AWS: STS and IAM both answer 403 ExpiredToken
+// ("…is expired", with no trailing period), before checking the signature,
+// so a wrong secret gets it too. Only the session's own token gets that
+// answer; any other token is InvalidClientTokenId, as is the session once
+// the store no longer keeps its record.
+func TestIAMApiControllerExpiredSession(t *testing.T) {
+	const expiredMessage = "The security token included in the request is expired"
+	const invalidMessage = "The security token included in the request is invalid."
+
+	newExpiredSession := func(accessKeyID string, expiration time.Time) iamtypes.Session {
+		return iamtypes.Session{
+			AccessKeyId:     accessKeyID,
+			SecretAccessKey: "sessionsecret",
+			SessionToken:    "sessiontoken-" + accessKeyID,
+			RoleArn:         "arn:aws:iam::000000000000:role/my-role",
+			RoleName:        "my-role",
+			RoleID:          "AROAtESTROLE123456789",
+			RoleSessionName: "my-session",
+			CreateDate:      expiration.Add(-time.Hour),
+			Expiration:      expiration,
+		}
+	}
+
 	server := newIAMControllerTestServer(t)
-
 	now := time.Now().UTC()
-	session := iamtypes.Session{
-		AccessKeyId:     "ASIAtESTEXPIRED1234567",
-		SecretAccessKey: "sessionsecret",
-		SessionToken:    "sessiontoken",
-		RoleArn:         "arn:aws:iam::000000000000:role/my-role",
-		RoleName:        "my-role",
-		RoleID:          "AROAtESTROLE123456789",
-		RoleSessionName: "my-session",
-		CreateDate:      now,
-		Expiration:      now.Add(-time.Minute),
-	}
-	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
-		t.Fatalf("CreateSession: %v", err)
+	session := newExpiredSession("ASIAtESTEXPIRED1234567", now.Add(-time.Minute))
+	storeTestSessionAndRole(t, server, session)
+	pastRetention := newExpiredSession("ASIAtESTPASTRETENTION1", now.Add(-storage.ExpiredSessionRetention-time.Minute))
+	// AWS reports an expired session as expired even once its role is gone.
+	roleDeleted := newExpiredSession("ASIAtESTROLEDELETED123", now.Add(-time.Minute))
+	roleDeleted.RoleArn, roleDeleted.RoleName = "arn:aws:iam::000000000000:role/deleted-role", "deleted-role"
+	for _, s := range []iamtypes.Session{pastRetention, roleDeleted} {
+		if _, err := server.store.CreateSession(context.Background(), s); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
 	}
 
-	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
-		url.Values{"Action": {"GetCallerIdentity"}})
-	requireSTSError(t, resp, http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
+	getCallerIdentity := url.Values{"Action": {"GetCallerIdentity"}}
+	tests := []struct {
+		name    string
+		session iamtypes.Session
+		secret  string
+		token   string
+		code    string
+		message string
+	}{
+		{name: "its own credentials", session: session, secret: session.SecretAccessKey, token: session.SessionToken, code: "ExpiredToken", message: expiredMessage},
+		{name: "wrong secret", session: session, secret: "wrongsecret", token: session.SessionToken, code: "ExpiredToken", message: expiredMessage},
+		{name: "wrong token", session: session, secret: session.SecretAccessKey, token: "wrong-token", code: "InvalidClientTokenId", message: invalidMessage},
+		{name: "past its retention", session: pastRetention, secret: pastRetention.SecretAccessKey, token: pastRetention.SessionToken, code: "InvalidClientTokenId", message: invalidMessage},
+		{name: "role deleted", session: roleDeleted, secret: roleDeleted.SecretAccessKey, token: roleDeleted.SessionToken, code: "ExpiredToken", message: expiredMessage},
+	}
+	for _, tt := range tests {
+		t.Run("sts "+tt.name, func(t *testing.T) {
+			resp := doSignedSTSAction(t, server, tt.session.AccessKeyId, tt.secret, tt.token, getCallerIdentity)
+			requireSTSError(t, resp, http.StatusForbidden, "Sender", tt.code, tt.message)
+		})
+		t.Run("iam "+tt.name, func(t *testing.T) {
+			resp := doSignedIAMActionAs(t, server, tt.session.AccessKeyId, tt.secret, tt.token,
+				url.Values{"Action": {"GetRole"}, "RoleName": {"my-role"}})
+			requireIAMError(t, resp, http.StatusForbidden, "Sender", tt.code, tt.message)
+		})
+	}
+
+	// An expired session cannot assume a role either, and is told why.
+	t.Run("sts AssumeRole", func(t *testing.T) {
+		resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken, url.Values{
+			"Action":          {"AssumeRole"},
+			"RoleArn":         {session.RoleArn},
+			"RoleSessionName": {"chained"},
+		})
+		requireSTSError(t, resp, http.StatusForbidden, "Sender", "ExpiredToken", expiredMessage)
+	})
 }
 
 // TestIAMApiControllerGetCallerIdentityWithSessionAfterRoleDeleted confirms

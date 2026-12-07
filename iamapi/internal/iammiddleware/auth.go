@@ -188,14 +188,18 @@ func resolveIdentity(ctx fiber.Ctx, store iamutil.IdentityStore, authData sigv4a
 }
 
 // publicResolveError maps iamutil's identity-resolution sentinels onto the
-// control plane's single public-facing error, which deliberately does not
+// control plane's public-facing errors. One error deliberately does not
 // distinguish "no such identity" from "wrong token" for an unauthenticated
-// caller. Anything else is the store failing rather than a verdict on the
-// credential, so it passes through for GlobalErrorHandler to render as a
-// retryable InternalFailure.
+// caller; an expired session gets ExpiredToken, which only a caller holding
+// its token can be told. Anything else is the store failing rather than a
+// verdict on the credential, so it passes through for GlobalErrorHandler to
+// render as a retryable InternalFailure.
 func publicResolveError(err error) error {
-	if errors.Is(err, iamutil.ErrIdentityNotFound) || errors.Is(err, iamutil.ErrInvalidSessionToken) {
+	switch {
+	case errors.Is(err, iamutil.ErrIdentityNotFound), errors.Is(err, iamutil.ErrInvalidSessionToken):
 		return iamerr.GetAPIError(iamerr.ErrInvalidClientTokenID)
+	case errors.Is(err, iamutil.ErrSessionExpired):
+		return iamerr.GetAPIError(iamerr.ErrExpiredToken)
 	}
 	return err
 }

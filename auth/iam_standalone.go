@@ -340,8 +340,9 @@ func (s *IAMServiceStandalone) ReloadCerts() error {
 // POSTs it to path, unmarshaling the response into respBody.
 //
 // A 403 is dispatched on the error body's code: an unresolvable access key
-// becomes ErrNoSuchUser (matching IAMService.GetUserAccount's contract), a
-// rejected security token becomes ErrInvalidSessionToken, and anything
+// becomes ErrNoSuchUser (matching IAMService.GetUserAccount's contract), or
+// ErrExpiredSessionToken when the reason says it names an expired session,
+// a rejected security token becomes ErrInvalidSessionToken, and anything
 // else — most importantly this gateway's own IAM-client credential being
 // rejected — stays a plain error, so a gateway misconfiguration surfaces as
 // a server fault instead of telling the end user their access key doesn't
@@ -415,8 +416,9 @@ func (s *IAMServiceStandalone) doPrivateRequest(path string, reqBody, respBody a
 // credential).
 func standaloneResponseError(path string, status int, body []byte) error {
 	var errBody struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
+		Error  string `json:"error"`
+		Code   string `json:"code"`
+		Reason string `json:"reason"`
 	}
 	// A body that doesn't parse leaves Code empty, which falls through to
 	// the generic error below — the safe direction, since misreporting a
@@ -425,6 +427,11 @@ func standaloneResponseError(path string, status int, body []byte) error {
 
 	switch errBody.Code {
 	case private.CodeNoSuchIdentity:
+		// A reason this gateway does not know still leaves an access key
+		// that does not resolve.
+		if errBody.Reason == private.ReasonExpiredToken {
+			return ErrExpiredSessionToken
+		}
 		return ErrNoSuchUser
 	case private.CodeInvalidToken:
 		return ErrInvalidSessionToken
@@ -544,7 +551,7 @@ func (s *IAMServiceStandalone) EvaluatePolicy(access, sessionToken string, actio
 	eval, err := s.policies.evaluate(access, sessionToken, actions, resources, condition, func() (standaloneEvaluation, error) {
 		return s.fetchPolicyEvaluation(access, sessionToken, actions, resources, condition)
 	})
-	if errors.Is(err, ErrNoSuchUser) || errors.Is(err, ErrInvalidSessionToken) {
+	if errors.Is(err, ErrNoSuchUser) || errors.Is(err, ErrInvalidSessionToken) || errors.Is(err, ErrExpiredSessionToken) {
 		// The request authenticated with a signing key cached from before
 		// its credential went away. Forgetting the key refuses the next
 		// request at authentication rather than leaving it to the TTL.

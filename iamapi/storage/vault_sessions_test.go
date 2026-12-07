@@ -78,6 +78,12 @@ func newTestSession(t *testing.T, roleArn string, expiration time.Time) types.Se
 	}
 }
 
+// pastRetention is an expiration whose session a store no longer keeps:
+// one more than ExpiredSessionRetention ago.
+func pastRetention() time.Time {
+	return time.Now().Add(-ExpiredSessionRetention - time.Minute)
+}
+
 // mintSession stores a new session for roleArn through CreateSession.
 func mintSession(t *testing.T, s *VaultStore, roleArn string, expiration time.Time) types.Session {
 	t.Helper()
@@ -214,18 +220,17 @@ func TestVaultSessionCapPerRole(t *testing.T) {
 }
 
 // TestVaultSessionCountSkipsAndPurgesExpiredSessions checks that a session
-// past its expiry does not count against its role, and that the counts that
-// find one remove it, record and marker, a bounded number at a time.
+// past its retention does not count against its role, and that the counts
+// that find one remove it, record and marker, a bounded number at a time.
 func TestVaultSessionCountSkipsAndPurgesExpiredSessions(t *testing.T) {
 	lowerSessionCap(t, 2)
 	s, fv := newReconciledFakeVaultStore(t)
 	ctx := context.Background()
 	later := time.Now().Add(time.Hour)
-	past := time.Now().Add(-time.Minute)
 
 	var expired []types.Session
 	for range maxSessionPurgesPerCount + 2 {
-		session := newTestSession(t, readerRoleArn, past)
+		session := newTestSession(t, readerRoleArn, pastRetention())
 		storeSession(t, s, fv, session, true)
 		expired = append(expired, session)
 	}
@@ -250,9 +255,67 @@ func TestVaultSessionCountSkipsAndPurgesExpiredSessions(t *testing.T) {
 	requireThrottling(t, err)
 }
 
+// TestVaultKeepsExpiredSessions checks that an expired session is kept for
+// ExpiredSessionRetention: it no longer counts against its role, but
+// GetSession still returns it, and neither counts nor reconciles remove it.
+// A kept session stored without a marker gets one, so that later reconciles
+// need not read it again.
+func TestVaultKeepsExpiredSessions(t *testing.T) {
+	lowerSessionCap(t, 2)
+	s, fv := newReconciledFakeVaultStore(t)
+	ctx := context.Background()
+	later := time.Now().Add(time.Hour)
+	expiredAt := time.Now().Add(-time.Minute)
+
+	marked := newTestSession(t, readerRoleArn, expiredAt)
+	storeSession(t, s, fv, marked, true)
+	unmarked := newTestSession(t, readerRoleArn, expiredAt)
+	storeSession(t, s, fv, unmarked, false)
+
+	for _, session := range []types.Session{marked, unmarked} {
+		got, err := s.GetSession(ctx, session.AccessKeyId)
+		if err != nil {
+			t.Fatalf("GetSession of expired session %s: %v", session.AccessKeyId, err)
+		}
+		if got.SessionToken != session.SessionToken || !got.Expiration.Equal(session.Expiration) {
+			t.Errorf("GetSession of expired session = %+v, want %+v", got, session)
+		}
+	}
+
+	// Neither expired session takes one of the role's two slots.
+	fv.resetLog()
+	mintSession(t, s, readerRoleArn, later)
+	mintSession(t, s, readerRoleArn, later)
+	_, err := s.CreateSession(ctx, newTestSession(t, readerRoleArn, later))
+	requireThrottling(t, err)
+	if got := fv.count("DELETE", ""); got != 0 {
+		t.Errorf("counts made %d DELETE requests, want 0: nothing is past its retention", got)
+	}
+
+	if err := s.reconcileSessionIndex(ctx); err != nil {
+		t.Fatalf("reconcileSessionIndex: %v", err)
+	}
+	for _, session := range []types.Session{marked, unmarked} {
+		if _, ok := fv.secret("iam/sessions/" + session.AccessKeyId); !ok {
+			t.Errorf("reconcile removed expired session %s within its retention", session.AccessKeyId)
+		}
+		if _, ok := fv.secret(markerPath(s, session)); !ok {
+			t.Errorf("expired session %s within its retention has no marker after reconciling", session.AccessKeyId)
+		}
+	}
+
+	fv.resetLog()
+	if err := s.reconcileSessionIndex(ctx); err != nil {
+		t.Fatalf("reconcileSessionIndex: %v", err)
+	}
+	if got := fv.count("GET", "iam/sessions/"); got != 0 {
+		t.Errorf("a second reconcile read %d sessions, want 0: all of them have markers", got)
+	}
+}
+
 // TestVaultSessionCountsUntilItExpires checks that a session counts against
-// its role for as long as GetSession returns it, and stops counting within a
-// second of that: its marker's expiry is rounded up to the second, never down.
+// its role for as long as it is active, and stops counting within a second
+// of its expiry: its marker's expiry is rounded up to the second, never down.
 func TestVaultSessionCountsUntilItExpires(t *testing.T) {
 	lowerSessionCap(t, 1)
 	s, _ := newReconciledFakeVaultStore(t)
@@ -267,8 +330,11 @@ func TestVaultSessionCountsUntilItExpires(t *testing.T) {
 	}
 
 	for {
-		_, getErr := s.GetSession(ctx, session.AccessKeyId)
-		alive := getErr == nil
+		got, getErr := s.GetSession(ctx, session.AccessKeyId)
+		if getErr != nil {
+			t.Fatalf("GetSession of a session within its retention: %v", getErr)
+		}
+		alive := got.ActiveAt(time.Now())
 		markerExpired := time.Now().After(markerExpiry)
 
 		_, err := s.CreateSession(ctx, newTestSession(t, readerRoleArn, time.Now().Add(time.Hour)))
@@ -298,8 +364,12 @@ func TestVaultSessionIndexCountsSessionsStoredBeforeIt(t *testing.T) {
 	for range 2 {
 		storeSession(t, s, fv, newTestSession(t, readerRoleArn, later), false)
 	}
-	gone := newTestSession(t, readerRoleArn, time.Now().Add(-time.Minute))
+	gone := newTestSession(t, readerRoleArn, pastRetention())
 	storeSession(t, s, fv, gone, false)
+	// Expired but kept: read by the count, but not counted, or the mint
+	// below would be refused.
+	expired := newTestSession(t, readerRoleArn, time.Now().Add(-time.Minute))
+	storeSession(t, s, fv, expired, false)
 	storeSession(t, s, fv, newTestSession(t, writerRoleArn, later), false)
 
 	// Not reconciled yet: the count reads every session, and neither
@@ -308,8 +378,8 @@ func TestVaultSessionIndexCountsSessionsStoredBeforeIt(t *testing.T) {
 	fv.resetLog()
 	_, err := s.CreateSession(ctx, newTestSession(t, readerRoleArn, later))
 	requireThrottling(t, err)
-	if got := fv.count("GET", "iam/sessions/"); got != 4 {
-		t.Errorf("a count before reconciling read %d sessions, want all 4", got)
+	if got := fv.count("GET", "iam/sessions/"); got != 5 {
+		t.Errorf("a count before reconciling read %d sessions, want all 5", got)
 	}
 	if got := fv.count("LIST", "sessions-by-role") + fv.count(http.MethodPost, "sessions-by-role"); got != 0 {
 		t.Errorf("a count before reconciling made %d requests to the index, want 0", got)
@@ -318,13 +388,16 @@ func TestVaultSessionIndexCountsSessionsStoredBeforeIt(t *testing.T) {
 	if err := s.sweepSessionIndex(ctx); err != nil {
 		t.Fatalf("sweepSessionIndex: %v", err)
 	}
-	if got := len(markersOf(s, fv, readerRoleArn)); got != 3 {
-		t.Errorf("%s has %d markers after reconciling, want 3", readerRoleArn, got)
+	if got := len(markersOf(s, fv, readerRoleArn)); got != 4 {
+		t.Errorf("%s has %d markers after reconciling, want 4", readerRoleArn, got)
 	}
 	if got := len(markersOf(s, fv, writerRoleArn)); got != 1 {
 		t.Errorf("%s has %d markers after reconciling, want 1", writerRoleArn, got)
 	}
 	requireGone(t, s, fv, gone)
+	if _, err := s.GetSession(ctx, expired.AccessKeyId); err != nil {
+		t.Errorf("GetSession of the expired session still kept: %v", err)
+	}
 
 	// Reconciled once, counting no longer reads any session.
 	fv.resetLog()
@@ -336,9 +409,9 @@ func TestVaultSessionIndexCountsSessionsStoredBeforeIt(t *testing.T) {
 }
 
 // TestVaultSessionIndexReconcile checks that a reconcile reads none of the
-// sessions that already have a marker, and that it clears expired sessions
-// out of the directory of a role nobody assumes any more, which no count
-// would visit.
+// sessions that already have a marker, and that it clears sessions past
+// their retention out of the directory of a role nobody assumes any more,
+// which no count would visit.
 func TestVaultSessionIndexReconcile(t *testing.T) {
 	s, fv := newFakeVaultStore(t)
 	ctx := context.Background()
@@ -347,7 +420,7 @@ func TestVaultSessionIndexReconcile(t *testing.T) {
 	for range 5 {
 		mintSession(t, s, readerRoleArn, later)
 	}
-	abandoned := newTestSession(t, "arn:aws:iam::123456789012:role/deleted", time.Now().Add(-time.Minute))
+	abandoned := newTestSession(t, "arn:aws:iam::123456789012:role/deleted", pastRetention())
 	storeSession(t, s, fv, abandoned, true)
 
 	fv.resetLog()
@@ -568,14 +641,15 @@ func TestVaultSessionIndexMaintenanceRetriesReconcile(t *testing.T) {
 }
 
 // TestVaultSessionIndexMaintenanceSweepsAbandonedRoles checks that the
-// expired sessions of a role nobody assumes any more, which no count visits,
-// are removed by the periodic sweep, and not only by a restart.
+// sessions past their retention of a role nobody assumes any more, which no
+// count visits, are removed by the periodic sweep, and not only by a
+// restart.
 func TestVaultSessionIndexMaintenanceSweepsAbandonedRoles(t *testing.T) {
 	s, fv := newFakeVaultStore(t)
 	maintainInBackground(t, s, time.Hour, 10*time.Millisecond)
 	waitFor(t, "the startup reconcile", s.sessionIndexReconciled.Load)
 
-	abandoned := newTestSession(t, "arn:aws:iam::123456789012:role/deleted", time.Now().Add(-time.Minute))
+	abandoned := newTestSession(t, "arn:aws:iam::123456789012:role/deleted", pastRetention())
 	storeSession(t, s, fv, abandoned, true)
 	// What a session write that failed for good leaves behind: metadata
 	// with no session in it, and no marker.

@@ -721,8 +721,9 @@ func TestInternalStoreSessionCRUDAndExpiry(t *testing.T) {
 		t.Fatalf("NewInternal: %v", err)
 	}
 
-	// GetSession compares Expiration against the real wall clock, so (unlike
-	// most other timestamps in this package's tests) now must track it.
+	// GetSession compares Expiration plus its retention against the real
+	// wall clock, so (unlike most other timestamps in this package's tests)
+	// now must track it.
 	now := time.Now().UTC()
 	session := types.Session{
 		AccessKeyId:     "ASIAeXAMPLE1234567890",
@@ -761,24 +762,39 @@ func TestInternalStoreSessionCRUDAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen NewInternal: %v", err)
 	}
-	if _, err := reopened.GetSession(ctx, session.AccessKeyId); err != nil {
-		t.Fatalf("GetSession after reopen: %v", err)
+	if got, err := reopened.GetSession(ctx, session.AccessKeyId); err != nil || !reflect.DeepEqual(*got, session) {
+		t.Fatalf("GetSession after reopen = %v, %v; want %#v", got, err, session)
 	}
 
+	// An expired session's record is kept for ExpiredSessionRetention, and
+	// GetSession returns it as it is, so that a request made with it can be
+	// told it has expired.
 	expired := types.Session{
 		AccessKeyId: "ASIAeXPIRED1234567890",
 		CreateDate:  now,
 		Expiration:  now.Add(-time.Minute),
 	}
-	if _, err := reopened.CreateSession(ctx, expired); err != nil {
-		t.Fatalf("CreateSession expired: %v", err)
+	pastRetention := types.Session{
+		AccessKeyId: "ASIApASTRETENTION1234",
+		CreateDate:  now,
+		Expiration:  now.Add(-ExpiredSessionRetention - time.Minute),
 	}
-	if _, err := reopened.GetSession(ctx, expired.AccessKeyId); !errors.Is(err, iamutil.ErrSessionNotFound) {
-		t.Fatalf("GetSession expired err = %v, want iamutil.ErrSessionNotFound", err)
+	for _, s := range []types.Session{expired, pastRetention} {
+		if _, err := reopened.CreateSession(ctx, s); err != nil {
+			t.Fatalf("CreateSession %s: %v", s.AccessKeyId, err)
+		}
+	}
+	if got, err := reopened.GetSession(ctx, expired.AccessKeyId); err != nil || !reflect.DeepEqual(*got, expired) {
+		t.Fatalf("GetSession expired = %v, %v; want %#v", got, err, expired)
+	}
+	// One past its retention is gone, even before it is pruned.
+	if _, err := reopened.GetSession(ctx, pastRetention.AccessKeyId); !errors.Is(err, iamutil.ErrSessionNotFound) {
+		t.Fatalf("GetSession past retention err = %v, want iamutil.ErrSessionNotFound", err)
 	}
 
-	// Creating a new session opportunistically prunes the already-expired
-	// one from storage rather than letting it accumulate forever.
+	// Creating a new session opportunistically prunes the session past its
+	// retention from storage rather than letting it accumulate forever, and
+	// keeps the merely expired one.
 	another := types.Session{
 		AccessKeyId: "ASIAaNOTHER1234567890",
 		CreateDate:  now,
@@ -792,8 +808,11 @@ func TestInternalStoreSessionCRUDAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetIAM: %v", err)
 	}
-	if _, ok := conf.Sessions[expired.AccessKeyId]; ok {
-		t.Fatalf("expired session %q was not pruned: %#v", expired.AccessKeyId, conf.Sessions)
+	if _, ok := conf.Sessions[pastRetention.AccessKeyId]; ok {
+		t.Fatalf("session past its retention %q was not pruned: %#v", pastRetention.AccessKeyId, conf.Sessions)
+	}
+	if _, ok := conf.Sessions[expired.AccessKeyId]; !ok {
+		t.Fatalf("expired session %q within its retention was pruned: %#v", expired.AccessKeyId, conf.Sessions)
 	}
 	if _, ok := conf.Sessions[another.AccessKeyId]; !ok {
 		t.Fatalf("unexpired session %q missing after prune: %#v", another.AccessKeyId, conf.Sessions)
@@ -843,5 +862,54 @@ func TestInternalStoreSessionCapPerRole(t *testing.T) {
 	const otherRoleArn = "arn:aws:iam::000000000000:role/other-role"
 	if _, err := store.CreateSession(ctx, newSession(MaxActiveSessionsPerRole+1, otherRoleArn)); err != nil {
 		t.Fatalf("CreateSession for a different role: %v", err)
+	}
+}
+
+// TestInternalStoreKeptExpiredSessionsDoNotCount checks that the expired
+// sessions a store keeps for ExpiredSessionRetention do not hold any of
+// their role's slots.
+func TestInternalStoreKeptExpiredSessionsDoNotCount(t *testing.T) {
+	orig := MaxActiveSessionsPerRole
+	MaxActiveSessionsPerRole = 2
+	t.Cleanup(func() { MaxActiveSessionsPerRole = orig })
+
+	ctx := context.Background()
+	store, err := NewInternal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewInternal: %v", err)
+	}
+
+	const roleArn = "arn:aws:iam::000000000000:role/busy-role"
+	now := time.Now().UTC()
+	newSession := func(i int, expiration time.Time) types.Session {
+		return types.Session{
+			AccessKeyId: fmt.Sprintf("ASIABUSYROLE%08d", i),
+			RoleArn:     roleArn,
+			CreateDate:  now,
+			Expiration:  expiration,
+		}
+	}
+
+	for i := range MaxActiveSessionsPerRole + 2 {
+		if _, err := store.CreateSession(ctx, newSession(i, now.Add(-time.Minute))); err != nil {
+			t.Fatalf("CreateSession expired %d: %v", i, err)
+		}
+	}
+	for i := range MaxActiveSessionsPerRole {
+		if _, err := store.CreateSession(ctx, newSession(100+i, now.Add(time.Hour))); err != nil {
+			t.Fatalf("CreateSession active %d next to kept expired ones: %v", i, err)
+		}
+	}
+	_, err = store.CreateSession(ctx, newSession(200, now.Add(time.Hour)))
+	var apiErr iamerr.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode() != 400 {
+		t.Fatalf("CreateSession past the cap of active sessions err = %v, want a Throttling APIError", err)
+	}
+
+	// The expired ones are all still kept.
+	for i := range MaxActiveSessionsPerRole + 2 {
+		if _, err := store.GetSession(ctx, newSession(i, time.Time{}).AccessKeyId); err != nil {
+			t.Fatalf("GetSession expired %d: %v", i, err)
+		}
 	}
 }

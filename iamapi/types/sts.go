@@ -44,6 +44,13 @@ type Session struct {
 	Policy string `json:"policy,omitempty"`
 }
 
+// ActiveAt reports whether the session has not yet expired at now. A store
+// keeps an expired session's record for a while (see storage.Storer's
+// GetSession), so a caller that reads one must check this itself.
+func (s Session) ActiveAt(now time.Time) bool {
+	return s.Expiration.After(now)
+}
+
 // Credentials is the temporary security credential set returned by
 // AssumeRole and AssumeRoleWithWebIdentity.
 type Credentials struct {
