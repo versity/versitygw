@@ -66,6 +66,7 @@ func (p *PrivateAPI) handleDeriveSigningKey(ctx fiber.Ctx) error {
 	if identity.Session != nil {
 		resp.RoleArn = identity.Session.RoleArn
 		resp.Expiration = identity.Session.Expiration
+		resp.TokenIssueTime = identity.Session.CreateDate
 	}
 
 	return ctx.JSON(resp)

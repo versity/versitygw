@@ -1882,6 +1882,196 @@ func IAMAssumeRole_trust_policy_update_takes_effect(s *S3Conf) error {
 	})
 }
 
+// IAMAssumeRole_revoke_older_sessions_control_plane verifies a role's
+// sessions issued before an AWSRevokeOlderSessions cutoff are refused the
+// IAM actions the role allows, while GetCallerIdentity, which needs no
+// permission, still answers them. A session of the same role issued after
+// the cutoff keeps every permission.
+func IAMAssumeRole_revoke_older_sessions_control_plane(s *S3Conf) error {
+	testName := "IAMAssumeRole_revoke_older_sessions_control_plane"
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		roleName, roleArn, cleanupRole, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName:       aws.String(roleName),
+			PolicyName:     aws.String("p"),
+			PolicyDocument: aws.String(policyDoc(accessStatement{Effect: "Allow", Action: []string{actGetRole, actListRoles}, Resource: "*"})),
+		}); err != nil {
+			return err
+		}
+
+		older, olderIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return err
+		}
+		olderIAM := iamClientWithCreds(s, older.conf.awsID, older.conf.awsSecret, older.sessionToken)
+		if _, err := getIAMRole(olderIAM, roleName); err != nil {
+			return fmt.Errorf("GetRole before the revocation: %w", err)
+		}
+
+		cutoff, err := revokeRoleSessionsIssuedBy(root, roleName, olderIssued)
+		if err != nil {
+			return err
+		}
+		newer, newerIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return fmt.Errorf("a session minted after the revocation: %w", err)
+		}
+		if err := requireIssuedSince("the newer session", newerIssued, cutoff); err != nil {
+			return err
+		}
+		newerIAM := iamClientWithCreds(s, newer.conf.awsID, newer.conf.awsSecret, newer.sessionToken)
+
+		_, err = getIAMRole(olderIAM, roleName)
+		if err := wantDenied(older.arn, actGetRole, roleArn, err); err != nil {
+			return fmt.Errorf("revoked session: %w", err)
+		}
+		_, err = listIAMRoles(olderIAM, &iam.ListRolesInput{})
+		if err := wantDenied(older.arn, actListRoles, "*", err); err != nil {
+			return fmt.Errorf("revoked session: %w", err)
+		}
+		identity, err := getCallerIdentityWithSessionCreds(*s, older.conf.awsID, older.conf.awsSecret, older.sessionToken)
+		if err != nil {
+			return fmt.Errorf("revoked session: GetCallerIdentity needs no permission and must still answer: %w", err)
+		}
+		if got := aws.ToString(identity.Arn); got != older.arn {
+			return fmt.Errorf("revoked session: GetCallerIdentity Arn = %q, want %q", got, older.arn)
+		}
+
+		_, err = getIAMRole(newerIAM, roleName)
+		if err := wantAllowed(newer.arn, actGetRole, roleArn, err); err != nil {
+			return fmt.Errorf("session issued after the cutoff: %w", err)
+		}
+		_, err = listIAMRoles(newerIAM, &iam.ListRolesInput{})
+		if err := wantAllowed(newer.arn, actListRoles, "*", err); err != nil {
+			return fmt.Errorf("session issued after the cutoff: %w", err)
+		}
+		return nil
+	})
+}
+
+// IAMAssumeRole_revoke_older_sessions_chaining_refused verifies a revoked
+// session cannot escape its revocation by assuming another role:
+// AWSRevokeOlderSessions denies sts:AssumeRole like everything else, so the
+// chained AssumeRole is refused, while a session issued after the cutoff
+// chains as before.
+func IAMAssumeRole_revoke_older_sessions_chaining_refused(s *S3Conf) error {
+	testName := "IAMAssumeRole_revoke_older_sessions_chaining_refused"
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		roleName, _, cleanupRole, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName:       aws.String(roleName),
+			PolicyName:     aws.String("p"),
+			PolicyDocument: aws.String(allowAssumeAnyRole),
+		}); err != nil {
+			return err
+		}
+		_, targetArn, cleanupTarget, err := newAssumableRole(root, trustAllowingAWS(accountArn()))
+		if err != nil {
+			return err
+		}
+		defer cleanupTarget()
+
+		older, olderIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return err
+		}
+		cutoff, err := revokeRoleSessionsIssuedBy(root, roleName, olderIssued)
+		if err != nil {
+			return err
+		}
+		newer, newerIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return fmt.Errorf("a session minted after the revocation: %w", err)
+		}
+		if err := requireIssuedSince("the newer session", newerIssued, cutoff); err != nil {
+			return err
+		}
+
+		_, err = assumeRoleAs(older, &sts.AssumeRoleInput{RoleArn: aws.String(targetArn)})
+		if err := wantAssumeRoleDenied(older, targetArn, err); err != nil {
+			return fmt.Errorf("revoked session chaining: %w", err)
+		}
+		_, err = assumeRoleAs(newer, &sts.AssumeRoleInput{RoleArn: aws.String(targetArn)})
+		if err := wantAssumeRoleAllowed(newer, targetArn, err); err != nil {
+			return fmt.Errorf("session issued after the cutoff chaining: %w", err)
+		}
+		return nil
+	})
+}
+
+// IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff
+// verifies a chained session is issued when it is minted, not when the
+// session that minted it was, as on AWS: revoking a role's sessions issued
+// before a cutoff leaves alone a session of it minted after the cutoff by a
+// session of another role that was itself issued before the cutoff.
+func IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff(s *S3Conf) error {
+	testName := "IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff"
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		sourceName, sourceArn, cleanupSource, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupSource()
+		targetName, targetArn, cleanupTarget, err := newAssumableRole(root, trustAllowingAWS(sourceArn))
+		if err != nil {
+			return err
+		}
+		defer cleanupTarget()
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName:       aws.String(targetName),
+			PolicyName:     aws.String("p"),
+			PolicyDocument: aws.String(policyDoc(accessStatement{Effect: "Allow", Action: actGetRole, Resource: "*"})),
+		}); err != nil {
+			return err
+		}
+
+		source, sourceIssued, err := assumeRoleSessionWithIssueTime(s, user, sourceName)
+		if err != nil {
+			return err
+		}
+		cutoff, err := revokeRoleSessionsIssuedBy(root, targetName, sourceIssued)
+		if err != nil {
+			return err
+		}
+		chained, chainedIssued, err := assumeRoleSessionWithIssueTime(s, source, targetName)
+		if err != nil {
+			return fmt.Errorf("chaining from a session of the role that was not revoked: %w", err)
+		}
+		if err := requireIssuedSince("the chained session", chainedIssued, cutoff); err != nil {
+			return err
+		}
+
+		_, err = getIAMRole(iamClientWithCreds(s, chained.conf.awsID, chained.conf.awsSecret, chained.sessionToken), targetName)
+		if err := wantAllowed(chained.arn, actGetRole, targetArn, err); err != nil {
+			return fmt.Errorf("chained session issued after the cutoff: %w", err)
+		}
+		return nil
+	})
+}
+
 // assumeRoleRawConfig builds an authConfig for a hand-built AssumeRole
 // request signed by the root account, for the cases an SDK client refuses to
 // send. params need not carry Action or Version.

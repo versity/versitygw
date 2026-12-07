@@ -821,3 +821,127 @@ func getCallerIdentityWithSessionCreds(cfg S3Conf, access, secret, token string)
 	defer cancel()
 	return sts.NewFromConfig(stsCfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 }
+
+// AWS revokes a role's existing sessions, as the IAM console's "Revoke
+// active sessions" does, with an inline policy named AWSRevokeOlderSessions
+// that denies everything under DateLessThan on aws:TokenIssueTime, the
+// moment a session's credentials were issued. A session's issue time is a
+// whole second, read back as AWS documents it: the session's Expiration less
+// its DurationSeconds. The revocation helpers below always put the cutoff a
+// whole second past the issue time of the sessions it revokes, so the
+// timestamps a test compares are never closer than that.
+
+// revokeSessionDurationSeconds is how long the sessions
+// assumeRoleSessionWithIssueTime mints last.
+const revokeSessionDurationSeconds = 900
+
+// revokeOlderSessionsPolicyName is the name the IAM console gives the policy.
+const revokeOlderSessionsPolicyName = "AWSRevokeOlderSessions"
+
+// revokeOlderSessionsDoc is the policy the IAM console attaches to revoke
+// the sessions issued before cutoff.
+func revokeOlderSessionsDoc(cutoff time.Time) string {
+	return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["*"],"Resource":["*"],` +
+		`"Condition":{"DateLessThan":{"aws:TokenIssueTime":"` + cutoff.UTC().Format(time.RFC3339) + `"}}}]}`
+}
+
+// assumeRoleSessionWithIssueTime has assumer assume roleName for
+// revokeSessionDurationSeconds, and returns the session along with its issue
+// time.
+func assumeRoleSessionWithIssueTime(s *S3Conf, assumer *s3IAMPrincipal, roleName string) (*s3IAMPrincipal, time.Time, error) {
+	out, err := assumeRoleAs(assumer, &sts.AssumeRoleInput{
+		RoleArn:         aws.String(roleArnFor(roleName)),
+		RoleSessionName: aws.String("revoke-" + genRandString(8)),
+		DurationSeconds: aws.Int32(revokeSessionDurationSeconds),
+	})
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("caller=%s: AssumeRole %s: %w", assumer.arn, roleName, err)
+	}
+	session := roleSession(s, roleName, out)
+	session.assumedBy = assumer
+	issued := aws.ToTime(out.Credentials.Expiration).Add(-revokeSessionDurationSeconds * time.Second)
+	return session, issued, nil
+}
+
+// revokeRoleSessionsIssuedBy attaches AWSRevokeOlderSessions to roleName
+// with a cutoff a second past issued, so it revokes every session issued up
+// to that second, and returns the cutoff once the clock has passed it: a
+// session minted from then on is issued at or after the cutoff.
+func revokeRoleSessionsIssuedBy(root *iam.Client, roleName string, issued time.Time) (time.Time, error) {
+	cutoff := issued.Add(time.Second)
+	if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+		RoleName:       aws.String(roleName),
+		PolicyName:     aws.String(revokeOlderSessionsPolicyName),
+		PolicyDocument: aws.String(revokeOlderSessionsDoc(cutoff)),
+	}); err != nil {
+		return time.Time{}, fmt.Errorf("attach %s to role %s: %w", revokeOlderSessionsPolicyName, roleName, err)
+	}
+	waitUntilPast(cutoff)
+	return cutoff, nil
+}
+
+// requireIssuedSince reports an error unless the session named name was
+// issued at or after cutoff. A failure means the gateway's clock and the
+// test's disagree, and the rest of the test would not show anything.
+func requireIssuedSince(name string, issued, cutoff time.Time) error {
+	if issued.Before(cutoff) {
+		return fmt.Errorf("%s was issued at %s, before the cutoff %s it was minted after: the gateway's clock lags the test's",
+			name, issued.UTC().Format(time.RFC3339), cutoff.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// requireS3Access checks principal's GetObject of "obj" in bucket, signed in
+// the request's header and presigned, and its browser POST upload of
+// "posted". With a nil deny each must succeed. Otherwise each must be
+// refused with the error deny builds from the request's action and resource.
+func requireS3Access(s *S3Conf, bucket string, principal *s3IAMPrincipal, deny func(action, resource string) s3err.S3Error) error {
+	getArn := objectArn(bucket, "obj")
+
+	if deny == nil {
+		if err := getObjectAllowed(principal, bucket, "obj"); err != nil {
+			return err
+		}
+	} else if err := getObjectDenied(principal, bucket, "obj", deny(actS3GetObject, getArn)); err != nil {
+		return fmt.Errorf("%s: GetObject: %w", principal.arn, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	presigned, err := s3.NewPresignClient(principal.client).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+	cancel()
+	if err != nil {
+		return fmt.Errorf("presign: %w", err)
+	}
+	resp, err := sendPresigned(s, presigned.Method, presigned.URL)
+	if err != nil {
+		return err
+	}
+	if deny == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s: presigned GetObject: expected status 200, got %d", principal.arn, resp.StatusCode)
+		}
+	} else if err := checkHTTPResponseApiErr(resp, deny(actS3GetObject, getArn)); err != nil {
+		return fmt.Errorf("%s: presigned GetObject: %w", principal.arn, err)
+	}
+
+	post := PostRequestConfig{bucket: bucket, key: "posted", s3Conf: &principal.conf, fileContent: []byte("data")}
+	if principal.sessionToken != "" {
+		post.extraFields = map[string]string{"x-amz-security-token": principal.sessionToken}
+		post.policyConditions = []any{map[string]string{"x-amz-security-token": principal.sessionToken}}
+	}
+	resp, err = sendPostObject(post)
+	if err != nil {
+		return err
+	}
+	if deny == nil {
+		if err := checkPostObjectSuccess(resp); err != nil {
+			return fmt.Errorf("%s: POST upload: %w", principal.arn, err)
+		}
+		return nil
+	}
+	if err := checkHTTPResponseApiErr(resp, deny(actS3PutObject, objectArn(bucket, "posted"))); err != nil {
+		return fmt.Errorf("%s: POST upload: %w", principal.arn, err)
+	}
+	return nil
+}

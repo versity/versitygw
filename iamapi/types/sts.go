@@ -25,6 +25,12 @@ import (
 // resolve the calling identity. Provider, Audience and Subject describe the
 // web identity token a session was exchanged for, and are empty for a
 // session minted by AssumeRole.
+//
+// CreateDate is when the session was issued, rounded down to the second (see
+// iamutil.NewSession). It is the session's aws:TokenIssueTime, which a policy
+// tests to refuse every session issued before some moment, and it is a field
+// of the session rather than something looked up elsewhere, so it is the
+// same wherever the session is read from.
 type Session struct {
 	AccessKeyId     string    `json:"accessKeyId"`
 	SecretAccessKey string    `json:"secretAccessKey"`

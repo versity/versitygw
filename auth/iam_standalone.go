@@ -505,14 +505,16 @@ func (s *IAMServiceStandalone) DeriveSigningKey(access, sessionToken, date, regi
 	acc := s.accountFor(access, sessionToken)
 	acc.Arn = resp.PrincipalArn
 	acc.RoleArn = resp.RoleArn
+	acc.TokenIssueTime = resp.TokenIssueTime
 
 	// The cache hands every caller the same key, so each gets its own copy.
 	return bytes.Clone(resp.DerivedKey), acc, nil
 }
 
 // accountFor builds the Account metadata DeriveSigningKey/GetUserAccount
-// return for a resolved non-root identity. Arn/RoleArn are left to the
-// caller: only the endpoints that resolved the identity know them.
+// return for a resolved non-root identity. Arn, RoleArn and TokenIssueTime
+// are left to the caller: only the endpoints that resolved the identity know
+// them.
 func (s *IAMServiceStandalone) accountFor(access, sessionToken string) Account {
 	return Account{
 		Access:       access,

@@ -3901,6 +3901,98 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
 	})
 }
 
+// TestIAMApiControllerAssumeRoleWithWebIdentityIssuedAfterKeyFetch covers
+// the issue time of a web identity session, its aws:TokenIssueTime: the
+// second it was minted in, not the second its request arrived in. Fetching
+// the provider's keys to verify the token comes in between and can take
+// seconds, and a policy revoking the sessions issued before a cutoff that
+// fell during that fetch must not refuse a session minted after it. The
+// issue time is read back as AWS documents it, the expiration less the
+// duration.
+func TestIAMApiControllerAssumeRoleWithWebIdentityIssuedAfterKeyFetch(t *testing.T) {
+	const keyFetchDelay = 2100 * time.Millisecond
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	var issuer string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "jwks_uri": issuer + "/keys"})
+		case "/keys":
+			time.Sleep(keyFetchDelay)
+			json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{
+				"kty": "RSA",
+				"kid": "k1",
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer idp.Close()
+	issuer = idp.URL
+
+	server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints(), WithOIDCAllowInsecureTransport())
+	providerArn := createTestOIDCProviderForTrust(t, server, issuer, "versitygw")
+	createTestRoleForTrust(t, server, "slow-idp-role",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"`+providerArn+`"},`+
+			`"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"`+issuer+`:aud":"versitygw"}}}]}`)
+
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": issuer,
+		"aud": "versitygw",
+		"sub": "slow",
+		"iat": time.Now().Unix(),
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "k1"
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	params := url.Values{
+		"Action":           {"AssumeRoleWithWebIdentity"},
+		"Version":          {stsAPIVersion},
+		"RoleArn":          {"arn:aws:iam::000000000000:role/slow-idp-role"},
+		"RoleSessionName":  {"slow-session"},
+		"WebIdentityToken": {signed},
+		"DurationSeconds":  {"900"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/", strings.NewReader(params.Encode()))
+	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
+
+	start := time.Now()
+	// doSTSAction's default deadline is shorter than the key fetch.
+	resp, err := server.app.Test(req, fiber.TestConfig{Timeout: keyFetchDelay + 10*time.Second})
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	end := time.Now()
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, body)
+	}
+	var out iamtypes.AssumeRoleWithWebIdentityResponse
+	unmarshalXML(t, body, &out)
+
+	issued := out.Result.Credentials.Expiration.Add(-900 * time.Second)
+	// The key fetch alone ends at least keyFetchDelay after start, so the
+	// second the session was minted in is at least two past start's, while
+	// the second its request arrived in is at most one past it.
+	if earliest := start.Truncate(time.Second).Add(2 * time.Second); issued.Before(earliest) {
+		t.Errorf("session issued at %v, before the provider's keys were fetched (request sent at %v, keys served %v later)",
+			issued.UTC(), start.UTC(), keyFetchDelay)
+	}
+	if issued.After(end) {
+		t.Errorf("session issued at %v, after its response arrived at %v", issued.UTC(), end.UTC())
+	}
+}
+
 // TestIAMApiControllerAssumeRoleWithWebIdentityDiscoveryURL exercises a
 // configured discovery URL: the token's issuer is a public URL that is never
 // contacted, while the discovery document and the JWKS it points to are
