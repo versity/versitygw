@@ -250,9 +250,10 @@ func TestVersionDirNotDir(t *testing.T) {
 		})
 		require.NoError(t, err)
 		// same result as with no version directory
-		for _, v := range res.Versions {
-			assert.Equal(t, versionId, aws.ToString(v.VersionId))
-		}
+		require.Len(t, res.Versions, 1)
+		assert.Equal(t, versionId, aws.ToString(res.Versions[0].VersionId))
+		assert.True(t, aws.ToBool(res.Versions[0].IsLatest))
+		assert.Empty(t, res.DeleteMarkers)
 	})
 
 	for _, tc := range []struct {
@@ -263,7 +264,7 @@ func TestVersionDirNotDir(t *testing.T) {
 		{"delete directory object version", "dir/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, versionPath, versionId := setup(t, tc.key)
+			p, _, versionId := setup(t, tc.key)
 
 			_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
 				Bucket:    aws.String("bucket"),
@@ -271,7 +272,8 @@ func TestVersionDirNotDir(t *testing.T) {
 				VersionId: aws.String(versionId),
 			})
 			assert.ErrorIs(t, err, syscall.ENOTDIR)
-			assert.FileExists(t, versionPath)
+			_, err = os.Stat(p.ObjectPath("bucket", tc.key))
+			assert.NoError(t, err)
 		})
 	}
 
@@ -301,6 +303,84 @@ func TestVersionDirNotDir(t *testing.T) {
 			assert.Equal(t, tc.gone, versionDirGone(tc.path, tc.err), tc.name)
 		}
 	})
+}
+
+// goneAttrMeta fails the reads of one attribute of one version with ENOTDIR,
+// as when the version dir is removed while the version is being listed
+type goneAttrMeta struct {
+	meta.XattrMeta
+	object, attribute *string
+}
+
+func (m goneAttrMeta) RetrieveAttribute(f *os.File, bucket, object, attribute string) ([]byte, error) {
+	if object == *m.object && attribute == *m.attribute {
+		return nil, syscall.ENOTDIR
+	}
+	return m.XattrMeta.RetrieveAttribute(f, bucket, object, attribute)
+}
+
+// TestListObjectVersionsVersionRemoved checks that a version removed while it
+// is being read is left out of the listing on its own, keeping the other
+// versions of the key.
+func TestListObjectVersionsVersionRemoved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		null      bool
+		attribute string
+	}{
+		{"version etag", false, etagkey},
+		{"version delete marker", false, deleteMarkerKey},
+		{"version checksum", false, checksumsKey},
+		{"null version position", true, nullVersionPrevKey},
+		{"null version delete marker", true, deleteMarkerKey},
+		{"null version etag", true, etagkey},
+		{"null version checksum", true, checksumsKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var object, attribute string
+			p, err := New(t.TempDir(), goneAttrMeta{object: &object, attribute: &attribute}, PosixOpts{
+				VersioningDir: t.TempDir(),
+			})
+			if err != nil {
+				t.Skipf("xattrs not supported: %v", err)
+			}
+			require.NoError(t, os.Mkdir(p.BucketPath("bucket"), 0o755))
+
+			put := func() string {
+				out, err := p.PutObject(context.Background(), s3response.PutObjectInput{
+					Bucket:        aws.String("bucket"),
+					Key:           aws.String("obj"),
+					Body:          strings.NewReader("data"),
+					ContentLength: aws.Int64(4),
+				})
+				require.NoError(t, err)
+				return out.VersionID
+			}
+
+			// the null version is the one written before versioning is enabled
+			var older string
+			if tc.null {
+				put()
+				older = nullVersionId
+			}
+			require.NoError(t, p.PutBucketVersioning(context.Background(), "bucket", types.BucketVersioningStatusEnabled))
+			if !tc.null {
+				older = put()
+			}
+			current := put()
+
+			object, attribute = older, tc.attribute
+			res, err := p.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{
+				Bucket:  aws.String("bucket"),
+				MaxKeys: aws.Int32(1000),
+			})
+			require.NoError(t, err)
+			require.Len(t, res.Versions, 1)
+			assert.Equal(t, current, aws.ToString(res.Versions[0].VersionId))
+			assert.True(t, aws.ToBool(res.Versions[0].IsLatest))
+			assert.Empty(t, res.DeleteMarkers)
+		})
+	}
 }
 
 // TestDeleteMarkerHoldsNoData checks that a delete marker is an empty file
