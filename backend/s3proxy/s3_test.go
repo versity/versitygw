@@ -827,3 +827,64 @@ func TestGetPart(t *testing.T) {
 		})
 	}
 }
+
+// A zero max-keys, max-uploads or max-parts is a value the client asked for
+// (the api layer fills in the default when it is absent), so it has to reach
+// the backend, which would otherwise answer with a full page.
+func TestListingsForwardZeroLimit(t *testing.T) {
+	ctx := context.Background()
+	bucket, key := aws.String("test-bucket"), aws.String("obj")
+	zero := func() *int32 { return aws.Int32(0) }
+
+	tests := []struct {
+		name  string
+		param string
+		call  func(*S3Proxy) error
+	}{
+		{"ListObjects", "max-keys", func(p *S3Proxy) error {
+			_, err := p.ListObjects(ctx, &s3.ListObjectsInput{Bucket: bucket, MaxKeys: zero()})
+			return err
+		}},
+		{"ListObjectsV2", "max-keys", func(p *S3Proxy) error {
+			_, err := p.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: bucket, MaxKeys: zero()})
+			return err
+		}},
+		{"ListObjectVersions", "max-keys", func(p *S3Proxy) error {
+			_, err := p.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: bucket, MaxKeys: zero()})
+			return err
+		}},
+		{"ListMultipartUploads", "max-uploads", func(p *S3Proxy) error {
+			_, err := p.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: bucket, MaxUploads: zero()})
+			return err
+		}},
+		{"ListParts", "max-parts", func(p *S3Proxy) error {
+			_, err := p.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: key, UploadId: aws.String("id"), MaxParts: zero()})
+			return err
+		}},
+		{"GetObjectAttributes", "X-Amz-Max-Parts", func(p *S3Proxy) error {
+			_, err := p.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{
+				Bucket:           bucket,
+				Key:              key,
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesObjectParts},
+				MaxParts:         zero(),
+			})
+			return err
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, capture := newCaptureProxy(t)
+			if err := tt.call(p); err != nil {
+				t.Fatalf("%s: %v", tt.name, err)
+			}
+			got := capture.query.Get(tt.param)
+			if tt.name == "GetObjectAttributes" {
+				got = capture.header.Get(tt.param)
+			}
+			if got != "0" {
+				t.Errorf("expected %s=0 to be sent, got %q", tt.param, got)
+			}
+		})
+	}
+}
