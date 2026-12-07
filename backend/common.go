@@ -852,7 +852,8 @@ const (
 // - if-none-match
 // - if-modified-since
 // - if-unmodified-since
-// if-match and if-none-match are ETag comparisons
+// if-match and if-none-match are ETag comparisons, each taking a single ETag or
+// a list of them
 // if-match "*" matches any ETag, and if-none-match "*" matches no ETag
 // if-modified-since and if-unmodified-since are last modifed time comparisons
 // A failed if-match or if-unmodified-since is a 412 PreconditionFailed, and
@@ -891,10 +892,16 @@ func EvaluateCopySourcePreconditions(etag string, modTime time.Time, preconditio
 }
 
 // etagListMatches reports whether the if-match or if-none-match header
-// value, either "*" or a comma-separated list of ETags, matches etag
+// value, which can be a list of ETags, matches etag. As S3 does, it takes any
+// token between quotes, commas and white space that is "*" or the ETag, so
+// weak (W/"...") validators match too.
+// It applies only to the read and copy-source preconditions: the object put
+// and delete preconditions compare the whole value.
 func etagListMatches(list, etag string) bool {
-	for _, v := range strings.Split(list, ",") {
-		v = strings.Trim(strings.TrimSpace(v), `"`)
+	isSeparator := func(r rune) bool {
+		return r == '"' || r == ',' || r == ' ' || r == '\t'
+	}
+	for _, v := range strings.FieldsFunc(list, isSeparator) {
 		if v == "*" || v == etag {
 			return true
 		}

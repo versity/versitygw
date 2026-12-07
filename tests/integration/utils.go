@@ -1793,6 +1793,11 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 	preEpoch := time.Unix(-1, 0)
 	etag := obj.res.ETag
 	etagTrimmed := strings.Trim(*etag, `"`)
+	listLast := `"invalid_etag", ` + *etag
+	listFirst := *etag + `,"invalid_etag"`
+	listNoMatch := `"invalid_etag", "other_etag"`
+	listStar := `"invalid_etag", *`
+	weak := "W/" + *etag
 
 	// the object hasn't been modified since its Last-Modified date
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -1962,6 +1967,23 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		{nil, getPtr("*"), nil, &after, errIfNoneMatch},
 		{nil, getPtr("*"), nil, &before, errIfUnmodSince},
 		{getPtr("invalid_etag"), getPtr("*"), nil, nil, errIfMatch},
+
+		// lists of ETags and weak validators
+		{&listLast, nil, nil, nil, nil},
+		{&listFirst, nil, nil, nil, nil},
+		{&listNoMatch, nil, nil, nil, errIfMatch},
+		{&listStar, nil, nil, nil, nil},
+		{&weak, nil, nil, nil, nil},
+		{nil, &listLast, nil, nil, errIfNoneMatch},
+		{nil, &listFirst, nil, nil, errIfNoneMatch},
+		{nil, &listNoMatch, nil, nil, nil},
+		{nil, &listStar, nil, nil, errIfNoneMatch},
+		{nil, &weak, nil, nil, errIfNoneMatch},
+		{&listLast, getPtr("invalid_etag"), nil, nil, nil},
+		{getPtr("invalid_etag"), &listLast, nil, nil, errIfMatch},
+		{etag, &listLast, nil, nil, errIfNoneMatch},
+		{&listLast, etag, nil, nil, errIfNoneMatch},
+		{&listNoMatch, etag, nil, nil, errIfMatch},
 
 		// dates equal to Last-Modified
 		{nil, nil, nil, &lastModified, nil},

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
@@ -409,6 +411,11 @@ func GetObject_conditional_reads(s *S3Conf) error {
 		preEpoch := time.Unix(-1, 0)
 		etag := obj.res.ETag
 		etagTrimmed := strings.Trim(*etag, `"`)
+		listLast := `"invalid_etag", ` + *etag
+		listFirst := *etag + `,"invalid_etag"`
+		listNoMatch := `"invalid_etag", "other_etag"`
+		listStar := `"invalid_etag", *`
+		weak := "W/" + *etag
 
 		// the object hasn't been modified since its Last-Modified date
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -574,6 +581,23 @@ func GetObject_conditional_reads(s *S3Conf) error {
 			{nil, getPtr("*"), nil, &before, errCond},
 			{getPtr("invalid_etag"), getPtr("*"), nil, nil, errCond},
 
+			// lists of ETags and weak validators
+			{&listLast, nil, nil, nil, nil},
+			{&listFirst, nil, nil, nil, nil},
+			{&listNoMatch, nil, nil, nil, errCond},
+			{&listStar, nil, nil, nil, nil},
+			{&weak, nil, nil, nil, nil},
+			{nil, &listLast, nil, nil, errMod},
+			{nil, &listFirst, nil, nil, errMod},
+			{nil, &listNoMatch, nil, nil, nil},
+			{nil, &listStar, nil, nil, errMod},
+			{nil, &weak, nil, nil, errMod},
+			{&listLast, getPtr("invalid_etag"), nil, nil, nil},
+			{getPtr("invalid_etag"), &listLast, nil, nil, errCond},
+			{etag, &listLast, nil, nil, errMod},
+			{&listLast, etag, nil, nil, errMod},
+			{&listNoMatch, etag, nil, nil, errCond},
+
 			// if-modified-since and if-unmodified-since equal to Last-Modified
 			{nil, nil, &lastModified, nil, errMod},
 			{nil, nil, nil, &lastModified, nil},
@@ -613,6 +637,73 @@ func GetObject_conditional_reads(s *S3Conf) error {
 						return fmt.Errorf("test case %d failed: %w", i, err)
 					}
 				}
+			}
+		}
+
+		return nil
+	})
+}
+
+func ConditionalReads_repeated_header_lines(s *S3Conf) error {
+	testName := "ConditionalReads_repeated_header_lines"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		key := "my-obj"
+		obj, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &key,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		etag := *obj.res.ETag
+		objPath := fmt.Sprintf("%s/%s", bucket, key)
+
+		for i, test := range []struct {
+			method string
+			path   string
+			header string
+			status int
+		}{
+			{http.MethodGet, objPath, "If-Match", http.StatusOK},
+			{http.MethodHead, objPath, "If-Match", http.StatusOK},
+			{http.MethodGet, objPath, "If-None-Match", http.StatusNotModified},
+			{http.MethodHead, objPath, "If-None-Match", http.StatusNotModified},
+			{http.MethodPut, bucket + "/copy", "X-Amz-Copy-Source-If-Match", http.StatusOK},
+			{http.MethodPut, bucket + "/copy", "X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed},
+		} {
+			// the SDK sends a single header line, so sign a raw request
+			req, err := http.NewRequest(test.method, fmt.Sprintf("%s/%s", s.endpoint, test.path), nil)
+			if err != nil {
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+			if test.method == http.MethodPut {
+				req.Header.Set("X-Amz-Copy-Source", objPath)
+			}
+			req.Header.Add(test.header, `"invalid_etag"`)
+			req.Header.Add(test.header, etag)
+
+			hash := sha256.Sum256(nil)
+			payloadHash := hex.EncodeToString(hash[:])
+			req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			err = v4.NewSigner().SignHTTP(ctx, aws.Credentials{AccessKeyID: s.awsID, SecretAccessKey: s.awsSecret}, req, payloadHash, "s3", s.awsRegion, time.Now())
+			if err != nil {
+				cancel()
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+
+			resp, err := s.httpClient.Do(req.WithContext(ctx))
+			if err != nil {
+				cancel()
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+			resp.Body.Close()
+			cancel()
+
+			if resp.StatusCode != test.status {
+				return fmt.Errorf("test case %d failed: expected status %d, instead got %d", i, test.status, resp.StatusCode)
 			}
 		}
 

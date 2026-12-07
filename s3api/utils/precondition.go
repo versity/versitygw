@@ -49,8 +49,21 @@ func WithCopySource() preconditionOpt {
 // - If-None-Match
 // - If-Modified-Since
 // - If-Unmodified-Since
+//
+// It is used for the read and copy-source preconditions, where If-Match and
+// If-None-Match take a list of ETags which can span repeated header lines.
 func ParsePreconditionHeaders(ctx fiber.Ctx, opts ...preconditionOpt) ConditionalHeaders {
-	ifMatch, ifNoneMatch := ParsePreconditionMatchHeaders(ctx, opts...)
+	cfg := new(precondtionCfg)
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	prefix := ""
+	if cfg.withCopySource {
+		prefix = "X-Amz-Copy-Source-"
+	}
+
+	ifMatch := parseETagListHeader(ctx, prefix+"If-Match")
+	ifNoneMatch := parseETagListHeader(ctx, prefix+"If-None-Match")
 	ifModSince, ifUnmodeSince := ParsePreconditionDateHeaders(ctx, opts...)
 
 	return ConditionalHeaders{
@@ -59,6 +72,19 @@ func ParsePreconditionHeaders(ctx fiber.Ctx, opts ...preconditionOpt) Conditiona
 		IfModSince:    ifModSince,
 		IfUnmodeSince: ifUnmodeSince,
 	}
+}
+
+// parseETagListHeader joins the non-empty lines of an ETag list header with
+// commas. It returns nil if there is no value.
+func parseETagListHeader(ctx fiber.Ctx, header string) *string {
+	var values []string
+	for _, v := range ctx.Request().Header.PeekAll(header) {
+		if len(v) != 0 {
+			values = append(values, string(v))
+		}
+	}
+
+	return GetStringPtr(TrimQuotes(strings.Join(values, ",")))
 }
 
 // ParsePreconditionMatchHeaders extracts "If-Match" and "If-None-Match" headers from fiber Ctx

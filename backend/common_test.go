@@ -609,6 +609,12 @@ func TestEvaluatePreconditionsETagList(t *testing.T) {
 		{"if-none-match list last", PreConditions{IfNoneMatch: str(`abc", "` + etag)}, errNotModified},
 		{"if-none-match list no match", PreConditions{IfNoneMatch: str(`abc", "def`)}, nil},
 		{"if-none-match star", PreConditions{IfNoneMatch: str("*")}, errNotModified},
+		{"if-match star in list", PreConditions{IfMatch: str(`abc", *`)}, nil},
+		{"if-none-match star in list", PreConditions{IfNoneMatch: str(`abc", *`)}, errNotModified},
+		{"if-match weak", PreConditions{IfMatch: str(`W/"` + etag + `"`)}, nil},
+		{"if-none-match weak", PreConditions{IfNoneMatch: str(`W/"` + etag + `"`)}, errNotModified},
+		{"if-none-match weak in list", PreConditions{IfNoneMatch: str(`abc", W/"` + etag)}, errNotModified},
+		{"if-match space separated", PreConditions{IfMatch: str(`abc" "` + etag)}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := EvaluatePreconditions(`"`+etag+`"`, modTime, tc.pre)
@@ -616,6 +622,16 @@ func TestEvaluatePreconditionsETagList(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEvaluatePreconditionsEmptyETagElement(t *testing.T) {
+	// an empty list element doesn't match an empty ETag
+	list := `abc",,"def`
+	got := EvaluatePreconditions("", time.Now(), PreConditions{IfMatch: &list})
+	want := s3err.GetPreconditionFailedErr(s3err.ConditionIfMatch)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 
@@ -666,7 +682,7 @@ func TestEvaluateCopySourcePreconditions(t *testing.T) {
 	}
 
 	// a copy passes or fails exactly as a read does, but never with a 304
-	matches := []*string{nil, str(etag), str("invalid"), str("*")}
+	matches := []*string{nil, str(etag), str("invalid"), str("*"), str(`abc", "` + etag), str(`abc", "def`)}
 	dates := []*time.Time{nil, tm(before), tm(lastModified), tm(after)}
 	for _, ifMatch := range matches {
 		for _, ifNoneMatch := range matches {
