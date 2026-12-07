@@ -827,30 +827,57 @@ func TestUploadPartNoClientChecksum(t *testing.T) {
 	}
 }
 
-// A checksum the client sent is still forwarded upstream.
+// A checksum the client sent is still forwarded upstream, both when the client
+// provides the value in a header and when only ChecksumAlgorithm is set so the
+// SDK computes a trailing checksum over TLS.
 func TestUploadPartForwardsClientChecksum(t *testing.T) {
 	body := []byte("part-bytes")
 	const crc32c = "QRUFTw=="
-	p, upstream := newChecksumTestProxy(t, "https://backend.test", nil)
-	_, err := p.UploadPart(context.Background(), &s3.UploadPartInput{
-		Bucket:            aws.String("bucket"),
-		Key:               aws.String("key"),
-		UploadId:          aws.String("upload-id"),
-		PartNumber:        aws.Int32(1),
-		ContentLength:     aws.Int64(int64(len(body))),
-		Body:              unseekableReader{bytes.NewReader(body)},
-		ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c,
-		ChecksumCRC32C:    aws.String(crc32c),
+
+	t.Run("header crc32c", func(t *testing.T) {
+		p, upstream := newChecksumTestProxy(t, "https://backend.test", nil)
+		_, err := p.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:            aws.String("bucket"),
+			Key:               aws.String("key"),
+			UploadId:          aws.String("upload-id"),
+			PartNumber:        aws.Int32(1),
+			ContentLength:     aws.Int64(int64(len(body))),
+			Body:              unseekableReader{bytes.NewReader(body)},
+			ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c,
+			ChecksumCRC32C:    aws.String(crc32c),
+		})
+		if err != nil {
+			t.Fatalf("UploadPart: %v", err)
+		}
+		if got := upstream.header.Get("x-amz-checksum-crc32c"); got != crc32c {
+			t.Errorf("x-amz-checksum-crc32c = %q, want %q (headers=%v)", got, crc32c, upstream.header)
+		}
+		if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+			t.Errorf("unexpected sdk crc32 %q", got)
+		}
 	})
-	if err != nil {
-		t.Fatalf("UploadPart: %v", err)
-	}
-	if got := upstream.header.Get("x-amz-checksum-crc32c"); got != crc32c {
-		t.Errorf("x-amz-checksum-crc32c = %q, want %q (headers=%v)", got, crc32c, upstream.header)
-	}
-	if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
-		t.Errorf("unexpected sdk crc32 %q", got)
-	}
+
+	t.Run("trailing crc32c", func(t *testing.T) {
+		p, upstream := newChecksumTestProxy(t, "https://backend.test", nil)
+		_, err := p.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:            aws.String("bucket"),
+			Key:               aws.String("key"),
+			UploadId:          aws.String("upload-id"),
+			PartNumber:        aws.Int32(1),
+			ContentLength:     aws.Int64(int64(len(body))),
+			Body:              unseekableReader{bytes.NewReader(body)},
+			ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c,
+		})
+		if err != nil {
+			t.Fatalf("UploadPart: %v", err)
+		}
+		if got := upstream.header.Get("x-amz-trailer"); got != "x-amz-checksum-crc32c" {
+			t.Errorf("x-amz-trailer = %q, want %q (headers=%v)", got, "x-amz-checksum-crc32c", upstream.header)
+		}
+		if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+			t.Errorf("unexpected sdk crc32 %q", got)
+		}
+	})
 }
 
 func TestPutObjectChecksums(t *testing.T) {
@@ -860,36 +887,50 @@ func TestPutObjectChecksums(t *testing.T) {
 		name           string
 		endpoint       string
 		contentMD5     *string
+		checksumAlgo   types.ChecksumAlgorithm
 		checksumCRC32C *string
 	}{
 		{name: "tls", endpoint: "https://backend.test"},
 		{name: "plain http", endpoint: "http://backend.test"},
 		{name: "content-md5", endpoint: "https://backend.test", contentMD5: aws.String("CY9rzUYh03PK3k6DJie09g==")},
-		{name: "client crc32c", endpoint: "https://backend.test", checksumCRC32C: aws.String(crc32c)},
+		{name: "client crc32c", endpoint: "https://backend.test", checksumAlgo: types.ChecksumAlgorithmCrc32c, checksumCRC32C: aws.String(crc32c)},
+		{name: "trailing crc32c", endpoint: "https://backend.test", checksumAlgo: types.ChecksumAlgorithmCrc32c},
 	}
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			p, upstream := newChecksumTestProxy(t, tt.endpoint, nil)
+			resp := http.Header{}
+			resp.Set("x-amz-checksum-type", string(types.ChecksumTypeFullObject))
+			p, upstream := newChecksumTestProxy(t, tt.endpoint, resp)
 			input := s3response.PutObjectInput{
-				Bucket:         aws.String("bucket"),
-				Key:            aws.String("key"),
-				ContentLength:  aws.Int64(int64(len(body))),
-				ContentMD5:     tt.contentMD5,
-				ChecksumCRC32C: tt.checksumCRC32C,
-				Body:           unseekableReader{bytes.NewReader(body)},
+				Bucket:            aws.String("bucket"),
+				Key:               aws.String("key"),
+				ContentLength:     aws.Int64(int64(len(body))),
+				ContentMD5:        tt.contentMD5,
+				ChecksumAlgorithm: tt.checksumAlgo,
+				ChecksumCRC32C:    tt.checksumCRC32C,
+				Body:              unseekableReader{bytes.NewReader(body)},
 			}
-			if tt.checksumCRC32C != nil {
-				input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32c
-			}
-			if _, err := p.PutObject(context.Background(), input); err != nil {
+			out, err := p.PutObject(context.Background(), input)
+			if err != nil {
 				t.Fatalf("PutObject: %v", err)
 			}
-			if tt.checksumCRC32C == nil {
+			if out.ChecksumType != types.ChecksumTypeFullObject {
+				t.Errorf("ChecksumType = %q, want %q", out.ChecksumType, types.ChecksumTypeFullObject)
+			}
+			switch {
+			case tt.checksumAlgo == "":
 				assertNoChecksumHeaders(t, upstream.header)
-			} else {
+			case tt.checksumCRC32C != nil:
 				if got := upstream.header.Get("x-amz-checksum-crc32c"); got != crc32c {
 					t.Errorf("x-amz-checksum-crc32c = %q, want %q", got, crc32c)
+				}
+				if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+					t.Errorf("unexpected SDK CRC32 %q", got)
+				}
+			default:
+				if got := upstream.header.Get("x-amz-trailer"); got != "x-amz-checksum-crc32c" {
+					t.Errorf("x-amz-trailer = %q, want %q (headers=%v)", got, "x-amz-checksum-crc32c", upstream.header)
 				}
 				if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
 					t.Errorf("unexpected SDK CRC32 %q", got)
@@ -898,7 +939,11 @@ func TestPutObjectChecksums(t *testing.T) {
 			if got, want := upstream.header.Get("Content-MD5"), aws.ToString(tt.contentMD5); got != want {
 				t.Errorf("Content-MD5 = %q, want %q", got, want)
 			}
-			if !bytes.Equal(upstream.body, body) {
+			if tt.checksumAlgo != "" && tt.checksumCRC32C == nil {
+				if !bytes.Contains(upstream.body, body) {
+					t.Errorf("upstream trailing body %q does not contain %q", upstream.body, body)
+				}
+			} else if !bytes.Equal(upstream.body, body) {
 				t.Errorf("upstream body = %q, want %q", upstream.body, body)
 			}
 		})
