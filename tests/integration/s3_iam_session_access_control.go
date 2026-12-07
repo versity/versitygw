@@ -636,6 +636,83 @@ func S3IAMSession_presigned_url_with_session_credentials(s *S3Conf) error {
 	})
 }
 
+// S3IAMSession_padded_session_token verifies a session whose token
+// MinimumSessionTokenSize padded to the 4096-byte maximum authenticates on
+// S3 like any other, with the token in the X-Amz-Security-Token header and
+// in a presigned URL, and that the same token cut short does not.
+func S3IAMSession_padded_session_token(s *S3Conf) error {
+	testName := "S3IAMSession_padded_session_token"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		session, cleanup, err := newRoleSession(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: "s3:*",
+				Resource: []string{bucketArn(bucket), objectsArn(bucket)},
+			}),
+		}, "")
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		out, err := assumeRoleAs(session.assumedBy, &sts.AssumeRoleInput{
+			RoleArn:                 aws.String(roleArnFor(session.name)),
+			RoleSessionName:         aws.String("padded-" + genRandString(8)),
+			MinimumSessionTokenSize: aws.Int32(4096),
+		})
+		if err != nil {
+			return fmt.Errorf("AssumeRole with MinimumSessionTokenSize 4096: %w", err)
+		}
+		if n := len(aws.ToString(out.Credentials.SessionToken)); n != 4096 {
+			return fmt.Errorf("expected a 4096-byte session token, instead got %d bytes", n)
+		}
+		padded := roleSession(s, session.name, out)
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = padded.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected PutObject with the padded token to succeed: %w", err)
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = padded.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected GetObject with the padded token to succeed: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		presigned, err := s3.NewPresignClient(padded.client).PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket: &bucket, Key: aws.String("obj"),
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("presign: %w", err)
+		}
+		req, err := http.NewRequest(presigned.Method, presigned.URL, nil)
+		if err != nil {
+			return err
+		}
+		req.Header = presigned.SignedHeader
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected the presigned GET with the padded token to succeed, got status %d", resp.StatusCode)
+		}
+
+		truncated := s3ClientWithSessionCreds(s, padded.conf.awsID, padded.conf.awsSecret, padded.sessionToken[:4092])
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = truncated.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidToken)); err != nil {
+			return fmt.Errorf("padded token cut short: %w", err)
+		}
+		return nil
+	})
+}
+
 // S3IAMSession_deleted_role_invalidates_session verifies a session dies with
 // its role, as on AWS: once the role is deleted, S3 answers
 // InvalidAccessKeyId for the session's access key however the request is

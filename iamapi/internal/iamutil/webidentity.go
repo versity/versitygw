@@ -40,7 +40,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/iamapi/iamerr"
-	"github.com/versity/versitygw/iamapi/policy"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -57,6 +56,11 @@ const (
 	MinDurationSeconds     = 900
 	MaxDurationSeconds     = 43200
 	DefaultDurationSeconds = 3600
+
+	// MaxSessionTokenSize is the largest session token STS issues, in
+	// bytes. SessionTokenUtilization is a token's share of it, and
+	// MinimumSessionTokenSize may ask for up to this much.
+	MaxSessionTokenSize = 4096
 
 	// webIdentityExpLeeway is AWS's observed clock-skew allowance for a web
 	// identity token's exp claim: a token expired by less than this is
@@ -163,6 +167,43 @@ func ParseDurationSeconds(ctx fiber.Ctx) (int32, error) {
 	}
 
 	return int32(parsed), nil
+}
+
+// ParseMinimumSessionTokenSize reads the MinimumSessionTokenSize parameter,
+// 0 when it is absent. It only parses, as STS does before it checks any
+// parameter's constraints: a value that is empty or not a 32-bit integer is
+// MalformedInput whatever else is wrong with the request. The value's range
+// is checked by ValidateMinimumSessionTokenSize, after the other
+// parameters', because STS lists it after theirs.
+func ParseMinimumSessionTokenSize(ctx fiber.Ctx) (int32, error) {
+	raw, ok := RequestParam(ctx, "MinimumSessionTokenSize")
+	if !ok {
+		return 0, nil
+	}
+	if raw == "" {
+		debuglogger.Logf("empty MinimumSessionTokenSize value")
+		return 0, iamerr.MalformedInputMissingDecimal()
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		debuglogger.Logf("malformed MinimumSessionTokenSize value %q", raw)
+		return 0, iamerr.MalformedInput()
+	}
+	return int32(parsed), nil
+}
+
+// ValidateMinimumSessionTokenSize checks a parsed MinimumSessionTokenSize
+// against STS's range of 0 to MaxSessionTokenSize.
+func ValidateMinimumSessionTokenSize(size int32) error {
+	if size < 0 {
+		debuglogger.Logf("MinimumSessionTokenSize too low: %d", size)
+		return iamerr.MinimumSessionTokenSizeTooLow(size)
+	}
+	if size > MaxSessionTokenSize {
+		debuglogger.Logf("MinimumSessionTokenSize too high: %d", size)
+		return iamerr.MinimumSessionTokenSizeTooHigh(size)
+	}
+	return nil
 }
 
 // RoleNameFromAssumeArn extracts the role name from a RoleArn of the shape
@@ -352,16 +393,12 @@ func BuildAssumedRoleArn(accountID, roleName, roleSessionName string) string {
 	return fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/%s", accountID, roleName, roleSessionName)
 }
 
-// PackedPolicySize reports the percentage of policy.MaxSessionPolicyBytes
-// sessionPolicy consumes, or nil if no session Policy parameter was
-// supplied at all — matching how AWS omits PackedPolicySize entirely in
-// that case rather than reporting 0%.
-func PackedPolicySize(sessionPolicy string) *int64 {
-	if sessionPolicy == "" {
-		return nil
-	}
-	pct := int64(len(sessionPolicy) * 100 / policy.MaxSessionPolicyBytes)
-	return &pct
+// SessionTokenUtilization reports the percentage of MaxSessionTokenSize
+// sessionToken takes, rounded down. STS reports it as both
+// SessionTokenUtilization and the deprecated PackedPolicySize, with or
+// without a session policy.
+func SessionTokenUtilization(sessionToken string) int32 {
+	return int32(len(sessionToken) * 100 / MaxSessionTokenSize)
 }
 
 // VerifyWebIdentityExpiration checks claims' exp against now, allowing
