@@ -236,12 +236,23 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 			// so another gateway can create the same name in between, and
 			// this cleanup (or the one in DeleteBucket) removes the new
 			// bucket's acl. A live bucket without an acl is treated as
-			// root owned, so the race fails closed: its creator loses
-			// access rather than someone else gaining it. Closing the
+			// root owned, so these acl deletes fail closed: its creator
+			// loses access rather than someone else gaining it. A config
+			// write authorized against the old acl that lands after the
+			// name is recreated is not covered by this. Closing the
 			// window fully needs a lock shared by the gateways.
 			exists, err := s.bucketExists(ctx, *input.Bucket)
 			if err != nil {
-				return handleError(err)
+				// HEAD errors have no body. Any 4xx other than 404
+				// (403 when the bucket is owned by another upstream
+				// account, 301 when it is in another region) still
+				// means the bucket exists. Only 5xx and transport
+				// failures leave it unknown.
+				var re *awshttp.ResponseError
+				if !errors.As(err, &re) || re.HTTPStatusCode() >= http.StatusInternalServerError {
+					return handleError(err)
+				}
+				exists = true
 			}
 			if exists {
 				existing, err := auth.ParseACL(data)
@@ -259,6 +270,10 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 			if err != nil {
 				return handleError(err)
 			}
+		} else if !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			// only a missing acl means the name is free, any other
+			// error leaves it unknown
+			return handleError(err)
 		}
 	}
 

@@ -44,6 +44,8 @@ type metaFakeS3 struct {
 	// deleteObjectFailPrefix, when set, fails the DeleteObject calls for
 	// the keys with this prefix with a 500
 	deleteObjectFailPrefix string
+	// getObjectStatus, when set, answers every GetObject with this status
+	getObjectStatus int
 }
 
 func newMetaFakeS3() *metaFakeS3 {
@@ -116,6 +118,9 @@ func (f *metaFakeS3) Do(req *http.Request) (*http.Response, error) {
 		objs[key] = data
 		return resp(http.StatusOK, nil)
 	case http.MethodGet:
+		if f.getObjectStatus != 0 {
+			return metaXMLErr(req, f.getObjectStatus, "ServiceUnavailable"), nil
+		}
 		data, ok := objs[key]
 		if !ok {
 			return metaXMLErr(req, http.StatusNotFound, "NoSuchKey"), nil
@@ -389,4 +394,76 @@ func TestCreateBucketKeepsMetaOnHeadBucketError(t *testing.T) {
 		t.Fatal("bucket created upstream")
 	}
 	metaAssertKeys(t, fake.metaKeys(), "vgw-meta-acl-unknown", "vgw-meta-cors-unknown")
+}
+
+func TestCreateBucketACLReadErrorFails(t *testing.T) {
+	p, fake := newMetaProxy(t)
+
+	if err := metaCreateBucket(metaAcctCtx("owner"), p, "live", "owner"); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if err := p.PutBucketCors(metaAcctCtx("owner"), "live", []byte("cors")); err != nil {
+		t.Fatalf("PutBucketCors: %v", err)
+	}
+	fake.getObjectStatus = http.StatusServiceUnavailable
+
+	for _, user := range []string{"owner", "other"} {
+		metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx(user), p, "live", user), "ServiceUnavailable")
+	}
+	metaAssertKeys(t, fake.metaKeys(), "vgw-meta-acl-live", "vgw-meta-cors-live")
+	if got := string(fake.buckets[testMetaBucket]["vgw-meta-acl-live"]); got != string(metaACLFor("owner")) {
+		t.Fatalf("acl changed: %q", got)
+	}
+
+	// a free name isn't created either while the acl can't be read
+	if err := metaCreateBucket(metaAcctCtx("other"), p, "free", "other"); err == nil {
+		t.Fatal("CreateBucket succeeded despite the acl read failure")
+	}
+	if _, ok := fake.buckets["free"]; ok {
+		t.Fatal("bucket created upstream")
+	}
+}
+
+func TestCreateBucketHeadBucketNon404TreatedAsExisting(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusMovedPermanently} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			p, fake := newMetaProxy(t)
+			meta := fake.buckets[testMetaBucket]
+			meta["vgw-meta-acl-elsewhere"] = metaACLFor("owner")
+			meta["vgw-meta-cors-elsewhere"] = []byte("cors")
+			fake.headStatus = status
+
+			metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("owner"), p, "elsewhere", "owner"), "BucketAlreadyOwnedByYou")
+			metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("other"), p, "elsewhere", "other"), "BucketAlreadyExists")
+			if _, ok := fake.buckets["elsewhere"]; ok {
+				t.Fatal("bucket created upstream")
+			}
+			metaAssertKeys(t, fake.metaKeys(), "vgw-meta-acl-elsewhere", "vgw-meta-cors-elsewhere")
+			if got := string(meta["vgw-meta-acl-elsewhere"]); got != string(metaACLFor("owner")) {
+				t.Fatalf("acl changed: %q", got)
+			}
+		})
+	}
+}
+
+func TestCreateBucketRollsBackOnOrphanCleanupFailure(t *testing.T) {
+	p, fake := newMetaProxy(t)
+	meta := fake.buckets[testMetaBucket]
+	meta["vgw-meta-policy-orphan"] = []byte("policy")
+	fake.deleteObjectFailPrefix = "vgw-meta-policy-"
+
+	if err := metaCreateBucket(metaAcctCtx("user"), p, "orphan", "user"); err == nil {
+		t.Fatal("CreateBucket succeeded despite the policy delete failure")
+	}
+	if _, ok := fake.buckets["orphan"]; ok {
+		t.Fatal("bucket left upstream after the rollback")
+	}
+	metaAssertKeys(t, fake.metaKeys(), "vgw-meta-policy-orphan")
+
+	// the next create cleans the orphan up
+	fake.deleteObjectFailPrefix = ""
+	if err := metaCreateBucket(metaAcctCtx("user"), p, "orphan", "user"); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	metaAssertKeys(t, fake.metaKeys(), "vgw-meta-acl-orphan")
 }
