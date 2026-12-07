@@ -180,76 +180,67 @@ func TestVersioningDeleteMarkerStaleSidecarClearedOnSameKeyReupload(t *testing.T
 // an existing object that was already deleted succeeds and echoes the
 // versionId, as AWS does, instead of returning InvalidArgument.
 func TestDeleteObjectVersionAlreadyDeleted(t *testing.T) {
-	root := t.TempDir()
-	vdir := filepath.Join(t.TempDir(), "versions")
-	sidecarDir := filepath.Join(t.TempDir(), "sidecar")
-	if err := os.MkdirAll(vdir, 0o755); err != nil {
-		t.Fatalf("mkdir versioning dir: %v", err)
-	}
-	if err := os.MkdirAll(sidecarDir, 0o755); err != nil {
-		t.Fatalf("mkdir sidecar: %v", err)
-	}
+	// New() changes the working directory
+	t.Chdir(t.TempDir())
 
-	sc, err := meta.NewSideCar(sidecarDir)
-	if err != nil {
-		t.Fatalf("new sidecar: %v", err)
-	}
-	p, err := New(root, sc, PosixOpts{
-		ValidateBucketNames: true,
-		VersioningDir:       vdir,
-		SideCarDir:          sidecarDir,
-	})
-	if err != nil {
-		t.Fatalf("new posix: %v", err)
-	}
+	for name, mkMeta := range metaModes(t) {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
+				storer, opts := mkMeta(t)
+				opts.VersioningDir = t.TempDir()
+				return storer, opts
+			})
 
-	ctx := context.Background()
-	bucket, key := "bucket", "object"
-	createTestBucket(t, p, bucket)
-	if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
-		t.Fatalf("put bucket versioning: %v", err)
-	}
+			ctx := context.Background()
+			bucket, key := "bucket", "object"
+			createTestBucket(t, p, bucket)
+			if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
+				t.Fatalf("put bucket versioning: %v", err)
+			}
 
-	put := func(body string) string {
-		t.Helper()
-		out, err := p.PutObject(ctx, s3response.PutObjectInput{
-			Bucket:        &bucket,
-			Key:           &key,
-			Body:          strings.NewReader(body),
-			ContentLength: aws.Int64(int64(len(body))),
+			put := func(body string) string {
+				t.Helper()
+				out, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          strings.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				if err != nil {
+					t.Fatalf("put object %q: %v", body, err)
+				}
+				return out.VersionID
+			}
+
+			v1 := put("one")
+			put("two")
+
+			for i := range 2 {
+				out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    &bucket,
+					Key:       &key,
+					VersionId: &v1,
+				})
+				if err != nil {
+					t.Fatalf("delete #%d: %v", i+1, err)
+				}
+				assert.Equal(t, v1, aws.ToString(out.VersionId), "delete #%d", i+1)
+				assert.False(t, aws.ToBool(out.DeleteMarker), "delete #%d", i+1)
+			}
+
+			// the latest version is untouched
+			out, err := p.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+			if err != nil {
+				t.Fatalf("get object: %v", err)
+			}
+			defer out.Body.Close()
+			body, err := io.ReadAll(out.Body)
+			if err != nil {
+				t.Fatalf("read object body: %v", err)
+			}
+			assert.Equal(t, "two", string(body))
 		})
-		if err != nil {
-			t.Fatalf("put object %q: %v", body, err)
-		}
-		return out.VersionID
 	}
-
-	v1 := put("one")
-	put("two")
-
-	for i := range 2 {
-		out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
-			Bucket:    &bucket,
-			Key:       &key,
-			VersionId: &v1,
-		})
-		if !assert.NoError(t, err, "delete #%d", i+1) {
-			continue
-		}
-		assert.Equal(t, v1, aws.ToString(out.VersionId), "delete #%d", i+1)
-	}
-
-	// the latest version is untouched
-	out, err := p.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
-	if err != nil {
-		t.Fatalf("get object: %v", err)
-	}
-	defer out.Body.Close()
-	body, err := io.ReadAll(out.Body)
-	if err != nil {
-		t.Fatalf("read object body: %v", err)
-	}
-	assert.Equal(t, "two", string(body))
 }
 
 // TestLiveObjVersionIdObjectRemoved verifies that a version id lookup for an
