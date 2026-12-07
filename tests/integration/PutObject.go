@@ -154,6 +154,12 @@ func PutObject_tagging(s *S3Conf) error {
 			expectedErr error
 		}{
 			// success cases
+			{"AWS:x=value", map[string]string{"AWS:x": "value"}, nil},
+			{"aws=value", map[string]string{"aws": "value"}, nil},
+			{"key=aws:x", map[string]string{"key": "aws:x"}, nil},
+			// reserved prefix
+			{"aws:x=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
+			{"aws%3Ax=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
 			{"&", map[string]string{}, nil},
 			{"&&&", map[string]string{}, nil},
 			{"key", map[string]string{"key": ""}, nil},

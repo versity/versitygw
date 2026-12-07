@@ -554,6 +554,13 @@ func CreateBucket_invalid_tags(s *S3Conf) error {
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("comma,separated")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("semicolon;test")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("(parentheses)")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
+			// reserved prefix tests
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrCreateBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("Aws:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			// the whole tag set is validated before the prefix
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("v!")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}, {Key: getPtr("k!"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.CreateBucket(ctx, &s3.CreateBucketInput{

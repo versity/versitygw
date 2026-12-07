@@ -708,3 +708,29 @@ func TestIsValidRange(t *testing.T) {
 		}
 	}
 }
+
+func TestParseObjectTags(t *testing.T) {
+	tests := []struct {
+		tagging string
+		want    map[string]string
+		wantErr error
+	}{
+		{"AWS:x=v", map[string]string{"AWS:x": "v"}, nil},
+		{"aws=v", map[string]string{"aws": "v"}, nil},
+		{"key=aws%3Ax", map[string]string{"key": "aws:x"}, nil},
+		{"aws:x=v", nil, s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", "")},
+		{"aws%3Ax=v", nil, s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", "")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.tagging, func(t *testing.T) {
+			got, err := ParseObjectTags(tt.tagging)
+			if !reflect.DeepEqual(err, tt.wantErr) {
+				t.Fatalf("expected error %v, instead got %v", tt.wantErr, err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("expected %v, instead got %v", tt.want, got)
+			}
+		})
+	}
+}

@@ -1440,7 +1440,7 @@ func TestParseTagging(t *testing.T) {
 			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, strings.Repeat("𝐀", 65), ""),
 		},
 		{
-			name: "reserved aws: tag key prefix",
+			name: "reserved aws: object tag key prefix",
 			args: args{
 				data: s3response.Tagging{
 					TagSet: s3response.TagSet{
@@ -1450,7 +1450,85 @@ func TestParseTagging(t *testing.T) {
 				limit: TagLimitObject,
 			},
 			want:    nil,
-			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "aws:x", ""),
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", ""),
+		},
+		{
+			name: "object tag key prefix is case sensitive",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "AWS:x", Value: "value"}},
+					},
+				},
+				limit: TagLimitObject,
+			},
+			want:    map[string]string{"AWS:x": "value"},
+			wantErr: nil,
+		},
+		{
+			name: "aws without colon is a valid key",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws", Value: "value"}},
+					},
+				},
+				limit: TagLimitObject,
+			},
+			want:    map[string]string{"aws": "value"},
+			wantErr: nil,
+		},
+		{
+			name: "aws: is a valid value",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "key", Value: "aws:x"}},
+					},
+				},
+				limit: TagLimitObject,
+			},
+			want:    map[string]string{"key": "aws:x"},
+			wantErr: nil,
+		},
+		{
+			name: "reserved aws: bucket tag key prefix",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "value"}},
+					},
+				},
+				limit: TagLimitBucket,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketSystemTag, "aws:x", ""),
+		},
+		{
+			name: "bucket tag key prefix is case insensitive",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "Aws:x", Value: "value"}},
+					},
+				},
+				limit: TagLimitBucket,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, "Aws:x", ""),
+		},
+		{
+			name: "bucket tag value is checked before the prefix",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "v!"}},
+					},
+				},
+				limit: TagLimitBucket,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagValue, "aws:x", "v!"),
 		},
 		{
 			name: "invalid long tag key",

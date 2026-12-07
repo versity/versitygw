@@ -874,12 +874,13 @@ func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
 		return nil, s3err.GetAPIError(s3err.ErrMalformedXML)
 	}
 
-	limitErr := s3err.ErrBucketTaggingLimited
+	kind, limitErr := backend.BucketTagSet, s3err.ErrBucketTaggingLimited
 	if limit == TagLimitObject {
+		kind = backend.ObjectTagSet
 		limitErr = s3err.ErrObjectTaggingLimited
 	}
 
-	tagSet, err := backend.ParseTagSet(tagging.Tags, int(limit), limitErr)
+	tagSet, err := backend.ParseTagSet(tagging.Tags, kind, int(limit), limitErr)
 	if err != nil {
 		debuglogger.Logf("invalid tagging: %v", err)
 		return nil, err
