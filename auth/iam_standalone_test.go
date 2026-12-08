@@ -276,8 +276,59 @@ func TestIAMServiceStandaloneStoreFailureIsNotAMissingUser(t *testing.T) {
 			if err == nil {
 				t.Fatal("call succeeded against a failing store")
 			}
-			if errors.Is(err, ErrNoSuchUser) || errors.Is(err, ErrInvalidSessionToken) {
+			if errors.Is(err, ErrNoSuchUser) || errors.Is(err, ErrInvalidSessionToken) || errors.Is(err, ErrExpiredSessionToken) {
 				t.Fatalf("store failure reported as a verdict on the credential: %v", err)
+			}
+		})
+	}
+}
+
+// TestIAMServiceStandaloneExpiredSession covers a session used after it
+// expired, against a real IAM service: with its own token it is
+// ErrExpiredSessionToken, which the S3 pipeline answers as ExpiredToken,
+// whether the request is authenticated or authorized; any other token is
+// ErrInvalidSessionToken.
+func TestIAMServiceStandaloneExpiredSession(t *testing.T) {
+	store, sock := standaloneTestServer(t)
+	session := createStandaloneTestSession(t, store, "reader", "ASIAEXPIRED", "sessionsecret", "token")
+	expireStandaloneTestSession(t, store, session)
+	client := newStandaloneTestClient(t, sock)
+	date := time.Now().UTC().Format(sigv4auth.YYYYMMDD)
+
+	_, _, err := client.DeriveSigningKey(session.AccessKeyId, session.SessionToken, date, "us-east-1", "s3")
+	if !errors.Is(err, ErrExpiredSessionToken) {
+		t.Errorf("DeriveSigningKey = %v, want ErrExpiredSessionToken", err)
+	}
+	_, err = client.EvaluatePolicy(session.AccessKeyId, session.SessionToken, []Action{GetObjectAction}, []string{"arn:aws:s3:::bucket/key"}, nil)
+	if !errors.Is(err, ErrExpiredSessionToken) {
+		t.Errorf("EvaluatePolicy = %v, want ErrExpiredSessionToken", err)
+	}
+	_, _, err = client.DeriveSigningKey(session.AccessKeyId, "other-token", date, "us-east-1", "s3")
+	if !errors.Is(err, ErrInvalidSessionToken) {
+		t.Errorf("DeriveSigningKey with another token = %v, want ErrInvalidSessionToken", err)
+	}
+}
+
+// TestStandaloneResponseErrorExpiredSession pins how the reason an expired
+// session is reported with is read, in both directions of a version skew:
+// an IAM service that predates the reason sends NoSuchIdentity alone, which
+// stays ErrNoSuchUser, and a reason this gateway does not know still leaves
+// an access key that does not resolve.
+func TestStandaloneResponseErrorExpiredSession(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want error
+	}{
+		{name: "expired session", body: `{"error":"x","code":"NoSuchIdentity","reason":"ExpiredToken"}`, want: ErrExpiredSessionToken},
+		{name: "service that predates the reason", body: `{"error":"x","code":"NoSuchIdentity"}`, want: ErrNoSuchUser},
+		{name: "unknown reason", body: `{"error":"x","code":"NoSuchIdentity","reason":"SomethingNewer"}`, want: ErrNoSuchUser},
+		{name: "reason on another code", body: `{"error":"x","code":"InvalidToken","reason":"ExpiredToken"}`, want: ErrInvalidSessionToken},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := standaloneResponseError(private.DerivePath, http.StatusForbidden, []byte(tt.body)); err != tt.want {
+				t.Fatalf("standaloneResponseError(%s) = %v, want %v", tt.body, err, tt.want)
 			}
 		})
 	}
@@ -834,6 +885,18 @@ func createStandaloneTestSession(t *testing.T, store storage.Storer, roleName, a
 		t.Fatalf("CreateSession: %v", err)
 	}
 	return session
+}
+
+// expireStandaloneTestSession makes session one that expired a minute ago,
+// as the IAM service sees it: CreateSession under the same access key id
+// replaces the stored record.
+func expireStandaloneTestSession(t *testing.T, store storage.Storer, session *types.Session) {
+	t.Helper()
+	expired := *session
+	expired.Expiration = time.Now().UTC().Add(-time.Minute)
+	if _, err := store.CreateSession(context.Background(), expired); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
 }
 
 func newStandaloneTestClient(t *testing.T, sock string) *IAMServiceStandalone {

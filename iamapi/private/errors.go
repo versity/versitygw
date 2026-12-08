@@ -24,7 +24,8 @@ import (
 
 // Error codes carried in the JSON error body's "code" field. The S3
 // gateway maps them to distinct S3 errors — CodeNoSuchIdentity to
-// InvalidAccessKeyId, CodeInvalidToken to InvalidToken — so an end user
+// InvalidAccessKeyId (ExpiredToken with ReasonExpiredToken),
+// CodeInvalidToken to InvalidToken — so an end user
 // gets an accurate diagnosis instead of one catch-all. Without them every
 // 403 looks identical on the wire, and a gateway whose own IAM-client
 // credential was rotated would tell the *user* their access key doesn't
@@ -36,6 +37,21 @@ const (
 	CodeProtocolMismatch = "ProtocolMismatch"
 )
 
+// Reasons carried in the JSON error body's "reason" field, which narrows
+// down why an error with a given code occurred.
+//
+// ReasonExpiredToken goes with CodeNoSuchIdentity: the access key names a
+// session that has expired, presented with its own token, which the S3
+// gateway reports as S3's ExpiredToken. It is a reason rather than a code of
+// its own so that it needs no version negotiation. A gateway that predates
+// it does not read the field and answers InvalidAccessKeyId, as it always
+// has for an expired session, where a code it did not know would have made
+// every such request a 500. A service that predates it never sends it, and
+// a gateway then answers InvalidAccessKeyId too.
+const (
+	ReasonExpiredToken = "ExpiredToken"
+)
+
 // privateAPIError is a minimal local error for failures (like a malformed
 // request body) that don't map to any of iamerr's AWS-IAM-specific error
 // codes — this protocol is plain JSON, not the rest of iamapi's
@@ -44,12 +60,14 @@ const (
 type privateAPIError struct {
 	status  int
 	code    string
+	reason  string
 	message string
 }
 
 func (e *privateAPIError) Error() string   { return e.message }
 func (e *privateAPIError) StatusCode() int { return e.status }
 func (e *privateAPIError) Code() string    { return e.code }
+func (e *privateAPIError) Reason() string  { return e.reason }
 
 var (
 	errMalformedRequestBody = &privateAPIError{
@@ -61,6 +79,12 @@ var (
 		status:  http.StatusForbidden,
 		code:    CodeNoSuchIdentity,
 		message: "no identity for the given access key id",
+	}
+	errSessionExpired = &privateAPIError{
+		status:  http.StatusForbidden,
+		code:    CodeNoSuchIdentity,
+		reason:  ReasonExpiredToken,
+		message: "the session the given access key id names has expired",
 	}
 	errInvalidSessionToken = &privateAPIError{
 		status:  http.StatusForbidden,
@@ -91,6 +115,8 @@ func mapResolveError(err error) error {
 		return errNoSuchIdentity
 	case errors.Is(err, iamutil.ErrInvalidSessionToken):
 		return errInvalidSessionToken
+	case errors.Is(err, iamutil.ErrSessionExpired):
+		return errSessionExpired
 	default:
 		return err
 	}
@@ -100,6 +126,12 @@ func mapResolveError(err error) error {
 // for the "code" field of the JSON error body.
 type coder interface {
 	Code() string
+}
+
+// reasoner is implemented by errors that can carry a reason for the
+// "reason" field of the JSON error body; an empty one is left out.
+type reasoner interface {
+	Reason() string
 }
 
 // statusCoder is satisfied by both iamerr.APIError (used by
@@ -112,8 +144,8 @@ type statusCoder interface {
 
 // errorHandler renders any error as a small JSON body with the matching
 // HTTP status (defaulting to 500 for an error with no known status) and,
-// where the error carries one, a machine-readable code the S3 gateway
-// dispatches on.
+// where the error carries them, a machine-readable code and reason the S3
+// gateway dispatches on.
 func (p *PrivateAPI) errorHandler(ctx fiber.Ctx, err error) error {
 	status := http.StatusInternalServerError
 	if sc, ok := err.(statusCoder); ok {
@@ -125,6 +157,9 @@ func (p *PrivateAPI) errorHandler(ctx fiber.Ctx, err error) error {
 	body := map[string]string{"error": err.Error()}
 	if c, ok := err.(coder); ok {
 		body["code"] = c.Code()
+	}
+	if r, ok := err.(reasoner); ok && r.Reason() != "" {
+		body["reason"] = r.Reason()
 	}
 
 	ctx.Status(status)

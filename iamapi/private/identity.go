@@ -16,6 +16,7 @@ package private
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
@@ -78,6 +79,11 @@ func resolveIdentityMetadata(ctx context.Context, store iamutil.IdentityStore, a
 			}
 			if err != nil {
 				return nil, err
+			}
+			// An expired session names no principal, even while the store
+			// keeps its record.
+			if !session.ActiveAt(time.Now().UTC()) {
+				continue
 			}
 			// A session whose role is gone has an access key that no longer
 			// exists, here as everywhere else (see iamutil.SessionRole).
