@@ -60,6 +60,9 @@ services:
       AUTHENTIK_POSTGRESQL__USER: authentik
       AUTHENTIK_POSTGRESQL__PASSWORD: authentik
       AUTHENTIK_SECRET_KEY: webui-e2e-secret-key-not-for-production
+      # authentik will not start without a base URL; this is the address the
+      # browser and the gateway reach it at.
+      AUTHENTIK_WEB__BASE_URL: http://127.0.0.1:26190
       # akadmin's password, for looking around the admin interface, and the
       # API token the tests use to change accounts.
       AUTHENTIK_BOOTSTRAP_PASSWORD: admin
