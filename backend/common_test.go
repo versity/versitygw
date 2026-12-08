@@ -595,7 +595,7 @@ func TestEvaluatePreconditionsETagList(t *testing.T) {
 	errIfMatch := s3err.GetPreconditionFailedErr(s3err.ConditionIfMatch)
 
 	// the header values are passed with the outer quotes already trimmed,
-	// as utils.ParsePreconditionMatchHeaders does
+	// as utils.ParsePreconditionHeaders does
 	for _, tc := range []struct {
 		name string
 		pre  PreConditions
@@ -631,7 +631,12 @@ func TestEvaluatePreconditionsEmptyETagElement(t *testing.T) {
 	got := EvaluatePreconditions("", time.Now(), PreConditions{IfMatch: &list})
 	want := s3err.GetPreconditionFailedErr(s3err.ConditionIfMatch)
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
+		t.Fatalf("if-match: got %v, want %v", got, want)
+	}
+
+	got = EvaluatePreconditions("", time.Now(), PreConditions{IfNoneMatch: &list})
+	if got != nil {
+		t.Fatalf("if-none-match: got %v, want nil", got)
 	}
 }
 

@@ -388,6 +388,17 @@ func presignedAuthHandler(s *S3Conf, testName string, handler func(client *s3.Pr
 }
 
 func createSignedReq(method, endpoint, path, access, secret, service, region, overrideSha256 string, body []byte, date time.Time, headers map[string]string) (*http.Request, error) {
+	header := http.Header{}
+	for key, val := range headers {
+		header.Add(key, val)
+	}
+
+	return createSignedReqWithHeader(method, endpoint, path, access, secret, service, region, overrideSha256, body, date, header)
+}
+
+// createSignedReqWithHeader is createSignedReq for requests which repeat a
+// header line
+func createSignedReqWithHeader(method, endpoint, path, access, secret, service, region, overrideSha256 string, body []byte, date time.Time, headers http.Header) (*http.Request, error) {
 	req, err := http.NewRequest(method, fmt.Sprintf("%v/%v", endpoint, path), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to send the request: %w", err)
@@ -407,8 +418,10 @@ func createSignedReq(method, endpoint, path, access, secret, service, region, ov
 	if service == "s3" {
 		req.Header.Set("X-Amz-Content-Sha256", hexPayload)
 	}
-	for key, val := range headers {
-		req.Header.Add(key, val)
+	for key, vals := range headers {
+		for _, val := range vals {
+			req.Header.Add(key, val)
+		}
 	}
 
 	signErr := signer.SignHTTP(req.Context(), aws.Credentials{AccessKeyID: access, SecretAccessKey: secret}, req, hexPayload, service, region, date)
@@ -1797,7 +1810,7 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 	listFirst := *etag + `,"invalid_etag"`
 	listNoMatch := `"invalid_etag", "other_etag"`
 	listStar := `"invalid_etag", *`
-	weak := "W/" + *etag
+	weak := `W/"` + etagTrimmed + `"`
 
 	// the object hasn't been modified since its Last-Modified date
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)

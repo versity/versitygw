@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +26,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
@@ -415,7 +413,7 @@ func GetObject_conditional_reads(s *S3Conf) error {
 		listFirst := *etag + `,"invalid_etag"`
 		listNoMatch := `"invalid_etag", "other_etag"`
 		listStar := `"invalid_etag", *`
-		weak := "W/" + *etag
+		weak := `W/"` + etagTrimmed + `"`
 
 		// the object hasn't been modified since its Last-Modified date
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -644,8 +642,8 @@ func GetObject_conditional_reads(s *S3Conf) error {
 	})
 }
 
-func ConditionalReads_repeated_header_lines(s *S3Conf) error {
-	testName := "ConditionalReads_repeated_header_lines"
+func GetObject_conditional_reads_repeated_header_lines(s *S3Conf) error {
+	testName := "GetObject_conditional_reads_repeated_header_lines"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		key := "my-obj"
 		obj, err := putObjectWithData(10, &s3.PutObjectInput{
@@ -656,51 +654,58 @@ func ConditionalReads_repeated_header_lines(s *S3Conf) error {
 			return err
 		}
 
+		mp, err := createMp(s3client, bucket, "mp-copy")
+		if err != nil {
+			return err
+		}
+
 		etag := *obj.res.ETag
 		objPath := fmt.Sprintf("%s/%s", bucket, key)
+		copyPath := bucket + "/copy"
+		partPath := fmt.Sprintf("%s/mp-copy?partNumber=1&uploadId=%s", bucket, *mp.UploadId)
+		errCopyIfNoneMatch := s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfNoneMatch)
 
 		for i, test := range []struct {
 			method string
 			path   string
 			header string
 			status int
+			err    s3err.S3Error
 		}{
-			{http.MethodGet, objPath, "If-Match", http.StatusOK},
-			{http.MethodHead, objPath, "If-Match", http.StatusOK},
-			{http.MethodGet, objPath, "If-None-Match", http.StatusNotModified},
-			{http.MethodHead, objPath, "If-None-Match", http.StatusNotModified},
-			{http.MethodPut, bucket + "/copy", "X-Amz-Copy-Source-If-Match", http.StatusOK},
-			{http.MethodPut, bucket + "/copy", "X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed},
+			{http.MethodGet, objPath, "If-Match", http.StatusOK, nil},
+			{http.MethodHead, objPath, "If-Match", http.StatusOK, nil},
+			{http.MethodGet, objPath, "If-None-Match", http.StatusNotModified, nil},
+			{http.MethodHead, objPath, "If-None-Match", http.StatusNotModified, nil},
+			{http.MethodPut, copyPath, "X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
+			{http.MethodPut, copyPath, "X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errCopyIfNoneMatch},
+			{http.MethodPut, partPath, "X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
+			{http.MethodPut, partPath, "X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errCopyIfNoneMatch},
 		} {
 			// the SDK sends a single header line, so sign a raw request
-			req, err := http.NewRequest(test.method, fmt.Sprintf("%s/%s", s.endpoint, test.path), nil)
-			if err != nil {
-				return fmt.Errorf("test case %d failed: %w", i, err)
-			}
+			header := http.Header{}
 			if test.method == http.MethodPut {
-				req.Header.Set("X-Amz-Copy-Source", objPath)
+				header.Set("X-Amz-Copy-Source", objPath)
 			}
-			req.Header.Add(test.header, `"invalid_etag"`)
-			req.Header.Add(test.header, etag)
+			header.Add(test.header, `"invalid_etag"`)
+			header.Add(test.header, etag)
 
-			hash := sha256.Sum256(nil)
-			payloadHash := hex.EncodeToString(hash[:])
-			req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-
-			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-			err = v4.NewSigner().SignHTTP(ctx, aws.Credentials{AccessKeyID: s.awsID, SecretAccessKey: s.awsSecret}, req, payloadHash, "s3", s.awsRegion, time.Now())
+			req, err := createSignedReqWithHeader(test.method, s.endpoint, test.path, s.awsID, s.awsSecret, "s3", s.awsRegion, "", nil, time.Now(), header)
 			if err != nil {
-				cancel()
 				return fmt.Errorf("test case %d failed: %w", i, err)
 			}
 
-			resp, err := s.httpClient.Do(req.WithContext(ctx))
+			resp, err := s.httpClient.Do(req)
 			if err != nil {
-				cancel()
 				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+
+			if test.err != nil {
+				if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+					return fmt.Errorf("test case %d failed: %w", i, err)
+				}
+				continue
 			}
 			resp.Body.Close()
-			cancel()
 
 			if resp.StatusCode != test.status {
 				return fmt.Errorf("test case %d failed: expected status %d, instead got %d", i, test.status, resp.StatusCode)

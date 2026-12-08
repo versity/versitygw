@@ -408,7 +408,7 @@ func HeadObject_conditional_reads(s *S3Conf) error {
 		listFirst := *etag + `,"invalid_etag"`
 		listNoMatch := `"invalid_etag", "other_etag"`
 		listStar := `"invalid_etag", *`
-		weak := "W/" + *etag
+		weak := `W/"` + etagTrimmed + `"`
 
 		// the object hasn't been modified since its Last-Modified date
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
