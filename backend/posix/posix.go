@@ -2096,7 +2096,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 		// List all the versions of the object in the versioning directory
 		versionPath := p.genObjVersionPath(bucket, p.encodeKey(key))
 		dirEnts, err := os.ReadDir(versionPath)
-		if errors.Is(err, fs.ErrNotExist) {
+		if IsEntryGone(err) {
 			return result(false), nil
 		}
 		if err != nil {
@@ -2113,18 +2113,27 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 		var nullObjDelMarker *s3response.DeleteMarkerEntry
 		var nullPos nullVersionPos
 		nf, err := os.Stat(filepath.Join(versionPath, nullVersionId))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil && !IsEntryGone(err) {
 			return nil, err
 		}
-		if err == nil {
-			nullPos, err = p.getNullVersionPos(versionPath, nf)
-			if err != nil {
-				return nil, err
+		// readNullVersion fills in nullPos and the null version, which is
+		// left out of the listing when it's removed while being read
+		readNullVersion := func() error {
+			pos, err := p.getNullVersionPos(versionPath, nf)
+			if IsEntryGone(err) {
+				return nil
 			}
+			if err != nil {
+				return err
+			}
+			nullPos = pos
 
 			isDel, err := p.isObjDeleteMarker(versionPath, nullVersionId)
+			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err) {
+				return nil
+			}
 			if err != nil {
-				return nil, err
+				return err
 			}
 
 			// Check to see if the null versionId object is delete marker or not
@@ -2137,11 +2146,11 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				}
 			} else {
 				etagBytes, err := p.meta.RetrieveAttribute(nil, versionPath, nullVersionId, etagkey)
-				if errors.Is(err, fs.ErrNotExist) {
-					return nil, backend.ErrSkipObj
+				if IsEntryGone(err) {
+					return nil
 				}
 				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-					return nil, fmt.Errorf("get etag: %w", err)
+					return fmt.Errorf("get etag: %w", err)
 				}
 				// note: meta.ErrNoSuchKey will return etagBytes = []byte{}
 				// so this will just set etag to "" if its not already set
@@ -2149,8 +2158,11 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				size := nf.Size()
 				// Retrieve checksum
 				checksum, err := p.retrieveChecksums(nil, versionPath, nullVersionId)
+				if IsEntryGone(err) {
+					return nil
+				}
 				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-					return nil, fmt.Errorf("get checksum: %w", err)
+					return fmt.Errorf("get checksum: %w", err)
 				}
 
 				nullVersionIdObj = &s3response.ObjectVersion{
@@ -2166,6 +2178,12 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 					},
 					ChecksumType: checksum.Type,
 				}
+			}
+			return nil
+		}
+		if err == nil {
+			if err := readNullVersion(); err != nil {
+				return nil, err
 			}
 		}
 
@@ -2207,7 +2225,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			}
 
 			f, err := dEntry.Info()
-			if errors.Is(err, fs.ErrNotExist) {
+			if IsEntryGone(err) {
 				continue
 			}
 			if err != nil {
@@ -2234,8 +2252,8 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			}
 
 			etagBytes, err := p.meta.RetrieveAttribute(nil, versionPath, versionId, etagkey)
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, backend.ErrSkipObj
+			if IsEntryGone(err) {
+				continue
 			}
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 				return nil, fmt.Errorf("get etag: %w", err)
@@ -2245,6 +2263,9 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			etag := string(etagBytes)
 
 			isDel, err := p.isObjDeleteMarker(versionPath, versionId)
+			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -2259,6 +2280,9 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			} else {
 				// Retrieve checksum
 				checksum, err := p.retrieveChecksums(nil, versionPath, versionId)
+				if IsEntryGone(err) {
+					continue
+				}
 				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 					return nil, fmt.Errorf("get checksum: %w", err)
 				}
@@ -6504,25 +6528,16 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 						VersionId:    input.VersionId,
 					}, nil
 				}
+				// read the versions before removing the object, so that a
+				// failed read returns with nothing changed
+				ents, err := readVersionDir(versionPath)
+				if err != nil {
+					return nil, fmt.Errorf("read version dir: %w", err)
+				}
+
 				err = os.Remove(objpath)
 				if err != nil && !errors.Is(err, fs.ErrNotExist) && !isErrNotDir(err) {
 					return nil, fmt.Errorf("remove obj version: %w", err)
-				}
-
-				ents, err := os.ReadDir(versionPath)
-				if errors.Is(err, fs.ErrNotExist) {
-					if err := p.meta.DeleteAttributes(bucket, object); err != nil &&
-						!errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
-						return nil, fmt.Errorf("delete object attributes: %w", err)
-					}
-					p.removeParents(bucket, object)
-					return &s3.DeleteObjectOutput{
-						DeleteMarker: &isDelMarker,
-						VersionId:    input.VersionId,
-					}, nil
-				}
-				if err != nil {
-					return nil, fmt.Errorf("read version dir: %w", err)
 				}
 
 				if len(ents) == 0 {
@@ -6824,16 +6839,59 @@ func (p *Posix) markDeleteMarker(bucket, object, versionId string) error {
 	return nil
 }
 
+// maxVersionDirReadRetries bounds how many times readVersionDir retries
+// ENOTDIR/ESTALE while another node removes the versioning directory.
+const maxVersionDirReadRetries = 10
+
+// readVersionDir returns the entries of the object versioning directory at
+// versionPath, or none if the directory was removed. A shared filesystem can
+// return ENOTDIR or ESTALE while another node removes the directory, possibly
+// also for an rmdir that fails because versions remain, so those errors are
+// retried a few times. The directory only counts as removed once it's not
+// found: the callers change the version history, and must never take a
+// directory that still holds versions for an empty one.
+func readVersionDir(versionPath string) ([]fs.DirEntry, error) {
+	backoffMs := initialBackoffMs
+	for attempt := 0; ; attempt++ {
+		ents, err := os.ReadDir(versionPath)
+		if err == nil {
+			return ents, nil
+		}
+		if versionDirGone(versionPath, err) {
+			// os.ReadDir can return the entries it read before the error
+			return nil, nil
+		}
+		if !IsEntryGone(err) || attempt == maxVersionDirReadRetries {
+			return nil, err
+		}
+		if attempt > 0 {
+			sleepWithJitter(backoffMs)
+			backoffMs = min(backoffMs*2, maxBackoffMs)
+		}
+	}
+}
+
+// versionDirGone reports whether err from reading the version directory at
+// versionPath means that the directory was removed. ENOTDIR and ESTALE only
+// count once an Lstat no longer finds the directory.
+func versionDirGone(versionPath string, err error) bool {
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if !IsEntryGone(err) {
+		return false
+	}
+	_, err = os.Lstat(versionPath)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
 // newestObjVersionId returns the id of the newest version, other than the
 // null version, in the object versioning directory at versionPath, or an
 // empty string if it has none. The entries are named after the version id
 // and os.ReadDir sorts them by name, which puts the ulid version ids in
 // creation order.
 func newestObjVersionId(versionPath string) (string, error) {
-	ents, err := os.ReadDir(versionPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
+	ents, err := readVersionDir(versionPath)
 	if err != nil {
 		return "", err
 	}
@@ -6929,8 +6987,8 @@ func (p *Posix) deleteDirObjectLatestVersion(bucket, key string) error {
 	objpath := p.ObjectPath(bucket, key)
 	versionPath := p.genObjVersionPath(bucket, key)
 
-	ents, err := os.ReadDir(versionPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	ents, err := readVersionDir(versionPath)
+	if err != nil {
 		return fmt.Errorf("read version dir: %w", err)
 	}
 
