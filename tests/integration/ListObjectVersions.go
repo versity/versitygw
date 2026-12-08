@@ -87,6 +87,37 @@ func ListObjectVersions_VD_success(s *S3Conf) error {
 	})
 }
 
+func ListObjectVersions_VD_max_keys_0(s *S3Conf) error {
+	testName := "ListObjectVersions_VD_max_keys_0"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		_, err := putObjects(s3client, []string{"foo", "bar", "baz"}, bucket)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket:  &bucket,
+			MaxKeys: getPtr(int32(0)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Versions) > 0 || len(out.DeleteMarkers) > 0 {
+			return fmt.Errorf("unexpected output for list object versions with max-keys 0")
+		}
+		if out.MaxKeys == nil || *out.MaxKeys != 0 {
+			return fmt.Errorf("expected max-keys to be 0, instead got %v", out.MaxKeys)
+		}
+		if out.IsTruncated == nil || *out.IsTruncated {
+			return fmt.Errorf("expected the result not to be truncated")
+		}
+
+		return nil
+	})
+}
+
 func ListObjectVersions_VD_key_marker(s *S3Conf) error {
 	testName := "ListObjectVersions_VD_key_marker"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

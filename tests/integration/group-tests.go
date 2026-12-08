@@ -371,6 +371,7 @@ func TestListObjectsV2(ts *TestState) {
 	ts.Run(ListObjectsV2_single_dir_object_with_delim_and_prefix)
 	ts.Run(ListObjectsV2_truncated_common_prefixes)
 	ts.Run(ListObjectsV2_all_objs_max_keys)
+	ts.Run(ListObjectsV2_max_keys_0)
 	ts.Run(ListObjectsV2_exceeding_max_keys)
 	ts.Run(ListObjectsV2_list_all_objs)
 	ts.Run(ListObjectsV2_full_pagination)
@@ -394,6 +395,7 @@ func TestListObjectsV2(ts *TestState) {
 func TestListObjectVersions_VD(ts *TestState) {
 	ts.Run(ListObjectVersions_VD_success)
 	ts.Run(ListObjectVersions_VD_key_marker)
+	ts.Run(ListObjectVersions_VD_max_keys_0)
 }
 
 func TestDeleteObject(ts *TestState) {
@@ -3535,6 +3537,7 @@ func GetIntTests() IntTests {
 		"ListObjectsV2_single_dir_object_with_delim_and_prefix":                            ListObjectsV2_single_dir_object_with_delim_and_prefix,
 		"ListObjectsV2_truncated_common_prefixes":                                          ListObjectsV2_truncated_common_prefixes,
 		"ListObjectsV2_all_objs_max_keys":                                                  ListObjectsV2_all_objs_max_keys,
+		"ListObjectsV2_max_keys_0":                                                         ListObjectsV2_max_keys_0,
 		"ListObjectsV2_list_all_objs":                                                      ListObjectsV2_list_all_objs,
 		"ListObjectsV2_full_pagination":                                                    ListObjectsV2_full_pagination,
 		"ListObjectsV2_pagination_with_delimiter":                                          ListObjectsV2_pagination_with_delimiter,
@@ -3543,6 +3546,7 @@ func GetIntTests() IntTests {
 		"ListObjectsV2_with_checksum":                                                      ListObjectsV2_with_checksum,
 		"ListObjectVersions_VD_success":                                                    ListObjectVersions_VD_success,
 		"ListObjectVersions_VD_key_marker":                                                 ListObjectVersions_VD_key_marker,
+		"ListObjectVersions_VD_max_keys_0":                                                 ListObjectVersions_VD_max_keys_0,
 		"DeleteObject_non_existing_object":                                                 DeleteObject_non_existing_object,
 		"DeleteObject_directory_object_noslash":                                            DeleteObject_directory_object_noslash,
 		"DeleteObject_non_empty_dir_obj":                                                   DeleteObject_non_empty_dir_obj,

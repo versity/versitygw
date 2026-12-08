@@ -560,9 +560,6 @@ func (s *S3Proxy) CompleteMultipartUpload(ctx context.Context, input *s3.Complet
 	if input.IfNoneMatch != nil && *input.IfNoneMatch == "" {
 		input.IfNoneMatch = nil
 	}
-	if input.MpuObjectSize != nil && *input.MpuObjectSize == 0 {
-		input.MpuObjectSize = nil
-	}
 	if input.SSECustomerAlgorithm != nil && *input.SSECustomerAlgorithm == "" {
 		input.SSECustomerAlgorithm = nil
 	}
