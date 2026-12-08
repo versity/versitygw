@@ -2068,7 +2068,10 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 	sort.Slice(parts, func(i, j int) bool {
 		return parts[i].PartNumber < parts[j].PartNumber
 	})
-	if int32(len(parts)) > maxParts {
+	if maxParts == 0 {
+		// an empty page is complete: there is no marker to resume from
+		parts = parts[:0]
+	} else if int32(len(parts)) > maxParts {
 		parts = parts[:maxParts]
 		nextPartNumberMarker = parts[len(parts)-1].PartNumber
 		isTruncated = true
