@@ -76,6 +76,16 @@ func PutBucketTagging_long_tags(s *S3Conf) error {
 	})
 }
 
+// overLimitTags returns 51 bucket tags, the last one with the given key
+func overLimitTags(key string) []types.Tag {
+	tags := make([]types.Tag, 0, 51)
+	for i := range 50 {
+		tags = append(tags, types.Tag{Key: getPtr(fmt.Sprintf("key-%v", i)), Value: getPtr("value")})
+	}
+
+	return append(tags, types.Tag{Key: &key, Value: getPtr("value")})
+}
+
 func PutBucketTagging_invalid_tags(s *S3Conf) error {
 	testName := "PutBucketTagging_invalid_tags"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -113,6 +123,14 @@ func PutBucketTagging_invalid_tags(s *S3Conf) error {
 			// the whole tag set is validated before the prefix
 			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("v!")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}, {Key: getPtr("k!"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
+			// the mixed-case prefix is checked tag by tag
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}, {Key: getPtr("k!"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}, {Key: getPtr("k"), Value: getPtr("v!")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}, {Key: getPtr("AWS:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}, {Key: getPtr("AWS:y"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			// both prefix checks precede the tag count limit
+			{overLimitTags("aws:x"), s3err.GetAPIError(s3err.ErrBucketSystemTag)},
+			{overLimitTags("AWS:x"), s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
@@ -204,6 +222,8 @@ func PutBucketTagging_invalid_tag_error_fields(s *S3Conf) error {
 			{"<Tag><Key>key!</Key><Value>value</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "key!", "")},
 			{"<Tag><Key>key</Key><Value>value!</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrInvalidTagValue, "key", "value!")},
 			{"<Tag><Key>key</Key><Value>a</Value></Tag><Tag><Key>key</Key><Value>b</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrDuplicateTagKey, "key", "")},
+			{"<Tag><Key>aws:x</Key><Value>value</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrBucketSystemTag, "aws:x", "")},
+			{"<Tag><Key>AWS:x</Key><Value>value</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, "AWS:x", "")},
 			// the tags are validated before the tag count
 			{overLimit.String(), s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "", "")},
 			// a missing Key or Value element fails ahead of any tag check

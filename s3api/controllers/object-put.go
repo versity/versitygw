@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3api/middlewares"
@@ -74,7 +75,7 @@ func (c S3ApiController) PutObjectTagging(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	tagging, err := utils.ParseTagging(ctx.BodyRaw(), utils.TagLimitObject)
+	tagging, err := utils.ParseTagging(ctx.BodyRaw(), backend.ObjectTagSet)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
