@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -387,9 +388,7 @@ func TestCreateBucketKeepsMetaOnHeadBucketError(t *testing.T) {
 	meta["vgw-meta-cors-unknown"] = []byte("cors")
 	fake.headStatus = http.StatusInternalServerError
 
-	if err := metaCreateBucket(metaAcctCtx("newuser"), p, "unknown", "newuser"); err == nil {
-		t.Fatal("CreateBucket succeeded despite the HeadBucket failure")
-	}
+	metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("newuser"), p, "unknown", "newuser"), "InternalServerError")
 	if _, ok := fake.buckets["unknown"]; ok {
 		t.Fatal("bucket created upstream")
 	}
@@ -466,4 +465,37 @@ func TestCreateBucketRollsBackOnOrphanCleanupFailure(t *testing.T) {
 		t.Fatalf("CreateBucket: %v", err)
 	}
 	metaAssertKeys(t, fake.metaKeys(), "vgw-meta-acl-orphan")
+}
+
+func metaRootCtx(access, root string) context.Context {
+	ctx := metaAcctCtx(access)
+	//lint:ignore SA1029 the backend reads the root access key under this string key
+	return context.WithValue(ctx, string(httpctx.ContextKeyRootAccessKey), root)
+}
+
+func TestCreateBucketWithoutACLExistingUpstreamIsRootOwned(t *testing.T) {
+	p, fake := newMetaProxy(t)
+	// created directly on the upstream: no acl in the meta bucket
+	fake.buckets["direct"] = map[string][]byte{}
+
+	metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("root", "root"), p, "direct", "root"), "BucketAlreadyOwnedByYou")
+	metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "direct", "other"), "BucketAlreadyExists")
+	// without a known root account nobody owns it
+	metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx(""), p, "direct", ""), "BucketAlreadyExists")
+	metaAssertKeys(t, fake.metaKeys())
+
+	for _, status := range []int{http.StatusForbidden, http.StatusMovedPermanently} {
+		fake.headStatus = status
+		metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "elsewhere", "other"), "BucketAlreadyExists")
+	}
+	if _, ok := fake.buckets["elsewhere"]; ok {
+		t.Fatal("bucket created upstream")
+	}
+
+	fake.headStatus = http.StatusInternalServerError
+	metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "unknown", "other"), "InternalServerError")
+	if _, ok := fake.buckets["unknown"]; ok {
+		t.Fatal("bucket created upstream")
+	}
+	metaAssertKeys(t, fake.metaKeys())
 }

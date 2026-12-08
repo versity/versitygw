@@ -224,56 +224,67 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 
 	if s.metaBucket != "" {
 		data, err := s.getMetaBucketObjData(ctx, *input.Bucket, metaPrefixAcl, true)
-		if err == nil {
-			// The acl object exists. When the upstream bucket exists too,
-			// the name is taken. Otherwise the meta objects outlived the
-			// bucket (the cleanup after DeleteBucket was missed, or the
-			// bucket was deleted upstream): remove them so the name can be
-			// reused.
-			//
-			// With several gateways sharing the meta bucket this is racy:
-			// nothing ties the HeadBucket 404 to the deletes that follow,
-			// so another gateway can create the same name in between, and
-			// this cleanup (or the one in DeleteBucket) removes the new
-			// bucket's acl. A live bucket without an acl is treated as
-			// root owned, so these acl deletes fail closed: its creator
-			// loses access rather than someone else gaining it. A config
-			// write authorized against the old acl that lands after the
-			// name is recreated is not covered by this. Closing the
-			// window fully needs a lock shared by the gateways.
-			exists, err := s.bucketExists(ctx, *input.Bucket)
-			if err != nil {
-				// HEAD errors have no body. Any 4xx other than 404
-				// (403 when the bucket is owned by another upstream
-				// account, 301 when it is in another region) still
-				// means the bucket exists. Only 5xx and transport
-				// failures leave it unknown.
-				var re *awshttp.ResponseError
-				if !errors.As(err, &re) || re.HTTPStatusCode() >= http.StatusInternalServerError {
-					return handleError(err)
-				}
-				exists = true
+		hasAcl := err == nil
+		if !hasAcl && !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			// only a missing acl means the name may be free, any other
+			// error leaves it unknown
+			return handleError(err)
+		}
+
+		// When the upstream bucket exists, the name is taken, with or
+		// without an acl: a bucket without one (created directly on the
+		// upstream, or whose acl was removed by the race below) is root
+		// owned. Otherwise any meta objects outlived the bucket (the
+		// cleanup after DeleteBucket was missed, or the bucket was
+		// deleted upstream): remove them so the name can be reused.
+		//
+		// With several gateways sharing the meta bucket this is racy:
+		// nothing ties the HeadBucket 404 to the deletes that follow,
+		// so another gateway can create the same name in between, and
+		// this cleanup (or the one in DeleteBucket) removes the new
+		// bucket's acl. A live bucket without an acl is treated as
+		// root owned, so these acl deletes fail closed: its creator
+		// loses access rather than someone else gaining it. A config
+		// write authorized against the old acl that lands after the
+		// name is recreated is not covered by this. Closing the
+		// window fully needs a lock shared by the gateways.
+		exists, err := s.bucketExists(ctx, *input.Bucket)
+		if err != nil {
+			// HEAD errors have no body. Any 4xx other than 404
+			// (403 when the bucket is owned by another upstream
+			// account, 301 when it is in another region) still
+			// means the bucket exists. Only 5xx and transport
+			// failures leave it unknown.
+			var re *awshttp.ResponseError
+			if !errors.As(err, &re) || re.HTTPStatusCode() >= http.StatusInternalServerError {
+				return handleError(err)
 			}
-			if exists {
+			exists = true
+		}
+		if exists {
+			var owner string
+			if hasAcl {
 				existing, err := auth.ParseACL(data)
 				if err != nil {
 					return err
 				}
-
-				if existing.Owner == acct.Access {
-					return s3err.GetBucketErr(s3err.ErrBucketAlreadyOwnedByYou, *input.Bucket)
-				}
-				return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, *input.Bucket)
+				owner = existing.Owner
+			}
+			if owner == "" {
+				owner, _ = ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string)
 			}
 
+			if owner != "" && owner == acct.Access {
+				return s3err.GetBucketErr(s3err.ErrBucketAlreadyOwnedByYou, *input.Bucket)
+			}
+			return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, *input.Bucket)
+		}
+
+		if hasAcl {
 			err = s.deleteBucketMeta(ctx, *input.Bucket)
 			if err != nil {
 				return handleError(err)
 			}
-		} else if !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
-			// only a missing acl means the name is free, any other
-			// error leaves it unknown
-			return handleError(err)
 		}
 	}
 
