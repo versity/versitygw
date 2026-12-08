@@ -441,6 +441,7 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_should_replace_tagging)
 	ts.Run(CopyObject_should_copy_tagging)
 	ts.Run(CopyObject_invalid_tagging_directive)
+	ts.Run(CopyObject_range_headers)
 	ts.Run(CopyObject_to_itself_with_new_metadata)
 	ts.Run(CopyObject_long_metadata)
 	ts.Run(CopyObject_copy_source_starting_with_slash)
@@ -3601,6 +3602,7 @@ func GetIntTests() IntTests {
 		"CopyObject_should_replace_tagging":                                                CopyObject_should_replace_tagging,
 		"CopyObject_should_copy_tagging":                                                   CopyObject_should_copy_tagging,
 		"CopyObject_invalid_tagging_directive":                                             CopyObject_invalid_tagging_directive,
+		"CopyObject_range_headers":                                                         CopyObject_range_headers,
 		"CopyObject_long_metadata":                                                         CopyObject_long_metadata,
 		"CopyObject_to_itself_with_new_metadata":                                           CopyObject_to_itself_with_new_metadata,
 		"CopyObject_copy_source_starting_with_slash":                                       CopyObject_copy_source_starting_with_slash,

@@ -562,6 +562,28 @@ func (c S3ApiController) PutObjectAcl(ctx fiber.Ctx) (*Response, error) {
 	}, err
 }
 
+// copyObjectRangeErr returns the error S3 gives a CopyObject sent with a
+// range: CopyObject copies a whole object, and a part of an object is copied
+// with UploadPartCopy. Every value of each header is looked at, so an empty
+// first value doesn't hide a range sent after it.
+func copyObjectRangeErr(ctx fiber.Ctx) error {
+	for _, hdr := range []struct {
+		name string
+		code s3err.InvalidArgErrorCode
+	}{
+		{"Range", s3err.InvalidArgCopyObjectRange},
+		{"X-Amz-Copy-Source-Range", s3err.InvalidArgCopyObjectSourceRange},
+	} {
+		for _, value := range ctx.Request().Header.PeekAll(hdr.name) {
+			if len(value) != 0 {
+				debuglogger.Logf("copy object with a %v header: %s", hdr.name, value)
+				return s3err.GetInvalidArgumentErr(hdr.code, string(value))
+			}
+		}
+	}
+	return nil
+}
+
 func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 	bucket := ctx.Params("bucket")
 	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
@@ -657,6 +679,15 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 				BucketOwner: parsedAcl.Owner,
 			},
 		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgTaggingDirective, string(taggingDirective))
+	}
+
+	err = copyObjectRangeErr(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
 	}
 
 	err = utils.ValidateWebsiteRedirectLocation(websiteRedirectLocation)

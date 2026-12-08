@@ -211,6 +211,49 @@ func CopyObject_invalid_tagging_directive(s *S3Conf) error {
 	})
 }
 
+func CopyObject_range_headers(s *S3Conf) error {
+	testName := "CopyObject_range_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, dstObj := "source-object", "destination-object"
+		_, err := putObjects(s3client, []string{srcObj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		for _, test := range []struct {
+			header string
+			code   s3err.InvalidArgErrorCode
+		}{
+			{"Range", s3err.InvalidArgCopyObjectRange},
+			{"x-amz-copy-source-range", s3err.InvalidArgCopyObjectSourceRange},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:     &bucket,
+				Key:        &dstObj,
+				CopySource: getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
+			}, withRequestHeader(test.header, "bytes=0-3"))
+			cancel()
+			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(test.code, "bytes=0-3")); err != nil {
+				return fmt.Errorf("%v: %w", test.header, err)
+			}
+
+			// nothing is copied
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &dstObj,
+			})
+			cancel()
+			if err := checkSdkApiErr(err, "NotFound"); err != nil {
+				return fmt.Errorf("%v: %w", test.header, err)
+			}
+		}
+
+		return nil
+	})
+}
+
 func CopyObject_should_copy_tagging(s *S3Conf) error {
 	testName := "CopyObject_should_copy_tagging"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

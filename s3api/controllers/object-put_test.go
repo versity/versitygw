@@ -1144,6 +1144,42 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 			},
 		},
 		{
+			name: "range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket/object",
+					"Range":             "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRange, "bytes=0-3"),
+			},
+		},
+		{
+			name: "copy source range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectSourceRange, "bytes=0-3"),
+			},
+		},
+		{
 			name: "invalid checksum algorithm",
 			input: testInput{
 				locals: defaultLocals,
