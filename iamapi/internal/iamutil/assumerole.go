@@ -67,9 +67,25 @@ func IsArnShaped(value string) bool {
 }
 
 // NewSession builds a session of role with freshly generated credentials,
-// valid for durationSeconds from now, whose session token is at least
-// minTokenSize characters long. It is not stored.
+// issued at now and valid for durationSeconds from then, whose session token
+// is at least minTokenSize characters long. It is not stored.
+//
+// now is the moment the session is minted, so a caller takes it once every
+// check that could still refuse the request has passed. Taking it when the
+// request arrived instead would date the session before a revocation cutoff
+// (see condition.TokenIssueTimeKey) that fell while the request was being
+// checked, and the session would be refused although it was issued after
+// the cutoff.
+//
+// The issue time is rounded down to the second, as AWS rounds it, and the
+// expiration is counted from that second, so the issue time always equals
+// Expiration minus durationSeconds. As on AWS, a cutoff with a fraction of a
+// second therefore also refuses the sessions issued later in that second,
+// while a cutoff on a whole second splits sessions exactly at the instant it
+// names.
 func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now time.Time, durationSeconds, minTokenSize int32) (types.Session, error) {
+	issued := now.UTC().Truncate(time.Second)
+
 	accessKeyID, err := GenerateTempAccessKeyID()
 	if err != nil {
 		return types.Session{}, err
@@ -91,8 +107,8 @@ func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now tim
 		RoleName:        role.RoleName,
 		RoleID:          role.RoleID,
 		RoleSessionName: roleSessionName,
-		CreateDate:      now,
-		Expiration:      now.Add(time.Duration(durationSeconds) * time.Second),
+		CreateDate:      issued,
+		Expiration:      issued.Add(time.Duration(durationSeconds) * time.Second),
 		Policy:          sessionPolicy,
 	}, nil
 }

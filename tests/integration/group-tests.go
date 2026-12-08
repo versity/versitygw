@@ -1929,6 +1929,9 @@ func TestIAMAssumeRole(ts *TestState) {
 	ts.Run(IAMAssumeRole_role_chaining_duration_limit)
 	ts.Run(IAMAssumeRole_session_of_deleted_role)
 	ts.Run(IAMAssumeRole_trust_policy_update_takes_effect)
+	ts.Run(IAMAssumeRole_revoke_older_sessions_control_plane)
+	ts.Run(IAMAssumeRole_revoke_older_sessions_chaining_refused)
+	ts.Run(IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff)
 }
 
 func TestIAMAssumeRoleWithWebIdentity(ts *TestState) {
@@ -2124,6 +2127,9 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_padded_session_token)
 	ts.Run(S3IAMSession_deleted_role_invalidates_session)
 	ts.Run(S3IAMSession_chained_session_outlives_source_role)
+	ts.Run(S3IAMSession_revoke_older_sessions_role_policy)
+	ts.Run(S3IAMSession_revoke_older_sessions_long_term_user_unaffected)
+	ts.Run(S3IAMSession_revoke_older_sessions_bucket_policy)
 	ts.Run(S3IAMSession_create_bucket_via_role_policy)
 	ts.Run(S3IAMSession_governance_bypass_via_role_policy)
 	ts.Run(S3IAMSession_delete_objects_authorizes_each_key)
@@ -2651,6 +2657,9 @@ func GetIntTests() IntTests {
 		"S3IAMSession_create_bucket_via_role_policy":                                       S3IAMSession_create_bucket_via_role_policy,
 		"S3IAMSession_deleted_role_invalidates_session":                                    S3IAMSession_deleted_role_invalidates_session,
 		"S3IAMSession_chained_session_outlives_source_role":                                S3IAMSession_chained_session_outlives_source_role,
+		"S3IAMSession_revoke_older_sessions_role_policy":                                   S3IAMSession_revoke_older_sessions_role_policy,
+		"S3IAMSession_revoke_older_sessions_long_term_user_unaffected":                     S3IAMSession_revoke_older_sessions_long_term_user_unaffected,
+		"S3IAMSession_revoke_older_sessions_bucket_policy":                                 S3IAMSession_revoke_older_sessions_bucket_policy,
 		"S3IAMSession_presigned_url_with_session_credentials":                              S3IAMSession_presigned_url_with_session_credentials,
 		"S3IAMSession_padded_session_token":                                                S3IAMSession_padded_session_token,
 		"S3IAMSession_missing_and_wrong_security_token":                                    S3IAMSession_missing_and_wrong_security_token,
@@ -3191,6 +3200,9 @@ func GetIntTests() IntTests {
 		"IAMAssumeRole_role_chaining_duration_limit":                                       IAMAssumeRole_role_chaining_duration_limit,
 		"IAMAssumeRole_session_of_deleted_role":                                            IAMAssumeRole_session_of_deleted_role,
 		"IAMAssumeRole_trust_policy_update_takes_effect":                                   IAMAssumeRole_trust_policy_update_takes_effect,
+		"IAMAssumeRole_revoke_older_sessions_control_plane":                                IAMAssumeRole_revoke_older_sessions_control_plane,
+		"IAMAssumeRole_revoke_older_sessions_chaining_refused":                             IAMAssumeRole_revoke_older_sessions_chaining_refused,
+		"IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff":          IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff,
 		"IAMAssumeRoleWithWebIdentity_missing_role_arn":                                    IAMAssumeRoleWithWebIdentity_missing_role_arn,
 		"IAMAssumeRoleWithWebIdentity_role_arn_too_short":                                  IAMAssumeRoleWithWebIdentity_role_arn_too_short,
 		"IAMAssumeRoleWithWebIdentity_malformed_duration":                                  IAMAssumeRoleWithWebIdentity_malformed_duration,

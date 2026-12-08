@@ -99,6 +99,14 @@ type Account struct {
 	// done — see Principals.matchFor.
 	Arn     string `json:"-"`
 	RoleArn string `json:"-"`
+
+	// TokenIssueTime is when a session's credentials were issued, the
+	// aws:TokenIssueTime a bucket policy can test. Like Arn, only the
+	// standalone IAM service client sets it, and only for a session; it is
+	// zero for everything else. A session with a zero TokenIssueTime has an
+	// issue time the IAM service did not report, because it is older than
+	// this field (see accountConditionContext).
+	TokenIssueTime time.Time `json:"-"`
 }
 
 // String elides the two credential-bearing fields so an Account can't leak

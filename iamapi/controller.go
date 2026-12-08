@@ -1463,8 +1463,7 @@ func (c IAMApiController) AssumeRole(ctx fiber.Ctx) (*Response, error) {
 		}
 	}
 
-	now := time.Now().UTC().Truncate(time.Second)
-	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, now, durationSeconds, minTokenSize)
+	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, time.Now(), durationSeconds, minTokenSize)
 	if err != nil {
 		return nil, err
 	}
@@ -1683,7 +1682,11 @@ func (c IAMApiController) AssumeRoleWithWebIdentity(ctx fiber.Ctx) (*Response, e
 		return nil, err
 	}
 
-	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, now, durationSeconds, minTokenSize)
+	// now was read before the trust policy was evaluated and before the
+	// provider's keys were fetched to verify the token's signature, which
+	// can take seconds. The session is issued only now, so it gets the
+	// current time instead.
+	session, err := iamutil.NewSession(role, roleSessionName, sessionPolicy, time.Now(), durationSeconds, minTokenSize)
 	if err != nil {
 		return nil, err
 	}

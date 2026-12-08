@@ -3037,6 +3037,13 @@ func genRandString(length int) string {
 	return string(result)
 }
 
+// waitUntilPast returns once the clock has passed t.
+func waitUntilPast(t time.Time) {
+	if d := time.Until(t); d >= 0 {
+		time.Sleep(d + 100*time.Millisecond)
+	}
+}
+
 const (
 	credAccess int = iota
 	credDate
