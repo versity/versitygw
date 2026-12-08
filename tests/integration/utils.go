@@ -3370,6 +3370,80 @@ func createDeleteMarker(client *s3.Client, bucket, object string) (string, error
 	return *out.VersionId, nil
 }
 
+// createDeletedVersions puts versions of obj, deletes some of them and returns
+// the version ids which don't refer to any version of obj anymore.
+func createDeletedVersions(s3client *s3.Client, bucket, obj, otherObj string) ([]string, error) {
+	versions, err := createObjVersions(s3client, bucket, obj, 3)
+	if err != nil {
+		return nil, err
+	}
+	otherVersions, err := createObjVersions(s3client, bucket, otherObj, 1)
+	if err != nil {
+		return nil, err
+	}
+
+	deleteObj := func(versionId *string) (*s3.DeleteObjectOutput, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		defer cancel()
+		return s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    &bucket,
+			Key:       &obj,
+			VersionId: versionId,
+		})
+	}
+
+	// a non-latest version and the latest one
+	nonLatest, latest := versions[0].VersionId, versions[2].VersionId
+	for _, versionId := range []*string{nonLatest, latest} {
+		if _, err := deleteObj(versionId); err != nil {
+			return nil, err
+		}
+	}
+
+	// a delete marker
+	markerId, err := createDeleteMarker(s3client, bucket, obj)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := deleteObj(&markerId); err != nil {
+		return nil, err
+	}
+
+	return []string{
+		getString(nonLatest),
+		getString(latest),
+		markerId,
+		// obj has no null version
+		"null",
+		// a version id of another key
+		getString(otherVersions[0].VersionId),
+	}, nil
+}
+
+func listAllObjVersions(s3client *s3.Client, bucket string) (*s3.ListObjectVersionsOutput, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		Bucket: &bucket,
+	})
+}
+
+func checkObjVersionsUnchanged(s3client *s3.Client, bucket string, before *s3.ListObjectVersionsOutput) error {
+	after, err := listAllObjVersions(s3client, bucket)
+	if err != nil {
+		return err
+	}
+	if !compareVersions(before.Versions, after.Versions) {
+		return fmt.Errorf("expected the object versions to be %v, instead got %v",
+			before.Versions, after.Versions)
+	}
+	if !compareDelMarkers(before.DeleteMarkers, after.DeleteMarkers) {
+		return fmt.Errorf("expected the delete markers to be %v, instead got %v",
+			before.DeleteMarkers, after.DeleteMarkers)
+	}
+	return nil
+}
+
 // objDataLen returns the data length to upload for key: a directory
 // object can't hold data
 func objDataLen(key string, lgth int64) int64 {
