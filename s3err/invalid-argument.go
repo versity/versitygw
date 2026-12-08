@@ -83,8 +83,8 @@ const (
 	InvalidArgEncodingType
 	InvalidArgRange
 	InvalidArgChecksumMode
-	InvalidArgCopyObjectRange
-	InvalidArgCopyObjectSourceRange
+	InvalidArgCopyObjectRangeHeader
+	InvalidArgCopyObjectCopySourceRangeHeader
 )
 
 var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
@@ -180,11 +180,11 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 		Description:  "Value for x-amz-checksum-mode is invalid.",
 		ArgumentName: "x-amz-checksum-mode",
 	},
-	InvalidArgCopyObjectRange: {
+	InvalidArgCopyObjectRangeHeader: {
 		Description:  "RANGE is not supported in Copy!",
 		ArgumentName: "Range",
 	},
-	InvalidArgCopyObjectSourceRange: {
+	InvalidArgCopyObjectCopySourceRangeHeader: {
 		Description:  "Illegal copy header",
 		ArgumentName: "x-amz-copy-source-range",
 	},

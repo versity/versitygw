@@ -15,6 +15,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -215,42 +216,122 @@ func CopyObject_range_headers(s *S3Conf) error {
 	testName := "CopyObject_range_headers"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcObj, dstObj := "source-object", "destination-object"
-		_, err := putObjects(s3client, []string{srcObj}, bucket)
+		srcData := []byte("0123456789")
+		_, err := s3client.PutObject(context.Background(), &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &srcObj,
+			Body:   bytes.NewReader(srcData),
+		})
 		if err != nil {
 			return err
 		}
 
-		for _, test := range []struct {
-			header string
-			code   s3err.InvalidArgErrorCode
+		testuser := getUser("user")
+		err = createUsers(s, []user{testuser})
+		if err != nil {
+			return err
+		}
+
+		copySource := fmt.Sprintf("%v/%v", bucket, srcObj)
+		rangeErr := func(value string) s3err.S3Error {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, value)
+		}
+		copySourceRangeErr := func(value string) s3err.S3Error {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, value)
+		}
+
+		for i, test := range []struct {
+			headers    map[string]string
+			asTestUser bool
+			err        s3err.S3Error
 		}{
-			{"Range", s3err.InvalidArgCopyObjectRange},
-			{"x-amz-copy-source-range", s3err.InvalidArgCopyObjectSourceRange},
+			{map[string]string{"Range": "bytes=0-3"}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"X-Amz-Copy-Source-Range": "bytes=0-3"}, false, copySourceRangeErr("bytes=0-3")},
+			// a header sent with an empty value is refused too
+			{map[string]string{"Range": ""}, false, rangeErr("")},
+			{map[string]string{"X-Amz-Copy-Source-Range": ""}, false, copySourceRangeErr("")},
+			// x-amz-copy-source-range is reported before Range
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Copy-Source-Range": "bytes=4-7"}, false, copySourceRangeErr("bytes=4-7")},
+			// the range is refused before any other check of the request
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Metadata-Directive": "invalid"}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Copy-Source": bucket}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"Range": "bytes=0-3"}, true, rangeErr("bytes=0-3")},
 		} {
-			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-			_, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:     &bucket,
-				Key:        &dstObj,
-				CopySource: getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
-			}, withRequestHeader(test.header, "bytes=0-3"))
-			cancel()
-			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(test.code, "bytes=0-3")); err != nil {
-				return fmt.Errorf("%v: %w", test.header, err)
+			if _, ok := test.headers["X-Amz-Copy-Source"]; !ok {
+				test.headers["X-Amz-Copy-Source"] = copySource
+			}
+			access, secret := s.awsID, s.awsSecret
+			if test.asTestUser {
+				access, secret = testuser.access, testuser.secret
+			}
+			req, err := createSignedReq(http.MethodPut, s.endpoint, fmt.Sprintf("%s/%s", bucket, dstObj),
+				access, secret, "s3", s.awsRegion, "", nil, time.Now(), test.headers)
+			if err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
 			}
 
 			// nothing is copied
-			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
 				Bucket: &bucket,
 				Key:    &dstObj,
 			})
 			cancel()
+			if err == nil {
+				return fmt.Errorf("test case %v: expected the destination object not to exist", i)
+			}
 			if err := checkSdkApiErr(err, "NotFound"); err != nil {
-				return fmt.Errorf("%v: %w", test.header, err)
+				return fmt.Errorf("test case %v: %w", i, err)
 			}
 		}
 
-		return nil
+		// UploadPartCopy takes no Range header either, but S3 ignores it
+		// there and copies the whole source
+		mp, err := createMp(s3client, bucket, dstObj)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:     &bucket,
+			Key:        &dstObj,
+			CopySource: &copySource,
+			UploadId:   mp.UploadId,
+			PartNumber: getPtr(int32(1)),
+		}, withRequestHeader("Range", "bytes=0-3"))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("upload part copy with a range header: %w", err)
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		parts, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   &bucket,
+			Key:      &dstObj,
+			UploadId: mp.UploadId,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(parts.Parts) != 1 || parts.Parts[0].Size == nil || *parts.Parts[0].Size != int64(len(srcData)) {
+			return fmt.Errorf("expected one part of %v bytes, instead got %v", len(srcData), parts.Parts)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+			Bucket:   &bucket,
+			Key:      &dstObj,
+			UploadId: mp.UploadId,
+		})
+		cancel()
+		return err
 	})
 }
 
