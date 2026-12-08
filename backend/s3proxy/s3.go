@@ -803,6 +803,21 @@ func (s *S3Proxy) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3re
 	}, nil
 }
 
+// upstreamUploadOptions streams the unseekable body with an unsigned payload.
+// When the client sent no checksum, it also keeps the SDK from adding its
+// default CRC32, so the upstream answers as it would answer the client directly.
+func upstreamUploadOptions(algo types.ChecksumAlgorithm) []func(*s3.Options) {
+	optFns := []func(*s3.Options){
+		s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
+	}
+	if algo == "" {
+		optFns = append(optFns, func(o *s3.Options) {
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		})
+	}
+	return optFns
+}
+
 func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s3.UploadPartOutput, error) {
 	if *input.Bucket == s.metaBucket {
 		return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -853,11 +868,7 @@ func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 		input.SSECustomerKeyMD5 = nil
 	}
 
-	// streaming backend is not seekable,
-	// use unsigned payload for streaming ops
-	output, err := s.client.UploadPart(ctx, input, s3.WithAPIOptions(
-		v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware,
-	))
+	output, err := s.client.UploadPart(ctx, input, upstreamUploadOptions(input.ChecksumAlgorithm)...)
 	return output, handleError(err)
 }
 
@@ -1078,8 +1089,6 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		}
 	}
 
-	// streaming backend is not seekable,
-	// use unsigned payload for streaming ops
 	output, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:                    input.Bucket,
 		Key:                       input.Key,
@@ -1121,9 +1130,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		SSEKMSEncryptionContext:   input.SSEKMSEncryptionContext,
 		SSEKMSKeyId:               input.SSEKMSKeyId,
 		WebsiteRedirectLocation:   input.WebsiteRedirectLocation,
-	}, s3.WithAPIOptions(
-		v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware,
-	))
+	}, upstreamUploadOptions(input.ChecksumAlgorithm)...)
 	if err != nil {
 		return s3response.PutObjectOutput{}, handleError(err)
 	}
@@ -1146,6 +1153,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		ChecksumXXHASH64:  output.ChecksumXXHASH64,
 		ChecksumXXHASH3:   output.ChecksumXXHASH3,
 		ChecksumXXHASH128: output.ChecksumXXHASH128,
+		ChecksumType:      output.ChecksumType,
 		Size:              output.Size,
 
 		SSECustomerAlgorithm: output.SSECustomerAlgorithm,

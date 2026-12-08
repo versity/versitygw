@@ -940,6 +940,7 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 			Bucket:                    &bucket,
 			Key:                       &key,
 			ContentLength:             &contentLength,
+			ContentMD5:                utils.GetStringPtr(ctx.Get("Content-MD5")),
 			ContentType:               &contentType,
 			ContentEncoding:           &contentEncoding,
 			ContentDisposition:        &contentDisposition,
