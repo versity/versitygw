@@ -601,6 +601,7 @@ func TestListParts(ts *TestState) {
 	ts.Run(ListParts_invalid_part_number_marker)
 	ts.Run(ListParts_default_max_parts)
 	ts.Run(ListParts_exceeding_max_parts)
+	ts.Run(ListParts_zero_max_parts)
 	ts.Run(ListParts_truncated)
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
@@ -3724,6 +3725,7 @@ func GetIntTests() IntTests {
 		"ListParts_invalid_max_parts":                                                      ListParts_invalid_max_parts,
 		"ListParts_invalid_part_number_marker":                                             ListParts_invalid_part_number_marker,
 		"ListParts_default_max_parts":                                                      ListParts_default_max_parts,
+		"ListParts_zero_max_parts":                                                         ListParts_zero_max_parts,
 		"ListParts_truncated":                                                              ListParts_truncated,
 		"ListParts_with_checksums":                                                         ListParts_with_checksums,
 		"ListParts_null_checksums":                                                         ListParts_null_checksums,

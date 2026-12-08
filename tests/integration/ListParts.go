@@ -258,6 +258,69 @@ func ListParts_exceeding_max_parts(s *S3Conf) error {
 	})
 }
 
+func ListParts_zero_max_parts(s *S3Conf) error {
+	testName := "ListParts_zero_max_parts"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		out, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		_, _, err = uploadParts(s3client, 10*1024*1024, 2, bucket, obj, *out.UploadId)
+		if err != nil {
+			return err
+		}
+
+		for _, tc := range []struct {
+			marker     *string
+			wantMarker string
+		}{
+			{marker: nil, wantMarker: "0"},
+			{marker: getPtr("1"), wantMarker: "1"},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			res, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:           &bucket,
+				Key:              &obj,
+				UploadId:         out.UploadId,
+				MaxParts:         getPtr(int32(0)),
+				PartNumberMarker: tc.marker,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+
+			if len(res.Parts) != 0 {
+				return fmt.Errorf("expected 0 parts, instead got %v", len(res.Parts))
+			}
+			if res.IsTruncated == nil {
+				return fmt.Errorf("unexpected nil is-truncated")
+			}
+			if *res.IsTruncated {
+				return fmt.Errorf("expected is-truncated to be false")
+			}
+			if res.MaxParts == nil {
+				return fmt.Errorf("unexpected nil max-parts")
+			}
+			if *res.MaxParts != 0 {
+				return fmt.Errorf("expected max-parts to be 0, instead got %v", *res.MaxParts)
+			}
+			if getString(res.NextPartNumberMarker) != "0" {
+				return fmt.Errorf("expected next part number marker to be 0, instead got %v",
+					getString(res.NextPartNumberMarker))
+			}
+			if getString(res.PartNumberMarker) != tc.wantMarker {
+				return fmt.Errorf("expected part number marker to be %v, instead got %v",
+					tc.wantMarker, getString(res.PartNumberMarker))
+			}
+		}
+
+		return nil
+	})
+}
+
 func ListParts_truncated(s *S3Conf) error {
 	testName := "ListParts_truncated"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

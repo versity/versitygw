@@ -2021,6 +2021,19 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 	if input.MaxParts != nil {
 		maxParts = *input.MaxParts
 	}
+	if maxParts == 0 {
+		// S3 answers max-parts=0 with an empty page that isn't truncated.
+		return s3response.ListPartsResult{
+			Bucket:               *input.Bucket,
+			Key:                  *input.Key,
+			Parts:                []s3response.Part{},
+			NextPartNumberMarker: 0,
+			PartNumberMarker:     partNumberMarker,
+			IsTruncated:          false,
+			MaxParts:             0,
+			StorageClass:         types.StorageClassStandard,
+		}, nil
+	}
 
 	resp, blockListErr := client.GetBlockList(ctx, blockblob.BlockListTypeUncommitted, nil)
 	if blockListErr != nil {
@@ -2068,10 +2081,7 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 	sort.Slice(parts, func(i, j int) bool {
 		return parts[i].PartNumber < parts[j].PartNumber
 	})
-	if maxParts == 0 {
-		// an empty page is complete: there is no marker to resume from
-		parts = parts[:0]
-	} else if int32(len(parts)) > maxParts {
+	if int32(len(parts)) > maxParts {
 		parts = parts[:maxParts]
 		nextPartNumberMarker = parts[len(parts)-1].PartNumber
 		isTruncated = true

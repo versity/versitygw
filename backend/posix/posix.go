@@ -4118,7 +4118,7 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 		func(i int, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })
 
 	oldLen := len(parts)
-	if maxParts > 0 && len(parts) > maxParts {
+	if len(parts) > maxParts {
 		parts = parts[:maxParts]
 	}
 	newLen := len(parts)
@@ -4130,7 +4130,7 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 
 	return s3response.ListPartsResult{
 		Bucket:               bucket,
-		IsTruncated:          oldLen != newLen,
+		IsTruncated:          maxParts != 0 && oldLen != newLen,
 		Key:                  object,
 		MaxParts:             maxParts,
 		NextPartNumberMarker: nextpart,
