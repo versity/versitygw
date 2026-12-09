@@ -5897,3 +5897,13 @@ func sendGetPartRequest(s *S3Conf, bucket, key, query string, headers map[string
 
 	return s.httpClient.Do(req)
 }
+
+// overLimitTags returns 51 bucket tags, the last one with the given key
+func overLimitTags(key string) []types.Tag {
+	tags := make([]types.Tag, 0, 51)
+	for i := range 50 {
+		tags = append(tags, types.Tag{Key: getPtr(fmt.Sprintf("key-%v", i)), Value: getPtr("value")})
+	}
+
+	return append(tags, types.Tag{Key: &key, Value: getPtr("value")})
+}

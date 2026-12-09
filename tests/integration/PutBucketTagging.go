@@ -76,16 +76,6 @@ func PutBucketTagging_long_tags(s *S3Conf) error {
 	})
 }
 
-// overLimitTags returns 51 bucket tags, the last one with the given key
-func overLimitTags(key string) []types.Tag {
-	tags := make([]types.Tag, 0, 51)
-	for i := range 50 {
-		tags = append(tags, types.Tag{Key: getPtr(fmt.Sprintf("key-%v", i)), Value: getPtr("value")})
-	}
-
-	return append(tags, types.Tag{Key: &key, Value: getPtr("value")})
-}
-
 func PutBucketTagging_invalid_tags(s *S3Conf) error {
 	testName := "PutBucketTagging_invalid_tags"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
