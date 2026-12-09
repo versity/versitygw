@@ -49,7 +49,7 @@ list_parts_with_user() {
 }
 
 list_parts_rest() {
-  if ! check_param_count_gt "bucket name, key, upload ID, callback, other params" 4 $#; then
+  if ! check_param_count_ge "bucket name, key, upload ID, callback, other params" 4 $#; then
     return 1
   fi
   local bucket_name="$1" key="$2" upload_id="$3" callback="$4" params=("${@:5}")

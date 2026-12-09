@@ -139,7 +139,7 @@ list_objects_with_prefix() {
 }
 
 list_objects_rest() {
-  if ! check_param_count_gt "bucket, callback, params (optional)" 2 $#; then
+  if ! check_param_count_ge "bucket, callback, params (optional)" 2 $#; then
     return 1
   fi
   env_params="BUCKET_NAME=$1 $3"
@@ -152,7 +152,7 @@ list_objects_rest() {
 }
 
 list_objects_rest_go() {
-  if ! check_param_count_gt "bucket, callback, params (optional)" 2 $#; then
+  if ! check_param_count_ge "bucket, callback, params (optional)" 2 $#; then
     return 1
   fi
   local bucket="$1" callback="$2" params=(${@:3})

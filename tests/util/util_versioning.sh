@@ -160,7 +160,7 @@ parse_versions_rest() {
 }
 
 get_and_check_versions_rest() {
-  if ! check_param_count_gt "bucket, key, count, expected islatest/expected id equal to null pairs" 5 $#; then
+  if ! check_param_count_ge "bucket, key, count, expected islatest/expected id equal to null pairs" 5 $#; then
     return 1
   fi
   local bucket="$1" key="$2" expected_count="$3" expected_pairs=("${@:4}")

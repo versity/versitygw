@@ -141,7 +141,7 @@ send_rest_command_expect_error() {
 }
 
 send_rest_command_expect_error_callback() {
-  if ! check_param_count_gt "env vars, script, expected HTTP code, expected error, expected message, callback, params" 5 $#; then
+  if ! check_param_count_ge "env vars, script, expected HTTP code, expected error, expected message, callback, params" 5 $#; then
     return 1
   fi
   local env_vars="$1" script="$2" expected_http_code="$3" expected_error="$4" expected_message="$5" callback="$6" params=("${@:7}")
@@ -224,7 +224,7 @@ send_rest_command_expect_success() {
 }
 
 send_rest_command_expect_success_callback() {
-  if ! check_param_count_gt "env vars, script, response code, callback fn (optional), callback params (optional)" 3 $#; then
+  if ! check_param_count_ge "env vars, script, response code, callback fn (optional), callback params (optional)" 3 $#; then
     return 1
   fi
   local env_vars="$1" script="$2" expected_response_code="$3" callback="$4" callback_params=("${@:5}")
@@ -339,7 +339,7 @@ send_rest_go_command_expect_error() {
 }
 
 send_rest_go_command_expect_error_code_callback() {
-  if ! check_param_count_gt "expected http code, expected error code, callback, params" 3 $#; then
+  if ! check_param_count_ge "expected http code, expected error code, callback, params" 3 $#; then
     return 1
   fi
   local expected_http_code="$1" expected_error_code="$2" callback="$3" params=("${@:4}")
@@ -455,7 +455,7 @@ get_callback_params() {
 }
 
 send_rest_go_command_callback() {
-  if ! check_param_count_gt "response code, callback, params" 2 $#; then
+  if ! check_param_count_ge "response code, callback, params" 2 $#; then
     return 1
   fi
 
@@ -543,7 +543,7 @@ check_argument_name_and_value() {
 }
 
 send_rest_go_command_expect_error_with_arg_name_value() {
-  if ! check_param_count_gt "response code, error code, message, arg name, arg value, params" 5 $#; then
+  if ! check_param_count_ge "response code, error code, message, arg name, arg value, params" 5 $#; then
     return 1
   fi
   if ! send_rest_go_command_expect_error_callback "$1" "$2" "$3" "check_argument_name_and_value" "${@:6}" "--" "$4" "$5"; then
@@ -564,7 +564,7 @@ check_specific_argument_name_and_value() {
 }
 
 send_rest_go_command_expect_error_with_specific_arg_name_value() {
-  if ! check_param_count_gt "response code, error code, message, arg name, arg value, params" 5 $#; then
+  if ! check_param_count_ge "response code, error code, message, arg name, arg value, params" 5 $#; then
     return 1
   fi
   if ! send_rest_go_command_expect_error_callback "$1" "$2" "$3" "check_specific_argument_name_and_value" "${@:6}" "--" "$4" "$5"; then
@@ -575,7 +575,7 @@ send_rest_go_command_expect_error_with_specific_arg_name_value() {
 }
 
 check_specific_argument_names_and_values() {
-  if ! check_param_count_gt "data file, arg names and values" 1 $#; then
+  if ! check_param_count_ge "data file, arg names and values" 1 $#; then
     return 1
   fi
   local data_file="$1"
@@ -592,7 +592,7 @@ check_specific_argument_names_and_values() {
 }
 
 send_rest_go_command_expect_error_with_specific_arg_names_values() {
-  if ! check_param_count_gt "response code, error code, message, arg count, pairs of arg names and values, params" 6 $#; then
+  if ! check_param_count_ge "response code, error code, message, arg count, pairs of arg names and values, params" 6 $#; then
     return 1
   fi
   if ! send_rest_go_command_expect_error_callback "$1" "$2" "$3" "check_specific_argument_names_and_values" "${@:((5+$4))}" "--" "${@:5:$4}"; then
@@ -614,7 +614,7 @@ check_header_key_and_value() {
 }
 
 send_rest_go_command_check_header_key_and_value() {
-  if ! check_param_count_gt "response code, header key, header values, params" 3 $#; then
+  if ! check_param_count_ge "response code, header key, header values, params" 3 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "$1" "check_header_key_and_value" "${@:4}" "--" "$2" "$3"; then
@@ -625,7 +625,7 @@ send_rest_go_command_check_header_key_and_value() {
 }
 
 send_rest_go_command_write_response_to_file() {
-  if ! check_param_count_gt "file, params" 2 $#; then
+  if ! check_param_count_ge "file, params" 2 $#; then
     return 1
   fi
   if ! response=$(rest_go_command_perform_send "${@:2}" "-outputFile" "$1" 2>&1); then
@@ -636,7 +636,7 @@ send_rest_go_command_write_response_to_file() {
 }
 
 check_header_keys_and_values() {
-  if ! check_param_count_gt "data file, header/key value pairs" 1 $#; then
+  if ! check_param_count_ge "data file, header/key value pairs" 1 $#; then
     return 1
   fi
 
@@ -706,7 +706,7 @@ check_header_keys_and_values() {
 #   1 - at least one specified pair is present
 #   2 - other error (param count, malformed pairs)
 check_header_keys_and_values_not_present() {
-  if ! check_param_count_gt "data file, header/key value pairs" 1 $#; then
+  if ! check_param_count_ge "data file, header/key value pairs" 1 $#; then
     return 2
   fi
 
@@ -756,7 +756,7 @@ check_header_keys_and_values_not_present() {
 }
 
 check_for_key_and_value_within_pairs() {
-  if ! check_param_count_gt "read key, read value, full set of key/value pairs" 2 $#; then
+  if ! check_param_count_ge "read key, read value, full set of key/value pairs" 2 $#; then
     return 2
   fi
 

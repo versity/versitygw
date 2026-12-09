@@ -15,7 +15,7 @@
 # under the License.
 
 build_xpath_string() {
-  if ! check_param_count_gt "XML tree" 1 $#; then
+  if ! check_param_count_ge "XML tree" 1 $#; then
     return 1
   fi
   local response xpath
@@ -30,7 +30,7 @@ build_xpath_string() {
 }
 
 get_xpath_segment() {
-  if ! check_param_count_gt "XML element name" 1 $#; then
+  if ! check_param_count_ge "XML element name" 1 $#; then
     return 1
   fi
   if [ "$1" == "" ]; then
@@ -46,7 +46,7 @@ get_xpath_segment() {
 
 
 build_xpath_string_for_element() {
-  if ! check_param_count_gt "XML tree" 1 $#; then
+  if ! check_param_count_ge "XML tree" 1 $#; then
     return 1
   fi
   local xpath='//'
@@ -65,7 +65,7 @@ build_xpath_string_for_element() {
 }
 
 get_inner_xpath_string_for_element() {
-  if ! check_param_count_gt "compare element, XML tree" 2 $#; then
+  if ! check_param_count_ge "compare element, XML tree" 2 $#; then
     return 1
   fi
   local xpath='['
@@ -84,7 +84,7 @@ get_inner_xpath_string_for_element() {
 }
 
 check_xml_element_inside_string() {
-  if ! check_param_count_gt "string, expected value, XML tree" 3 $#; then
+  if ! check_param_count_ge "string, expected value, XML tree" 3 $#; then
     return 1
   fi
   local response xml_value
@@ -103,7 +103,7 @@ check_xml_element_inside_string() {
 }
 
 get_elements_inside_string() {
-  if ! check_param_count_gt "string, XML tree" 2 $#; then
+  if ! check_param_count_ge "string, XML tree" 2 $#; then
     return 1
   fi
 
@@ -127,7 +127,7 @@ get_elements_inside_string() {
 }
 
 get_element_text_inside_string() {
-  if ! check_param_count_gt "string, XML tree" 2 $#; then
+  if ! check_param_count_ge "string, XML tree" 2 $#; then
     return 1
   fi
   local response xpath result

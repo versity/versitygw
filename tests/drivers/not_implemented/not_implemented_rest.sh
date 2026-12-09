@@ -18,7 +18,7 @@ source ./tests/rest_scripts/rest.sh
 source ./tests/drivers/put_bucket_ownership_controls/put_bucket_ownership_controls_rest.sh
 
 send_not_implemented_expect_failure() {
-  if ! check_param_count_gt "parameters" 1 $#; then
+  if ! check_param_count_ge "parameters" 1 $#; then
     return 1
   fi
   if ! curl_command=$(generate_go_command -awsAccessKeyId "$AWS_ACCESS_KEY_ID" \

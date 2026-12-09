@@ -67,7 +67,7 @@ check_object_lock_config_enabled_rest() {
 }
 
 check_object_lock_config_go() {
-  if ! check_param_count_gt "bucket, additional params (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket, additional params (optional)" 1 $#; then
     return 1
   fi
   local bucket="$1" params=("${@:2}")

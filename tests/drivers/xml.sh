@@ -17,7 +17,7 @@
 source ./tests/drivers/xml_string.sh
 
 check_for_empty_or_nonexistent_element() {
-  if ! check_param_count_gt "data file, XML tree" 2 $#; then
+  if ! check_param_count_ge "data file, XML tree" 2 $#; then
     return 1
   fi
   local response
@@ -43,7 +43,7 @@ check_for_empty_or_nonexistent_element() {
 }
 
 get_element() {
-  if ! check_param_count_gt "data file, XML tree" 2 $#; then
+  if ! check_param_count_ge "data file, XML tree" 2 $#; then
     return 1
   fi
 
@@ -64,7 +64,7 @@ get_element() {
 }
 
 get_element_text() {
-  if ! check_param_count_gt "data file, XML tree" 2 $#; then
+  if ! check_param_count_ge "data file, XML tree" 2 $#; then
     return 1
   fi
 
@@ -94,7 +94,7 @@ get_element_text() {
 }
 
 check_xml_element() {
-  if ! check_param_count_gt "data source, expected value, XML tree" 3 $#; then
+  if ! check_param_count_ge "data source, expected value, XML tree" 3 $#; then
     return 1
   fi
   if ! xml_val=$(get_element_text "$1" "${@:3}" 2>&1); then
@@ -178,7 +178,7 @@ check_xml_error_contains_with_single_error_field() {
 }
 
 check_if_element_exists() {
-  if ! check_param_count_gt "data file, element, XML tree" 3 $#; then
+  if ! check_param_count_ge "data file, element, XML tree" 3 $#; then
     return 2
   fi
   local response xpath data_file search_string
@@ -209,7 +209,7 @@ check_if_element_exists() {
 }
 
 verify_element_doesnt_exist() {
-  if ! check_param_count_gt "data file, element, xml tree" 3 $#; then
+  if ! check_param_count_ge "data file, element, xml tree" 3 $#; then
     return 1
   fi
   if check_if_element_exists "$1" "$2" "${@:3}"; then
@@ -315,7 +315,7 @@ compare_data_with_xml_file() {
 }
 
 get_element_with_matching_inner_value() {
-  if ! check_param_count_gt "data file, matching value, outer value, with inner value separated by '--'" 4 $#; then
+  if ! check_param_count_ge "data file, matching value, outer value, with inner value separated by '--'" 4 $#; then
     return 1
   fi
   local outer_params=() inner_params=() separator_found=false
@@ -378,7 +378,7 @@ check_validity_and_or_parse_xml_data() {
 }
 
 check_element_count() {
-  if ! check_param_count_gt "data file, expected count, XML tree" 2 $#; then
+  if ! check_param_count_ge "data file, expected count, XML tree" 2 $#; then
     return 1
   fi
   if ! xpath=$(build_xpath_string_for_element "${@:3}" 2>&1); then
