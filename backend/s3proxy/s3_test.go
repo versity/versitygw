@@ -15,6 +15,7 @@
 package s3proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -705,6 +706,247 @@ func TestCopyChecksSourceExpectedBucketOwner(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// recordingChecksumClient records the upload request the gateway sends
+// upstream and answers with a fixed set of response headers, standing in for
+// S3.
+type recordingChecksumClient struct {
+	header http.Header
+	body   []byte
+	resp   http.Header
+}
+
+func (c *recordingChecksumClient) Do(req *http.Request) (*http.Response, error) {
+	c.header = req.Header.Clone()
+	if req.Body != nil {
+		b, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		c.body = b
+	}
+	h := c.resp.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	h.Set("ETag", `"etag"`)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     h,
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}, nil
+}
+
+// unseekableReader hides Seek, like the request body the gateway streams
+// upstream in production.
+type unseekableReader struct{ r io.Reader }
+
+func (u unseekableReader) Read(p []byte) (int, error) { return u.r.Read(p) }
+
+func newChecksumTestProxy(t *testing.T, endpoint string, resp http.Header) (*S3Proxy, *recordingChecksumClient) {
+	t.Helper()
+	upstream := &recordingChecksumClient{resp: resp}
+	client := s3.New(s3.Options{
+		Region:                     "us-east-1",
+		BaseEndpoint:               aws.String(endpoint),
+		UsePathStyle:               true,
+		Credentials:                credentials.NewStaticCredentialsProvider("access", "secret", ""),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenSupported,
+		HTTPClient:                 upstream,
+	})
+	p, err := NewWithClient(context.Background(), client, "")
+	if err != nil {
+		t.Fatalf("NewWithClient: %v", err)
+	}
+	return p, upstream
+}
+
+func assertNoChecksumHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	for k := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-checksum-") ||
+			lk == "x-amz-trailer" ||
+			lk == "x-amz-sdk-checksum-algorithm" {
+			t.Errorf("upstream request has %s: %q", k, h.Get(k))
+		}
+	}
+}
+
+// When the client sent no checksum, the gateway must not add the SDK's
+// default CRC32: the upstream then answers as it would answer the client
+// directly, and its response is passed through untouched.
+func TestUploadPartNoClientChecksum(t *testing.T) {
+	body := []byte("part-bytes")
+	cases := []struct {
+		name       string
+		endpoint   string
+		contentMD5 *string
+	}{
+		{name: "tls", endpoint: "https://backend.test"},
+		{name: "plain http", endpoint: "http://backend.test"},
+		{name: "content-md5", endpoint: "https://backend.test",
+			contentMD5: aws.String("CY9rzUYh03PK3k6DJie09g==")},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			// e.g. an upload created with a FULL_OBJECT CRC32 checksum
+			resp := http.Header{}
+			resp.Set("x-amz-checksum-crc32", "upstream==")
+			p, upstream := newChecksumTestProxy(t, tt.endpoint, resp)
+			out, err := p.UploadPart(context.Background(), &s3.UploadPartInput{
+				Bucket:        aws.String("bucket"),
+				Key:           aws.String("key"),
+				UploadId:      aws.String("upload-id"),
+				PartNumber:    aws.Int32(1),
+				ContentLength: aws.Int64(int64(len(body))),
+				ContentMD5:    tt.contentMD5,
+				Body:          unseekableReader{bytes.NewReader(body)},
+			})
+			if err != nil {
+				t.Fatalf("UploadPart: %v", err)
+			}
+			assertNoChecksumHeaders(t, upstream.header)
+			if tt.contentMD5 != nil && upstream.header.Get("Content-Md5") != *tt.contentMD5 {
+				t.Errorf("Content-MD5 = %q, want %q", upstream.header.Get("Content-Md5"), *tt.contentMD5)
+			}
+			if !bytes.Equal(upstream.body, body) {
+				t.Errorf("upstream body = %q, want %q", upstream.body, body)
+			}
+			if got := aws.ToString(out.ChecksumCRC32); got != "upstream==" {
+				t.Errorf("response crc32 = %q, want upstream value passed through", got)
+			}
+			if aws.ToString(out.ETag) == "" {
+				t.Error("ETag must still be returned")
+			}
+		})
+	}
+}
+
+// A checksum the client sent is still forwarded upstream, both when the client
+// provides the value in a header and when only ChecksumAlgorithm is set so the
+// SDK computes a trailing checksum over TLS.
+func TestUploadPartForwardsClientChecksum(t *testing.T) {
+	body := []byte("part-bytes")
+	const crc32c = "QRUFTw=="
+
+	t.Run("header crc32c", func(t *testing.T) {
+		p, upstream := newChecksumTestProxy(t, "https://backend.test", nil)
+		_, err := p.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:            aws.String("bucket"),
+			Key:               aws.String("key"),
+			UploadId:          aws.String("upload-id"),
+			PartNumber:        aws.Int32(1),
+			ContentLength:     aws.Int64(int64(len(body))),
+			Body:              unseekableReader{bytes.NewReader(body)},
+			ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c,
+			ChecksumCRC32C:    aws.String(crc32c),
+		})
+		if err != nil {
+			t.Fatalf("UploadPart: %v", err)
+		}
+		if got := upstream.header.Get("x-amz-checksum-crc32c"); got != crc32c {
+			t.Errorf("x-amz-checksum-crc32c = %q, want %q (headers=%v)", got, crc32c, upstream.header)
+		}
+		if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+			t.Errorf("unexpected sdk crc32 %q", got)
+		}
+	})
+
+	t.Run("trailing crc32c", func(t *testing.T) {
+		p, upstream := newChecksumTestProxy(t, "https://backend.test", nil)
+		_, err := p.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:            aws.String("bucket"),
+			Key:               aws.String("key"),
+			UploadId:          aws.String("upload-id"),
+			PartNumber:        aws.Int32(1),
+			ContentLength:     aws.Int64(int64(len(body))),
+			Body:              unseekableReader{bytes.NewReader(body)},
+			ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c,
+		})
+		if err != nil {
+			t.Fatalf("UploadPart: %v", err)
+		}
+		if got := upstream.header.Get("x-amz-trailer"); got != "x-amz-checksum-crc32c" {
+			t.Errorf("x-amz-trailer = %q, want %q (headers=%v)", got, "x-amz-checksum-crc32c", upstream.header)
+		}
+		if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+			t.Errorf("unexpected sdk crc32 %q", got)
+		}
+	})
+}
+
+func TestPutObjectChecksums(t *testing.T) {
+	body := []byte("part-bytes")
+	const crc32c = "QRUFTw=="
+	cases := []struct {
+		name           string
+		endpoint       string
+		contentMD5     *string
+		checksumAlgo   types.ChecksumAlgorithm
+		checksumCRC32C *string
+	}{
+		{name: "tls", endpoint: "https://backend.test"},
+		{name: "plain http", endpoint: "http://backend.test"},
+		{name: "content-md5", endpoint: "https://backend.test", contentMD5: aws.String("CY9rzUYh03PK3k6DJie09g==")},
+		{name: "client crc32c", endpoint: "https://backend.test", checksumAlgo: types.ChecksumAlgorithmCrc32c, checksumCRC32C: aws.String(crc32c)},
+		{name: "trailing crc32c", endpoint: "https://backend.test", checksumAlgo: types.ChecksumAlgorithmCrc32c},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := http.Header{}
+			resp.Set("x-amz-checksum-type", string(types.ChecksumTypeFullObject))
+			p, upstream := newChecksumTestProxy(t, tt.endpoint, resp)
+			input := s3response.PutObjectInput{
+				Bucket:            aws.String("bucket"),
+				Key:               aws.String("key"),
+				ContentLength:     aws.Int64(int64(len(body))),
+				ContentMD5:        tt.contentMD5,
+				ChecksumAlgorithm: tt.checksumAlgo,
+				ChecksumCRC32C:    tt.checksumCRC32C,
+				Body:              unseekableReader{bytes.NewReader(body)},
+			}
+			out, err := p.PutObject(context.Background(), input)
+			if err != nil {
+				t.Fatalf("PutObject: %v", err)
+			}
+			if out.ChecksumType != types.ChecksumTypeFullObject {
+				t.Errorf("ChecksumType = %q, want %q", out.ChecksumType, types.ChecksumTypeFullObject)
+			}
+			switch {
+			case tt.checksumAlgo == "":
+				assertNoChecksumHeaders(t, upstream.header)
+			case tt.checksumCRC32C != nil:
+				if got := upstream.header.Get("x-amz-checksum-crc32c"); got != crc32c {
+					t.Errorf("x-amz-checksum-crc32c = %q, want %q", got, crc32c)
+				}
+				if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+					t.Errorf("unexpected SDK CRC32 %q", got)
+				}
+			default:
+				if got := upstream.header.Get("x-amz-trailer"); got != "x-amz-checksum-crc32c" {
+					t.Errorf("x-amz-trailer = %q, want %q (headers=%v)", got, "x-amz-checksum-crc32c", upstream.header)
+				}
+				if got := upstream.header.Get("x-amz-checksum-crc32"); got != "" {
+					t.Errorf("unexpected SDK CRC32 %q", got)
+				}
+			}
+			if got, want := upstream.header.Get("Content-MD5"), aws.ToString(tt.contentMD5); got != want {
+				t.Errorf("Content-MD5 = %q, want %q", got, want)
+			}
+			if tt.checksumAlgo != "" && tt.checksumCRC32C == nil {
+				if !bytes.Contains(upstream.body, body) {
+					t.Errorf("upstream trailing body %q does not contain %q", upstream.body, body)
+				}
+			} else if !bytes.Equal(upstream.body, body) {
+				t.Errorf("upstream body = %q, want %q", upstream.body, body)
+			}
+		})
 	}
 }
 

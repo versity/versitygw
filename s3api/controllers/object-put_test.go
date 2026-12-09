@@ -1775,3 +1775,70 @@ func TestS3ApiController_PutObject(t *testing.T) {
 		})
 	}
 }
+
+func TestS3ApiController_PutObjectForwardsContentMD5(t *testing.T) {
+	const wantMD5 = "CY9rzUYh03PK3k6DJie09g=="
+	var gotMD5 *string
+
+	be := &BackendMock{
+		PutObjectFunc: func(ctx context.Context, input s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
+			gotMD5 = input.ContentMD5
+			return s3response.PutObjectOutput{ETag: "etag", VersionID: "version-id"}, nil
+		},
+		GetBucketPolicyFunc: func(ctx context.Context, bucket string) ([]byte, error) {
+			return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
+		},
+		GetObjectLockConfigurationFunc: func(ctx context.Context, bucket string) ([]byte, error) {
+			return nil, s3err.GetAPIError(s3err.ErrObjectLockConfigurationNotFound)
+		},
+		GetBucketVersioningFunc: func(ctx context.Context, bucket string) (s3response.GetBucketVersioningOutput, error) {
+			return s3response.GetBucketVersioningOutput{}, s3err.GetAPIError(s3err.ErrNotImplemented)
+		},
+	}
+
+	ctrl := S3ApiController{be: be}
+	testController(
+		t,
+		ctrl.PutObject,
+		&Response{
+			Headers: map[string]*string{
+				"ETag":                                            utils.GetStringPtr("etag"),
+				"x-amz-checksum-crc32":                            nil,
+				"x-amz-checksum-crc32c":                           nil,
+				"x-amz-checksum-crc64nvme":                        nil,
+				"x-amz-checksum-sha1":                             nil,
+				"x-amz-checksum-sha256":                           nil,
+				"x-amz-checksum-sha512":                           nil,
+				"x-amz-checksum-md5":                              nil,
+				"x-amz-checksum-xxhash64":                         nil,
+				"x-amz-checksum-xxhash3":                          nil,
+				"x-amz-checksum-xxhash128":                        nil,
+				"x-amz-checksum-type":                             nil,
+				"x-amz-version-id":                                utils.GetStringPtr("version-id"),
+				"x-amz-object-size":                               nil,
+				"x-amz-server-side-encryption-customer-algorithm": nil,
+				"x-amz-server-side-encryption-customer-key-MD5":   nil,
+			},
+			MetaOpts: &MetaOptions{
+				BucketOwner:   "root",
+				ObjectETag:    utils.GetStringPtr("etag"),
+				EventName:     s3event.EventObjectCreatedPut,
+				ContentLength: 4,
+				ObjectSize:    4,
+			},
+		},
+		nil,
+		ctxInputs{
+			locals: defaultLocals,
+			headers: map[string]string{
+				"Content-MD5":    wantMD5,
+				"Content-Length": "4",
+			},
+			body: []byte("body"),
+		},
+	)
+
+	if assert.NotNil(t, gotMD5) {
+		assert.Equal(t, wantMD5, *gotMD5)
+	}
+}

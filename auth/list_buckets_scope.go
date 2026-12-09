@@ -117,8 +117,11 @@ var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-key
 // it, however the ListBuckets request itself was signed. So is a clause
 // with a value naming one of those keys as a policy variable, unless its
 // other values already settle it, as condition.EvaluateAssuming describes.
-// A Condition that can't be evaluated, or a policy that can't be parsed,
-// hides the bucket.
+// A clause on aws:TokenIssueTime is evaluated against acc's issue time when
+// acc is a session, and is treated like a ListObjects key when the IAM
+// service did not report that issue time (see accountConditionContext). A
+// Condition that can't be evaluated, or a policy that can't be parsed, hides
+// the bucket.
 //
 // The result may show a bucket in which a contradictory policy lets acc list
 // nothing, but never hides one acc could list part of.
@@ -149,11 +152,14 @@ func BucketVisibleTo(acc Account, bucket string, acl ACL, policy []byte, condCtx
 
 // visibilityFor is decisionFor for s3:ListBucket on bucket, as
 // BucketVisibleTo applies it: an Allow decides only when it names acc
-// itself, and a Condition clause on a ListObjects key is assumed to hold in
-// an Allow and not to hold in a Deny. Every statement covering acc, as
+// itself, and a Condition clause on a ListObjects key, or on a key
+// describing acc whose value is unknown, is assumed to hold in an Allow and
+// not to hold in a Deny. Every statement covering acc, as
 // decisionFor matches principals, is still checked for a Condition that
 // can't be evaluated, which denies as it does in decisionFor.
 func (bp *BucketPolicy) visibilityFor(acc Account, bucket string, condCtx map[string][]string) policyDecision {
+	condCtx, unknownAccountKeys := accountConditionContext(acc, condCtx)
+	unknownKeys := slices.Concat(listObjectsConditionKeys, unknownAccountKeys)
 	var isAllowed bool
 	for _, statement := range bp.Statement {
 		if !statement.matchesPrincipal(acc) ||
@@ -163,7 +169,7 @@ func (bp *BucketPolicy) visibilityFor(acc Account, bucket string, condCtx map[st
 		}
 
 		isAllow := statement.Effect == BucketPolicyAccessTypeAllow
-		matched, evaluable := condition.EvaluateAssuming(statement.Condition, condCtx, string(bp.Version), listObjectsConditionKeys, isAllow)
+		matched, evaluable := condition.EvaluateAssuming(statement.Condition, condCtx, string(bp.Version), unknownKeys, isAllow)
 		if !evaluable {
 			return policyDecisionDeny
 		}

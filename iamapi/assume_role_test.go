@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -57,12 +58,18 @@ func TestIAMApiControllerAssumeRoleSuccess(t *testing.T) {
 	if !strings.Contains(body, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">`) {
 		t.Fatalf("success response missing STS namespace: %s", body)
 	}
-	if strings.Contains(body, "PackedPolicySize") {
-		t.Fatalf("PackedPolicySize present without a session policy: %s", body)
+	// The token size fields come after Credentials, in this order, even
+	// without a session policy.
+	tokenSizes := regexp.MustCompile(`</Credentials>\s*<PackedPolicySize>\d+</PackedPolicySize>\s*` +
+		`<SessionTokenSize>\d+</SessionTokenSize>\s*<SessionTokenUtilization>\d+</SessionTokenUtilization>\s*</AssumeRoleResult>`)
+	if !tokenSizes.MatchString(body) {
+		t.Fatalf("token size fields missing or out of order: %s", body)
 	}
 
 	var out iamtypes.AssumeRoleResponse
 	unmarshalXML(t, body, &out)
+	requireTokenSizeFields(t, out.Result.Credentials.SessionToken,
+		out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
 	if got, want := out.Result.AssumedRoleUser.Arn, "arn:aws:sts::000000000000:assumed-role/reader/session1"; got != want {
 		t.Fatalf("AssumedRoleUser.Arn = %q, want %q", got, want)
 	}
@@ -213,6 +220,67 @@ func TestIAMApiControllerAssumeRoleValidationErrors(t *testing.T) {
 			wantCode: "MalformedInput",
 		},
 		{
+			name:        "MinimumSessionTokenSize above the maximum",
+			params:      base(url.Values{"MinimumSessionTokenSize": {"4097"}}),
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '4097' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name:        "MinimumSessionTokenSize below zero",
+			params:      base(url.Values{"MinimumSessionTokenSize": {"-1"}}),
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '-1' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value greater than or equal to 0",
+		},
+		{
+			name:        "MinimumSessionTokenSize is quoted as parsed",
+			params:      base(url.Values{"MinimumSessionTokenSize": {"+05000"}}),
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '5000' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name:        "MinimumSessionTokenSize at the 32-bit maximum",
+			params:      base(url.Values{"MinimumSessionTokenSize": {"2147483647"}}),
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '2147483647' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name:     "MinimumSessionTokenSize beyond 32 bits",
+			params:   base(url.Values{"MinimumSessionTokenSize": {"2147483648"}}),
+			wantCode: "MalformedInput",
+		},
+		{
+			name:     "MinimumSessionTokenSize that is not a number",
+			params:   base(url.Values{"MinimumSessionTokenSize": {"abc"}}),
+			wantCode: "MalformedInput",
+		},
+		{
+			name:     "MinimumSessionTokenSize that is not an integer",
+			params:   base(url.Values{"MinimumSessionTokenSize": {"1.5"}}),
+			wantCode: "MalformedInput",
+		},
+		{
+			name:     "MinimumSessionTokenSize with a space",
+			params:   base(url.Values{"MinimumSessionTokenSize": {" 1000"}}),
+			wantCode: "MalformedInput",
+		},
+		{
+			name:        "empty MinimumSessionTokenSize",
+			params:      base(url.Values{"MinimumSessionTokenSize": {""}}),
+			wantCode:    "MalformedInput",
+			wantMessage: "missing value for decimal type",
+		},
+		{
+			name:     "a malformed MinimumSessionTokenSize is reported before any constraint",
+			params:   base(url.Values{"MinimumSessionTokenSize": {"abc"}, "RoleSessionName": {"a"}}),
+			wantCode: "MalformedInput",
+		},
+		{
+			name:        "MinimumSessionTokenSize's range is reported after the other parameters'",
+			params:      base(url.Values{"MinimumSessionTokenSize": {"5000"}, "DurationSeconds": {"100"}}),
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '100' at 'durationSeconds' failed to satisfy constraint: Member must have value greater than or equal to 900",
+		},
+		{
 			name:        "empty ExternalId",
 			params:      base(url.Values{"ExternalId": {""}}),
 			wantCode:    "ValidationError",
@@ -312,6 +380,11 @@ func TestIAMApiControllerAssumeRoleRootRefused(t *testing.T) {
 		resp := assumeRoleAs(t, server, root, role.Arn, url.Values{"DurationSeconds": {"1"}})
 		requireSTSError(t, resp, http.StatusBadRequest, "Sender", "ValidationError",
 			"1 validation error detected: Value '1' at 'durationSeconds' failed to satisfy constraint: Member must have value greater than or equal to 900")
+	})
+	t.Run("MinimumSessionTokenSize's range is parameter shape", func(t *testing.T) {
+		resp := assumeRoleAs(t, server, root, role.Arn, url.Values{"MinimumSessionTokenSize": {"-1"}})
+		requireSTSError(t, resp, http.StatusBadRequest, "Sender", "ValidationError",
+			"1 validation error detected: Value '-1' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value greater than or equal to 0")
 	})
 }
 
@@ -509,6 +582,62 @@ func TestIAMApiControllerAssumeRoleDuration(t *testing.T) {
 	})
 }
 
+// TestIAMApiControllerAssumeRoleMinimumSessionTokenSize covers padding the
+// session token the way STS does: a size the token already reaches changes
+// nothing, a larger one is rounded up to a multiple of 4, and the token size
+// fields describe the token as returned.
+func TestIAMApiControllerAssumeRoleMinimumSessionTokenSize(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	alice := newAssumeRoleTestUser(t, server, "alice", allowAssumeAnyRole)
+	role := createAssumeRoleTestRole(t, server, "reader", trustAllowing(`{"AWS":"`+testAccountRootArn+`"}`), nil)
+
+	// An unpadded token is 128 random bytes in unpadded base64url.
+	const natural = 171
+	tests := []struct {
+		name     string
+		extra    url.Values
+		wantSize int
+	}{
+		{"absent", nil, natural},
+		{"zero", url.Values{"MinimumSessionTokenSize": {"0"}}, natural},
+		{"negative zero", url.Values{"MinimumSessionTokenSize": {"-0"}}, natural},
+		{"the token's own size", url.Values{"MinimumSessionTokenSize": {"171"}}, natural},
+		{"one more than the token's size", url.Values{"MinimumSessionTokenSize": {"172"}}, 172},
+		{"a multiple of 4", url.Values{"MinimumSessionTokenSize": {"1000"}}, 1000},
+		{"rounded up to a multiple of 4", url.Values{"MinimumSessionTokenSize": {"1001"}}, 1004},
+		{"with a plus sign", url.Values{"MinimumSessionTokenSize": {"+1000"}}, 1000},
+		{"with a leading zero", url.Values{"MinimumSessionTokenSize": {"01000"}}, 1000},
+		{"rounded up to the maximum", url.Values{"MinimumSessionTokenSize": {"4095"}}, 4096},
+		{"the maximum", url.Values{"MinimumSessionTokenSize": {"4096"}}, 4096},
+		{"with a session policy", url.Values{"MinimumSessionTokenSize": {"2048"},
+			"Policy": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:GetCallerIdentity","Resource":"*"}]}`}}, 2048},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := assumeRoleAs(t, server, alice, role.Arn, tt.extra)
+			body := readBody(t, resp)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("AssumeRole status = %d, body=%s", resp.StatusCode, body)
+			}
+			var out iamtypes.AssumeRoleResponse
+			unmarshalXML(t, body, &out)
+			creds := out.Result.Credentials
+			if len(creds.SessionToken) != tt.wantSize {
+				t.Fatalf("session token is %d bytes, want %d", len(creds.SessionToken), tt.wantSize)
+			}
+			requireTokenSizeFields(t, creds.SessionToken,
+				out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
+
+			// The padded token is the session's token.
+			resp = doSignedSTSAction(t, server, creds.AccessKeyId, creds.SecretAccessKey, creds.SessionToken,
+				url.Values{"Action": {"GetCallerIdentity"}})
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GetCallerIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+			}
+		})
+	}
+}
+
 func TestIAMApiControllerAssumeRoleSessionPolicy(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 	alice := newAssumeRoleTestUser(t, server, "alice", allowAssumeAnyRole)
@@ -526,9 +655,9 @@ func TestIAMApiControllerAssumeRoleSessionPolicy(t *testing.T) {
 		}
 		var out iamtypes.AssumeRoleResponse
 		unmarshalXML(t, body, &out)
-		if out.Result.PackedPolicySize == nil || *out.Result.PackedPolicySize != int64(len(listUsersOnly)*100/2048) {
-			t.Fatalf("PackedPolicySize = %v, want %d", out.Result.PackedPolicySize, len(listUsersOnly)*100/2048)
-		}
+		// The fields describe the token, not the policy.
+		requireTokenSizeFields(t, out.Result.Credentials.SessionToken,
+			out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
 		creds := out.Result.Credentials
 
 		resp = doSignedIAMActionAs(t, server, creds.AccessKeyId, creds.SecretAccessKey, creds.SessionToken, url.Values{"Action": {"ListUsers"}})
@@ -968,4 +1097,18 @@ func requireAssumeRoleCredentials(t *testing.T, resp *http.Response) iamtypes.Cr
 		t.Fatalf("AssumeRole returned no credentials: %s", body)
 	}
 	return out.Result.Credentials
+}
+
+// requireTokenSizeFields checks an AssumeRole or AssumeRoleWithWebIdentity
+// result's token size fields against the session token it carries: its
+// length, and that length as a rounded-down percentage of 4096 in both
+// SessionTokenUtilization and the deprecated PackedPolicySize.
+func requireTokenSizeFields(t *testing.T, token string, packed, size, utilization int32) {
+	t.Helper()
+	wantSize := int32(len(token))
+	wantUtilization := wantSize * 100 / 4096
+	if packed != wantUtilization || size != wantSize || utilization != wantUtilization {
+		t.Fatalf("PackedPolicySize, SessionTokenSize, SessionTokenUtilization = %d, %d, %d, want %d, %d, %d",
+			packed, size, utilization, wantUtilization, wantSize, wantUtilization)
+	}
 }

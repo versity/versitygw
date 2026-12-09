@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/types"
@@ -42,6 +43,8 @@ func (f fakeIdentityStore) GetUserByAccessKeyID(context.Context, string) (*types
 	return f.user, f.userErr
 }
 
+// GetSession returns the session as it is, expired or not, as a store does
+// while it keeps an expired session's record.
 func (f fakeIdentityStore) GetSession(context.Context, string) (*types.Session, error) {
 	return f.session, f.sessionErr
 }
@@ -108,6 +111,7 @@ func TestResolveSessionByToken(t *testing.T) {
 		RoleName:        "reader",
 		RoleID:          "AROAREADER",
 		RoleArn:         "arn:aws:iam::000000000000:role/reader",
+		Expiration:      time.Now().Add(time.Hour),
 	}
 	role := &types.Role{
 		RoleName: "reader",
@@ -115,6 +119,8 @@ func TestResolveSessionByToken(t *testing.T) {
 		Arn:      session.RoleArn,
 		Policies: types.Policies{Inline: []types.PolicyEntry{{PolicyName: "P"}}},
 	}
+	expired := *session
+	expired.Expiration = time.Now().Add(-time.Second)
 
 	tests := []struct {
 		name    string
@@ -124,7 +130,13 @@ func TestResolveSessionByToken(t *testing.T) {
 	}{
 		{name: "resolves with its role", store: fakeIdentityStore{session: session, role: role}, token: token},
 		{name: "no token", store: fakeIdentityStore{session: session, role: role}, token: "", wantErr: ErrIdentityNotFound},
-		{name: "unknown or expired session", store: fakeIdentityStore{sessionErr: ErrSessionNotFound}, token: token, wantErr: ErrIdentityNotFound},
+		{name: "unknown session, or one no longer kept", store: fakeIdentityStore{sessionErr: ErrSessionNotFound}, token: token, wantErr: ErrIdentityNotFound},
+		// AWS answers an expired token with ExpiredToken before it looks at
+		// anything else about the request.
+		{name: "expired session", store: fakeIdentityStore{session: &expired, role: role}, token: token, wantErr: ErrSessionExpired},
+		// Only its own token tells a caller the session has expired.
+		{name: "expired session, wrong token", store: fakeIdentityStore{session: &expired, role: role}, token: "other", wantErr: ErrInvalidSessionToken},
+		{name: "expired session, no token", store: fakeIdentityStore{session: &expired, role: role}, token: "", wantErr: ErrIdentityNotFound},
 		{name: "session store failure", store: fakeIdentityStore{sessionErr: errStoreDown}, token: token, wantErr: errStoreDown},
 		{name: "wrong token", store: fakeIdentityStore{session: session, role: role}, token: "other", wantErr: ErrInvalidSessionToken},
 		// A session lives only as long as its role: once the role is gone,
@@ -132,6 +144,12 @@ func TestResolveSessionByToken(t *testing.T) {
 		{name: "role deleted", store: fakeIdentityStore{session: session, roleErr: iamerr.NoSuchEntityRole("reader")}, token: token, wantErr: ErrIdentityNotFound},
 		{name: "role recreated under the same name", store: fakeIdentityStore{session: session, role: &types.Role{RoleName: "reader", RoleID: "AROAOTHER", Arn: session.RoleArn}}, token: token, wantErr: ErrIdentityNotFound},
 		{name: "role found under a different arn", store: fakeIdentityStore{session: session, role: &types.Role{RoleName: "reader", RoleID: session.RoleID, Arn: "arn:aws:iam::000000000000:role/other/reader"}}, token: token, wantErr: ErrIdentityNotFound},
+		// AWS reports an expired session as expired whatever became of its
+		// role, and so the role is not looked at: a store that cannot read
+		// it does not get in the way either.
+		{name: "expired session, role deleted", store: fakeIdentityStore{session: &expired, roleErr: iamerr.NoSuchEntityRole("reader")}, token: token, wantErr: ErrSessionExpired},
+		{name: "expired session, role recreated under the same name", store: fakeIdentityStore{session: &expired, role: &types.Role{RoleName: "reader", RoleID: "AROAOTHER", Arn: session.RoleArn}}, token: token, wantErr: ErrSessionExpired},
+		{name: "expired session, role store failure", store: fakeIdentityStore{session: &expired, roleErr: errStoreDown}, token: token, wantErr: ErrSessionExpired},
 		// A wrong token is reported as such whatever became of the role.
 		{name: "wrong token, role deleted", store: fakeIdentityStore{session: session, roleErr: iamerr.NoSuchEntityRole("reader")}, token: "other", wantErr: ErrInvalidSessionToken},
 		// A role the store could not read is not a role that is gone.

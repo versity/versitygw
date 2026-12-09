@@ -24,14 +24,17 @@ import (
 )
 
 // ErrIdentityNotFound and ErrInvalidSessionToken are returned by
-// ResolveSessionByToken and ResolveUserIdentity, so a caller that needs to
-// know *which* failure occurred — the standalone-IAM private endpoints, and
-// iammiddleware's own sigv4 pipeline, which turn them into S3's own
-// InvalidAccessKeyId and InvalidToken respectively — can distinguish them.
+// ResolveSessionByToken and ResolveUserIdentity, and ErrSessionExpired by
+// ResolveSessionByToken alone, so a caller that needs to know *which*
+// failure occurred — the standalone-IAM private endpoints, which the S3
+// gateway turns into S3's own InvalidAccessKeyId, InvalidToken and
+// ExpiredToken — can distinguish them.
 //
-// The public IAM control plane deliberately collapses both into a single
-// InvalidClientTokenId: an unauthenticated caller must not learn whether an
-// access key exists.
+// The public IAM control plane deliberately collapses the first two into a
+// single InvalidClientTokenId: an unauthenticated caller must not learn
+// whether an access key exists. An expired session is told so, with STS's
+// ExpiredToken, as AWS does: only a caller holding the session's token can
+// get that answer, so it reveals nothing to anyone else.
 //
 // They describe the credential, never the store: a store that fails to answer
 // is passed through as the error it is, and renders as a 5xx the client
@@ -39,16 +42,21 @@ import (
 var (
 	ErrIdentityNotFound    = errors.New("identity not found")
 	ErrInvalidSessionToken = errors.New("invalid session token")
+	ErrSessionExpired      = errors.New("session expired")
 )
 
 // ErrSessionNotFound is returned by IdentityStore.GetSession when
-// accessKeyID names no session, or names one whose Expiration has already
-// passed.
+// accessKeyID names no session the store still keeps a record of.
 var ErrSessionNotFound = errors.New("iamapi: session not found")
 
 // IdentityStore resolves an access key id to the session or long-term user
 // that owns it, and resolves named resources for policy evaluation.
 // storage.Storer satisfies this directly.
+//
+// GetSession also returns a session that has expired, for as long as the
+// store keeps its record, so that a request made with it can be told it has
+// expired. Every caller checks the session's Expiration itself
+// (types.Session.ActiveAt).
 //
 // A lookup that finds nothing is reported as ErrSessionNotFound by
 // GetSession and as an iamerr NoSuchEntity error (iamerr.IsNoSuchEntity) by
@@ -74,6 +82,19 @@ type IdentityStore interface {
 // It does not itself verify a SigV4 signature — request-pipeline callers do
 // that next, so a stolen or guessed access key id plus token is never
 // sufficient on its own.
+//
+// A session that has expired, presented with its own token, is
+// ErrSessionExpired for as long as the store keeps its record (see
+// IdentityStore.GetSession), and ErrIdentityNotFound after that. AWS
+// checks a token's expiry before the access key and the signature that go
+// with it, and before whether the session's role still exists, so an
+// expired session of a deleted role is ErrSessionExpired, and a request with
+// a wrong signature gets ExpiredToken too, which it does here since the
+// signature is checked only after this returns. AWS
+// also answers ExpiredToken for an expired token presented with some other
+// access key, which needs a token that carries its own expiry; here a token
+// is only compared against the record of the session the access key names,
+// so that case is ErrInvalidSessionToken or ErrIdentityNotFound.
 func ResolveSessionByToken(ctx context.Context, store IdentityStore, accessKeyID, token string) (*types.Identity, string, error) {
 	// No token means there is nothing to resolve the access key against, so
 	// the key is reported as simply not existing rather than as a bad token
@@ -92,8 +113,14 @@ func ResolveSessionByToken(ctx context.Context, store IdentityStore, accessKeyID
 		return nil, "", err
 	}
 
+	// The token is compared first, so that only a caller holding it learns
+	// that the session has expired.
 	if !sigv4auth.SecureCompare(token, session.SessionToken) {
 		return nil, "", ErrInvalidSessionToken
+	}
+
+	if !session.ActiveAt(time.Now().UTC()) {
+		return nil, "", ErrSessionExpired
 	}
 
 	role, err := SessionRole(ctx, store, session)

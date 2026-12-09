@@ -143,6 +143,7 @@ const (
 	ErrContentLengthMismatch
 	ErrInvalidAccessKeyID
 	ErrInvalidToken
+	ErrExpiredToken
 	ErrRequestNotReadyYet
 	ErrMissingDateHeader
 	ErrGetUploadsWithKey
@@ -459,6 +460,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrInvalidToken: {
 		Code:           "InvalidToken",
 		Description:    "The provided token is malformed or otherwise invalid.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrExpiredToken: {
+		Code:           "ExpiredToken",
+		Description:    "The provided token has expired.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrRequestNotReadyYet: {

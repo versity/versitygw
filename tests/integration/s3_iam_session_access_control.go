@@ -16,6 +16,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -636,6 +637,83 @@ func S3IAMSession_presigned_url_with_session_credentials(s *S3Conf) error {
 	})
 }
 
+// S3IAMSession_padded_session_token verifies a session whose token
+// MinimumSessionTokenSize padded to the 4096-byte maximum authenticates on
+// S3 like any other, with the token in the X-Amz-Security-Token header and
+// in a presigned URL, and that the same token cut short does not.
+func S3IAMSession_padded_session_token(s *S3Conf) error {
+	testName := "S3IAMSession_padded_session_token"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		session, cleanup, err := newRoleSession(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: "s3:*",
+				Resource: []string{bucketArn(bucket), objectsArn(bucket)},
+			}),
+		}, "")
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		out, err := assumeRoleAs(session.assumedBy, &sts.AssumeRoleInput{
+			RoleArn:                 aws.String(roleArnFor(session.name)),
+			RoleSessionName:         aws.String("padded-" + genRandString(8)),
+			MinimumSessionTokenSize: aws.Int32(4096),
+		})
+		if err != nil {
+			return fmt.Errorf("AssumeRole with MinimumSessionTokenSize 4096: %w", err)
+		}
+		if n := len(aws.ToString(out.Credentials.SessionToken)); n != 4096 {
+			return fmt.Errorf("expected a 4096-byte session token, instead got %d bytes", n)
+		}
+		padded := roleSession(s, session.name, out)
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = padded.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected PutObject with the padded token to succeed: %w", err)
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = padded.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected GetObject with the padded token to succeed: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		presigned, err := s3.NewPresignClient(padded.client).PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket: &bucket, Key: aws.String("obj"),
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("presign: %w", err)
+		}
+		req, err := http.NewRequest(presigned.Method, presigned.URL, nil)
+		if err != nil {
+			return err
+		}
+		req.Header = presigned.SignedHeader
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected the presigned GET with the padded token to succeed, got status %d", resp.StatusCode)
+		}
+
+		truncated := s3ClientWithSessionCreds(s, padded.conf.awsID, padded.conf.awsSecret, padded.sessionToken[:4092])
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = truncated.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidToken)); err != nil {
+			return fmt.Errorf("padded token cut short: %w", err)
+		}
+		return nil
+	})
+}
+
 // S3IAMSession_deleted_role_invalidates_session verifies a session dies with
 // its role, as on AWS: once the role is deleted, S3 answers
 // InvalidAccessKeyId for the session's access key however the request is
@@ -846,6 +924,158 @@ func S3IAMSession_chained_session_outlives_source_role(s *S3Conf) error {
 		}
 		if got := aws.ToString(identity.Arn); got != chained.arn {
 			return fmt.Errorf("chained session GetCallerIdentity Arn = %q, want %q", got, chained.arn)
+		}
+		return nil
+	})
+}
+
+// S3IAMSession_revoke_older_sessions_role_policy verifies a role's sessions
+// issued before an AWSRevokeOlderSessions cutoff are refused on S3 by an
+// explicit deny in an identity-based policy, whether a request is signed in
+// its header, presigned or a browser POST upload, while a session of the
+// role issued after the cutoff keeps the access the role grants.
+func S3IAMSession_revoke_older_sessions_role_policy(s *S3Conf) error {
+	testName := "S3IAMSession_revoke_older_sessions_role_policy"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if err := putObjectAsRoot(s, bucket, "obj"); err != nil {
+			return err
+		}
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		roleName, _, cleanupRole, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName:   aws.String(roleName),
+			PolicyName: aws.String("p"),
+			PolicyDocument: aws.String(policyDoc(accessStatement{
+				Effect: "Allow", Action: []string{actS3GetObject, actS3PutObject}, Resource: objectsArn(bucket),
+			})),
+		}); err != nil {
+			return err
+		}
+
+		older, olderIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return err
+		}
+		if err := requireS3Access(s, bucket, older, nil); err != nil {
+			return fmt.Errorf("before the revocation: %w", err)
+		}
+
+		cutoff, err := revokeRoleSessionsIssuedBy(root, roleName, olderIssued)
+		if err != nil {
+			return err
+		}
+		newer, newerIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return fmt.Errorf("a session minted after the revocation: %w", err)
+		}
+		if err := requireIssuedSince("the newer session", newerIssued, cutoff); err != nil {
+			return err
+		}
+
+		if err := requireS3Access(s, bucket, older, func(action, resource string) s3err.S3Error {
+			return wantExplicitIdentityDeny(older.arn, action, resource)
+		}); err != nil {
+			return fmt.Errorf("revoked session: %w", err)
+		}
+		if err := requireS3Access(s, bucket, newer, nil); err != nil {
+			return fmt.Errorf("session issued after the cutoff: %w", err)
+		}
+		return nil
+	})
+}
+
+// S3IAMSession_revoke_older_sessions_long_term_user_unaffected verifies
+// AWSRevokeOlderSessions attached to an IAM user leaves the user's own
+// access key working: a long-term key has no aws:TokenIssueTime, so
+// DateLessThan on it never holds, as on AWS.
+func S3IAMSession_revoke_older_sessions_long_term_user_unaffected(s *S3Conf) error {
+	testName := "S3IAMSession_revoke_older_sessions_long_term_user_unaffected"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if err := putObjectAsRoot(s, bucket, "obj"); err != nil {
+			return err
+		}
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{Effect: "Allow", Action: []string{actS3GetObject, actS3PutObject}, Resource: objectsArn(bucket)}),
+			// A cutoff well in the future, which every session would be
+			// issued before.
+			revokeOlderSessionsPolicyName: revokeOlderSessionsDoc(time.Now().Add(time.Hour).Truncate(time.Second)),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		return requireS3Access(s, bucket, user, nil)
+	})
+}
+
+// S3IAMSession_revoke_older_sessions_bucket_policy verifies
+// aws:TokenIssueTime in a bucket policy, which the gateway evaluates itself:
+// PutBucketPolicy accepts it, as AWS does, and a Deny on sessions issued
+// before a cutoff refuses a role's older session by an explicit deny in a
+// resource-based policy, while a newer session of the role and a long-term
+// user, both granted by the same bucket policy, keep their access.
+func S3IAMSession_revoke_older_sessions_bucket_policy(s *S3Conf) error {
+	testName := "S3IAMSession_revoke_older_sessions_bucket_policy"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if err := putObjectAsRoot(s, bucket, "obj"); err != nil {
+			return err
+		}
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		roleName, roleArn, cleanupRole, err := newAssumableRole(root, trustAllowingAWS(user.arn))
+		if err != nil {
+			return err
+		}
+		defer cleanupRole()
+
+		older, olderIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return err
+		}
+		cutoff := olderIssued.Add(time.Second)
+		if err := putBucketPolicyDoc(s, bucket,
+			bucketStatement{
+				Effect: "Allow", Principal: map[string]any{"AWS": []string{roleArn, user.arn}},
+				Action: []string{actS3GetObject, actS3PutObject}, Resource: objectsArn(bucket),
+			},
+			bucketStatement{
+				Effect: "Deny", Principal: "*", Action: "s3:*", Resource: []string{bucketArn(bucket), objectsArn(bucket)},
+				Condition: json.RawMessage(`{"DateLessThan":{"aws:TokenIssueTime":"` + cutoff.UTC().Format(time.RFC3339) + `"}}`),
+			},
+		); err != nil {
+			return fmt.Errorf("PutBucketPolicy with aws:TokenIssueTime: %w", err)
+		}
+		waitUntilPast(cutoff)
+		newer, newerIssued, err := assumeRoleSessionWithIssueTime(s, user, roleName)
+		if err != nil {
+			return fmt.Errorf("a session minted after the revocation: %w", err)
+		}
+		if err := requireIssuedSince("the newer session", newerIssued, cutoff); err != nil {
+			return err
+		}
+
+		if err := requireS3Access(s, bucket, older, func(action, resource string) s3err.S3Error {
+			return wantExplicitResourceDeny(older.arn, action, resource)
+		}); err != nil {
+			return fmt.Errorf("session issued before the cutoff: %w", err)
+		}
+		if err := requireS3Access(s, bucket, newer, nil); err != nil {
+			return fmt.Errorf("session issued after the cutoff: %w", err)
+		}
+		if err := requireS3Access(s, bucket, user, nil); err != nil {
+			return fmt.Errorf("long-term user: %w", err)
 		}
 		return nil
 	})

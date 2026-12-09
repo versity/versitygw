@@ -3820,23 +3820,32 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
 		return signed
 	}
 
-	assume := func(t *testing.T, token, sessionName string) *http.Response {
+	assumeWith := func(t *testing.T, token, sessionName string, extra url.Values) *http.Response {
 		t.Helper()
-		return doSTSAction(t, server, url.Values{
+		params := url.Values{
 			"Action":           {"AssumeRoleWithWebIdentity"},
 			"RoleArn":          {"arn:aws:iam::000000000000:role/spire-role"},
 			"RoleSessionName":  {sessionName},
 			"WebIdentityToken": {token},
-		})
+		}
+		for key, values := range extra {
+			params[key] = values
+		}
+		return doSTSAction(t, server, params)
+	}
+	assume := func(t *testing.T, token, sessionName string) *http.Response {
+		t.Helper()
+		return assumeWith(t, token, sessionName, nil)
 	}
 
 	t.Run("correctly signed token is accepted", func(t *testing.T) {
 		resp := assume(t, signedToken(t, key, "spiffe://example.org/ns/default/sa/versitygw"), "spire-session")
+		body := readBody(t, resp)
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, body)
 		}
 		var out iamtypes.AssumeRoleWithWebIdentityResponse
-		unmarshalXML(t, readBody(t, resp), &out)
+		unmarshalXML(t, body, &out)
 		if out.Result.SubjectFromWebIdentityToken != "spiffe://example.org/ns/default/sa/versitygw" {
 			t.Errorf("SubjectFromWebIdentityToken = %q", out.Result.SubjectFromWebIdentityToken)
 		}
@@ -3845,6 +3854,37 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
 		}
 		if out.Result.Credentials.SessionToken == "" || out.Result.Credentials.AccessKeyId == "" {
 			t.Errorf("no session credentials returned: %+v", out.Result.Credentials)
+		}
+		// STS puts SubjectFromWebIdentityToken between the deprecated
+		// PackedPolicySize and the other two token size fields.
+		tokenSizes := regexp.MustCompile(`</Credentials>\s*<PackedPolicySize>\d+</PackedPolicySize>\s*` +
+			`<SubjectFromWebIdentityToken>[^<]*</SubjectFromWebIdentityToken>\s*` +
+			`<SessionTokenSize>\d+</SessionTokenSize>\s*<SessionTokenUtilization>\d+</SessionTokenUtilization>\s*</AssumeRoleWithWebIdentityResult>`)
+		if !tokenSizes.MatchString(body) {
+			t.Errorf("token size fields missing or out of order: %s", body)
+		}
+		requireTokenSizeFields(t, out.Result.Credentials.SessionToken,
+			out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
+	})
+
+	t.Run("MinimumSessionTokenSize pads the session token", func(t *testing.T) {
+		resp := assumeWith(t, signedToken(t, key, "padded"), "padded-session", url.Values{"MinimumSessionTokenSize": {"3001"}})
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, body)
+		}
+		var out iamtypes.AssumeRoleWithWebIdentityResponse
+		unmarshalXML(t, body, &out)
+		creds := out.Result.Credentials
+		if len(creds.SessionToken) != 3004 {
+			t.Fatalf("session token is %d bytes, want 3004", len(creds.SessionToken))
+		}
+		requireTokenSizeFields(t, creds.SessionToken,
+			out.Result.PackedPolicySize, out.Result.SessionTokenSize, out.Result.SessionTokenUtilization)
+		resp = doSignedSTSAction(t, server, creds.AccessKeyId, creds.SecretAccessKey, creds.SessionToken,
+			url.Values{"Action": {"GetCallerIdentity"}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GetCallerIdentity with the padded token: status = %d, body=%s", resp.StatusCode, readBody(t, resp))
 		}
 	})
 
@@ -3859,6 +3899,98 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
 		requireSTSError(t, resp, http.StatusBadRequest, "Sender", "InvalidIdentityToken",
 			"The web identity token provided could not be validated. See the AssumeRoleWithWebIdentity documentation for requirements.")
 	})
+}
+
+// TestIAMApiControllerAssumeRoleWithWebIdentityIssuedAfterKeyFetch covers
+// the issue time of a web identity session, its aws:TokenIssueTime: the
+// second it was minted in, not the second its request arrived in. Fetching
+// the provider's keys to verify the token comes in between and can take
+// seconds, and a policy revoking the sessions issued before a cutoff that
+// fell during that fetch must not refuse a session minted after it. The
+// issue time is read back as AWS documents it, the expiration less the
+// duration.
+func TestIAMApiControllerAssumeRoleWithWebIdentityIssuedAfterKeyFetch(t *testing.T) {
+	const keyFetchDelay = 2100 * time.Millisecond
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	var issuer string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "jwks_uri": issuer + "/keys"})
+		case "/keys":
+			time.Sleep(keyFetchDelay)
+			json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{
+				"kty": "RSA",
+				"kid": "k1",
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer idp.Close()
+	issuer = idp.URL
+
+	server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints(), WithOIDCAllowInsecureTransport())
+	providerArn := createTestOIDCProviderForTrust(t, server, issuer, "versitygw")
+	createTestRoleForTrust(t, server, "slow-idp-role",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"`+providerArn+`"},`+
+			`"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"`+issuer+`:aud":"versitygw"}}}]}`)
+
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": issuer,
+		"aud": "versitygw",
+		"sub": "slow",
+		"iat": time.Now().Unix(),
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "k1"
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	params := url.Values{
+		"Action":           {"AssumeRoleWithWebIdentity"},
+		"Version":          {stsAPIVersion},
+		"RoleArn":          {"arn:aws:iam::000000000000:role/slow-idp-role"},
+		"RoleSessionName":  {"slow-session"},
+		"WebIdentityToken": {signed},
+		"DurationSeconds":  {"900"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/", strings.NewReader(params.Encode()))
+	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
+
+	start := time.Now()
+	// doSTSAction's default deadline is shorter than the key fetch.
+	resp, err := server.app.Test(req, fiber.TestConfig{Timeout: keyFetchDelay + 10*time.Second})
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	end := time.Now()
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, body)
+	}
+	var out iamtypes.AssumeRoleWithWebIdentityResponse
+	unmarshalXML(t, body, &out)
+
+	issued := out.Result.Credentials.Expiration.Add(-900 * time.Second)
+	// The key fetch alone ends at least keyFetchDelay after start, so the
+	// second the session was minted in is at least two past start's, while
+	// the second its request arrived in is at most one past it.
+	if earliest := start.Truncate(time.Second).Add(2 * time.Second); issued.Before(earliest) {
+		t.Errorf("session issued at %v, before the provider's keys were fetched (request sent at %v, keys served %v later)",
+			issued.UTC(), start.UTC(), keyFetchDelay)
+	}
+	if issued.After(end) {
+		t.Errorf("session issued at %v, after its response arrived at %v", issued.UTC(), end.UTC())
+	}
 }
 
 // TestIAMApiControllerAssumeRoleWithWebIdentityDiscoveryURL exercises a
@@ -4246,6 +4378,76 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityValidationErrors(t *testing.T)
 			wantErrType: "Sender",
 			wantCode:    "ValidationError",
 			wantMessage: "1 validation error detected: Value at 'webIdentityToken' failed to satisfy constraint: Member must have length greater than or equal to 4",
+		},
+		{
+			name: "MinimumSessionTokenSize above the maximum",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"4097"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '4097' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name: "MinimumSessionTokenSize below zero",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"-1"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '-1' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value greater than or equal to 0",
+		},
+		{
+			name: "MinimumSessionTokenSize that is not a number",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"abc"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "MalformedInput",
+		},
+		{
+			name: "empty MinimumSessionTokenSize",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {""}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "MalformedInput",
+			wantMessage: "missing value for decimal type",
+		},
+		{
+			name: "a malformed MinimumSessionTokenSize is reported before any constraint",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"a"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"abc"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "MalformedInput",
+		},
+		{
+			name: "MinimumSessionTokenSize's range is reported after the other parameters'",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"5000"}, "DurationSeconds": {"100"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '100' at 'durationSeconds' failed to satisfy constraint: Member must have value greater than or equal to 900",
+		},
+		{
+			name: "MinimumSessionTokenSize's range is reported before a malformed session policy",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {validWebIdentityToken}, "MinimumSessionTokenSize": {"5000"}, "Policy": {"not json"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '5000' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
+		},
+		{
+			name: "MinimumSessionTokenSize's range is reported before the token is parsed",
+			params: url.Values{"Action": {"AssumeRoleWithWebIdentity"}, "RoleArn": {roleArn}, "RoleSessionName": {"session1"},
+				"WebIdentityToken": {"not-a-real-jwt-token"}, "MinimumSessionTokenSize": {"5000"}},
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "Sender",
+			wantCode:    "ValidationError",
+			wantMessage: "1 validation error detected: Value '5000' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096",
 		},
 		{
 			name:        "nonexistent role",
@@ -4862,28 +5064,80 @@ func TestIAMApiControllerGetCallerIdentityWithSessionWrongToken(t *testing.T) {
 	requireSTSError(t, resp, http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
 }
 
-func TestIAMApiControllerGetCallerIdentityWithExpiredSession(t *testing.T) {
+// TestIAMApiControllerExpiredSession covers a session credential used after
+// it expired, as measured on AWS: STS and IAM both answer 403 ExpiredToken
+// ("…is expired", with no trailing period), before checking the signature,
+// so a wrong secret gets it too. Only the session's own token gets that
+// answer; any other token is InvalidClientTokenId, as is the session once
+// the store no longer keeps its record.
+func TestIAMApiControllerExpiredSession(t *testing.T) {
+	const expiredMessage = "The security token included in the request is expired"
+	const invalidMessage = "The security token included in the request is invalid."
+
+	newExpiredSession := func(accessKeyID string, expiration time.Time) iamtypes.Session {
+		return iamtypes.Session{
+			AccessKeyId:     accessKeyID,
+			SecretAccessKey: "sessionsecret",
+			SessionToken:    "sessiontoken-" + accessKeyID,
+			RoleArn:         "arn:aws:iam::000000000000:role/my-role",
+			RoleName:        "my-role",
+			RoleID:          "AROAtESTROLE123456789",
+			RoleSessionName: "my-session",
+			CreateDate:      expiration.Add(-time.Hour),
+			Expiration:      expiration,
+		}
+	}
+
 	server := newIAMControllerTestServer(t)
-
 	now := time.Now().UTC()
-	session := iamtypes.Session{
-		AccessKeyId:     "ASIAtESTEXPIRED1234567",
-		SecretAccessKey: "sessionsecret",
-		SessionToken:    "sessiontoken",
-		RoleArn:         "arn:aws:iam::000000000000:role/my-role",
-		RoleName:        "my-role",
-		RoleID:          "AROAtESTROLE123456789",
-		RoleSessionName: "my-session",
-		CreateDate:      now,
-		Expiration:      now.Add(-time.Minute),
-	}
-	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
-		t.Fatalf("CreateSession: %v", err)
+	session := newExpiredSession("ASIAtESTEXPIRED1234567", now.Add(-time.Minute))
+	storeTestSessionAndRole(t, server, session)
+	pastRetention := newExpiredSession("ASIAtESTPASTRETENTION1", now.Add(-storage.ExpiredSessionRetention-time.Minute))
+	// AWS reports an expired session as expired even once its role is gone.
+	roleDeleted := newExpiredSession("ASIAtESTROLEDELETED123", now.Add(-time.Minute))
+	roleDeleted.RoleArn, roleDeleted.RoleName = "arn:aws:iam::000000000000:role/deleted-role", "deleted-role"
+	for _, s := range []iamtypes.Session{pastRetention, roleDeleted} {
+		if _, err := server.store.CreateSession(context.Background(), s); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
 	}
 
-	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
-		url.Values{"Action": {"GetCallerIdentity"}})
-	requireSTSError(t, resp, http.StatusForbidden, "Sender", "InvalidClientTokenId", "The security token included in the request is invalid.")
+	getCallerIdentity := url.Values{"Action": {"GetCallerIdentity"}}
+	tests := []struct {
+		name    string
+		session iamtypes.Session
+		secret  string
+		token   string
+		code    string
+		message string
+	}{
+		{name: "its own credentials", session: session, secret: session.SecretAccessKey, token: session.SessionToken, code: "ExpiredToken", message: expiredMessage},
+		{name: "wrong secret", session: session, secret: "wrongsecret", token: session.SessionToken, code: "ExpiredToken", message: expiredMessage},
+		{name: "wrong token", session: session, secret: session.SecretAccessKey, token: "wrong-token", code: "InvalidClientTokenId", message: invalidMessage},
+		{name: "past its retention", session: pastRetention, secret: pastRetention.SecretAccessKey, token: pastRetention.SessionToken, code: "InvalidClientTokenId", message: invalidMessage},
+		{name: "role deleted", session: roleDeleted, secret: roleDeleted.SecretAccessKey, token: roleDeleted.SessionToken, code: "ExpiredToken", message: expiredMessage},
+	}
+	for _, tt := range tests {
+		t.Run("sts "+tt.name, func(t *testing.T) {
+			resp := doSignedSTSAction(t, server, tt.session.AccessKeyId, tt.secret, tt.token, getCallerIdentity)
+			requireSTSError(t, resp, http.StatusForbidden, "Sender", tt.code, tt.message)
+		})
+		t.Run("iam "+tt.name, func(t *testing.T) {
+			resp := doSignedIAMActionAs(t, server, tt.session.AccessKeyId, tt.secret, tt.token,
+				url.Values{"Action": {"GetRole"}, "RoleName": {"my-role"}})
+			requireIAMError(t, resp, http.StatusForbidden, "Sender", tt.code, tt.message)
+		})
+	}
+
+	// An expired session cannot assume a role either, and is told why.
+	t.Run("sts AssumeRole", func(t *testing.T) {
+		resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken, url.Values{
+			"Action":          {"AssumeRole"},
+			"RoleArn":         {session.RoleArn},
+			"RoleSessionName": {"chained"},
+		})
+		requireSTSError(t, resp, http.StatusForbidden, "Sender", "ExpiredToken", expiredMessage)
+	})
 }
 
 // TestIAMApiControllerGetCallerIdentityWithSessionAfterRoleDeleted confirms

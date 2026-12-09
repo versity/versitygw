@@ -133,9 +133,10 @@ func (bp *BucketPolicy) Validate(bucket string, iam IAMService) error {
 // stored before that validation existed, or naming a future operator the
 // gateway doesn't yet recognize.
 func (bp *BucketPolicy) decisionFor(acc Account, action Action, resource string, condCtx map[string][]string, normalizeObjectKey objectKeyNormalizer) policyDecision {
+	condCtx, unknownKeys := accountConditionContext(acc, condCtx)
 	var isAllowed bool
 	for _, statement := range bp.Statement {
-		matched, evaluable := statement.findMatch(acc, action, resource, condCtx, bp.Version, normalizeObjectKey)
+		matched, evaluable := statement.findMatch(acc, action, resource, condCtx, unknownKeys, bp.Version, normalizeObjectKey)
 		if !evaluable {
 			return policyDecisionDeny
 		}
@@ -247,9 +248,17 @@ func (bpi *BucketPolicyItem) Validate(bucket string, iam IAMService) error {
 // this request, and — only when they do — whether its Condition block holds
 // against condCtx. matched is only meaningful when evaluable is true; see
 // condition.Evaluate and decisionFor's fail-closed handling of evaluable =false.
-func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource string, condCtx map[string][]string, version PolicyVersion, normalizeObjectKey objectKeyNormalizer) (matched bool, evaluable bool) {
+//
+// unknownKeys are keys describing acc whose values the gateway does not know
+// (see accountConditionContext). A clause testing one is taken to hold in a
+// Deny and to fail in an Allow, so not knowing them can only refuse a
+// request that knowing them might have let through, never the reverse.
+func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource string, condCtx map[string][]string, unknownKeys []string, version PolicyVersion, normalizeObjectKey objectKeyNormalizer) (matched bool, evaluable bool) {
 	if !(bpi.matchesPrincipal(acc) && bpi.Actions.FindMatch(action) && bpi.Resources.FindMatch(resource, normalizeObjectKey)) {
 		return false, true
+	}
+	if len(unknownKeys) > 0 {
+		return condition.EvaluateAssuming(bpi.Condition, condCtx, string(version), unknownKeys, bpi.Effect == BucketPolicyAccessTypeDeny)
 	}
 	return condition.Evaluate(bpi.Condition, condCtx, string(version))
 }
