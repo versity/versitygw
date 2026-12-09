@@ -499,3 +499,37 @@ func TestCreateBucketWithoutACLExistingUpstreamIsRootOwned(t *testing.T) {
 	}
 	metaAssertKeys(t, fake.metaKeys())
 }
+
+func TestCreateBucketHeadBucketOtherErrorsReturned(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusTooManyRequests, "TooManyRequests"},
+		{http.StatusBadRequest, "BadRequest"},
+		{http.StatusUnauthorized, "Unauthorized"},
+		{http.StatusMethodNotAllowed, "MethodNotAllowed"},
+		{http.StatusServiceUnavailable, "ServiceUnavailable"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			p, fake := newMetaProxy(t)
+			meta := fake.buckets[testMetaBucket]
+			meta["vgw-meta-acl-stale"] = metaACLFor("owner")
+			meta["vgw-meta-cors-stale"] = []byte("cors")
+			fake.headStatus = tc.status
+
+			// with an acl
+			metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("owner"), p, "stale", "owner"), tc.code)
+			metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("other"), p, "stale", "other"), tc.code)
+			// without an acl
+			metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "noacl", "other"), tc.code)
+
+			for _, b := range []string{"stale", "noacl"} {
+				if _, ok := fake.buckets[b]; ok {
+					t.Fatalf("bucket %s created upstream", b)
+				}
+			}
+			metaAssertKeys(t, fake.metaKeys(), "vgw-meta-acl-stale", "vgw-meta-cors-stale")
+		})
+	}
+}

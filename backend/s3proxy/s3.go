@@ -250,13 +250,15 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 		// window fully needs a lock shared by the gateways.
 		exists, err := s.bucketExists(ctx, *input.Bucket)
 		if err != nil {
-			// HEAD errors have no body. Any 4xx other than 404
-			// (403 when the bucket is owned by another upstream
-			// account, 301 when it is in another region) still
-			// means the bucket exists. Only 5xx and transport
-			// failures leave it unknown.
+			// HEAD errors have no body. A 403 (the bucket is
+			// owned by another upstream account) or a 301 (it is
+			// in another region) means the bucket exists. Any
+			// other error (throttling, 5xx, transport) leaves it
+			// unknown and is returned.
 			var re *awshttp.ResponseError
-			if !errors.As(err, &re) || re.HTTPStatusCode() >= http.StatusInternalServerError {
+			if !errors.As(err, &re) ||
+				(re.HTTPStatusCode() != http.StatusForbidden &&
+					re.HTTPStatusCode() != http.StatusMovedPermanently) {
 				return handleError(err)
 			}
 			exists = true
