@@ -6645,9 +6645,10 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 			if isErrNameTooLong(err) {
 				return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
 			}
-			if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+			if versionDirGone(filepath.Join(versionPath, *input.VersionId), err) {
 				// the versionId is well formed (validated above), but no
-				// such version exists: AWS returns success and deletes nothing
+				// such version exists: AWS returns success and deletes nothing.
+				// ENOTDIR and ESTALE only count once an Lstat confirms it.
 				return &s3.DeleteObjectOutput{
 					VersionId: input.VersionId,
 				}, nil

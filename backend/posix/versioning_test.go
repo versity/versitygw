@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/versity/versitygw/backend/meta"
@@ -337,6 +338,29 @@ func TestVersionDirNotDir(t *testing.T) {
 				Bucket:    aws.String("bucket"),
 				Key:       aws.String(tc.key),
 				VersionId: aws.String(versionId),
+			})
+			assert.ErrorIs(t, err, syscall.ENOTDIR)
+			_, err = os.Stat(p.ObjectPath("bucket", tc.key))
+			assert.NoError(t, err)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"delete non-current object version", "obj"},
+		{"delete non-current directory object version", "dir/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _ := setup(t, tc.key)
+
+			// the version directory is still on disk, so the version is
+			// not known to be gone
+			_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket:    aws.String("bucket"),
+				Key:       aws.String(tc.key),
+				VersionId: aws.String(ulid.Make().String()),
 			})
 			assert.ErrorIs(t, err, syscall.ENOTDIR)
 			_, err = os.Stat(p.ObjectPath("bucket", tc.key))
