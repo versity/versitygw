@@ -2055,6 +2055,46 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		}
 	}
 
+	// the SDK sends a single header line, so sign raw requests repeating the
+	// header, one ETag per line
+	srcPath := fmt.Sprintf("%s/%s", bucket, key)
+	for i, test := range []struct {
+		header string
+		status int
+		err    s3err.S3Error
+	}{
+		{"X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
+		{"X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errIfNoneMatch},
+	} {
+		header := http.Header{}
+		header.Set("X-Amz-Copy-Source", srcPath)
+		header.Add(test.header, `"invalid_etag"`)
+		header.Add(test.header, *etag)
+
+		req, err := createSignedReqWithHeader(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+			"s3", s.awsRegion, "", nil, time.Now(), header)
+		if err != nil {
+			return fmt.Errorf("repeated header lines test case %d: %w", i, err)
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("repeated header lines test case %d: %w", i, err)
+		}
+
+		if test.err != nil {
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("repeated header lines test case %d failed: %w", i, err)
+			}
+			continue
+		}
+
+		resp.Body.Close()
+		if resp.StatusCode != test.status {
+			return fmt.Errorf("repeated header lines test case %d failed: expected status %d, instead got %d",
+				i, test.status, resp.StatusCode)
+		}
+	}
+
 	return nil
 }
 

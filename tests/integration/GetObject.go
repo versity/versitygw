@@ -654,42 +654,25 @@ func GetObject_conditional_reads_repeated_header_lines(s *S3Conf) error {
 			return err
 		}
 
-		mp, err := createMp(s3client, bucket, "mp-copy")
-		if err != nil {
-			return err
-		}
-
 		etag := *obj.res.ETag
 		objPath := fmt.Sprintf("%s/%s", bucket, key)
-		copyPath := bucket + "/copy"
-		partPath := fmt.Sprintf("%s/mp-copy?partNumber=1&uploadId=%s", bucket, *mp.UploadId)
-		errCopyIfNoneMatch := s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfNoneMatch)
 
 		for i, test := range []struct {
 			method string
-			path   string
 			header string
 			status int
-			err    s3err.S3Error
 		}{
-			{http.MethodGet, objPath, "If-Match", http.StatusOK, nil},
-			{http.MethodHead, objPath, "If-Match", http.StatusOK, nil},
-			{http.MethodGet, objPath, "If-None-Match", http.StatusNotModified, nil},
-			{http.MethodHead, objPath, "If-None-Match", http.StatusNotModified, nil},
-			{http.MethodPut, copyPath, "X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
-			{http.MethodPut, copyPath, "X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errCopyIfNoneMatch},
-			{http.MethodPut, partPath, "X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
-			{http.MethodPut, partPath, "X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errCopyIfNoneMatch},
+			{http.MethodGet, "If-Match", http.StatusOK},
+			{http.MethodHead, "If-Match", http.StatusOK},
+			{http.MethodGet, "If-None-Match", http.StatusNotModified},
+			{http.MethodHead, "If-None-Match", http.StatusNotModified},
 		} {
 			// the SDK sends a single header line, so sign a raw request
 			header := http.Header{}
-			if test.method == http.MethodPut {
-				header.Set("X-Amz-Copy-Source", objPath)
-			}
 			header.Add(test.header, `"invalid_etag"`)
 			header.Add(test.header, etag)
 
-			req, err := createSignedReqWithHeader(test.method, s.endpoint, test.path, s.awsID, s.awsSecret, "s3", s.awsRegion, "", nil, time.Now(), header)
+			req, err := createSignedReqWithHeader(test.method, s.endpoint, objPath, s.awsID, s.awsSecret, "s3", s.awsRegion, "", nil, time.Now(), header)
 			if err != nil {
 				return fmt.Errorf("test case %d failed: %w", i, err)
 			}
@@ -699,12 +682,6 @@ func GetObject_conditional_reads_repeated_header_lines(s *S3Conf) error {
 				return fmt.Errorf("test case %d failed: %w", i, err)
 			}
 
-			if test.err != nil {
-				if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
-					return fmt.Errorf("test case %d failed: %w", i, err)
-				}
-				continue
-			}
 			resp.Body.Close()
 
 			if resp.StatusCode != test.status {
