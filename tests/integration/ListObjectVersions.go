@@ -218,6 +218,41 @@ func ListObjectVersions_negative_max_keys(s *S3Conf) error {
 	}, withLock())
 }
 
+func ListObjectVersions_max_keys_0(s *S3Conf) error {
+	testName := "ListObjectVersions_max_keys_0"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		if _, err := createObjVersions(s3client, bucket, obj, 3); err != nil {
+			return err
+		}
+		if _, err := createDeleteMarker(s3client, bucket, obj); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket:  &bucket,
+			MaxKeys: getPtr(int32(0)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Versions) > 0 || len(out.DeleteMarkers) > 0 {
+			return fmt.Errorf("unexpected output for list object versions with max-keys 0")
+		}
+		if out.MaxKeys == nil || *out.MaxKeys != 0 {
+			return fmt.Errorf("expected max-keys to be 0, instead got %v", out.MaxKeys)
+		}
+		if out.IsTruncated == nil || *out.IsTruncated {
+			return fmt.Errorf("expected the result not to be truncated")
+		}
+
+		return nil
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
 func ListObjectVersions_list_single_object_versions(s *S3Conf) error {
 	testName := "ListObjectVersions_list_single_object_versions"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
