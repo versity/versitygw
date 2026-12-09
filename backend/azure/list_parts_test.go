@@ -16,10 +16,8 @@ package azure
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -28,38 +26,12 @@ import (
 
 func TestListPartsZeroMaxParts(t *testing.T) {
 	tests := []struct {
-		name           string
-		blocks         []int32
-		zeroByteParts  string
-		marker         string
-		wantMarker     int
-		noBlockBlobYet bool
+		name       string
+		marker     string
+		wantMarker int
 	}{
-		{
-			name:       "single block",
-			blocks:     []int32{1},
-			marker:     "",
-			wantMarker: 0,
-		},
-		{
-			name:       "marker with parts after it",
-			blocks:     []int32{1, 2},
-			marker:     "1",
-			wantMarker: 1,
-		},
-		{
-			name:           "zero-byte part only",
-			zeroByteParts:  "1",
-			marker:         "",
-			wantMarker:     0,
-			noBlockBlobYet: true,
-		},
-		{
-			name:           "no parts",
-			marker:         "",
-			wantMarker:     0,
-			noBlockBlobYet: true,
-		},
+		{name: "no marker", marker: "", wantMarker: 0},
+		{name: "marker 1", marker: "1", wantMarker: 1},
 	}
 
 	for _, tc := range tests {
@@ -67,28 +39,11 @@ func TestListPartsZeroMaxParts(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodHead:
-					// checkIfMpExists and getZeroByteParts both issue GetProperties (HEAD)
-					// on the sgwtmp blob.
-					if tc.zeroByteParts != "" {
-						w.Header().Set("X-Ms-Meta-Zerobytesparts", tc.zeroByteParts)
-					}
+					// checkIfMpExists issues GetProperties (HEAD) on the sgwtmp blob.
 					w.WriteHeader(http.StatusOK)
-				case r.Method == http.MethodGet && r.URL.Query().Get("comp") == "blocklist":
-					if tc.noBlockBlobYet {
-						w.Header().Set("X-Ms-Error-Code", "BlobNotFound")
-						w.WriteHeader(http.StatusNotFound)
-						return
-					}
-					var b strings.Builder
-					b.WriteString(`<?xml version="1.0" encoding="utf-8"?><BlockList><UncommittedBlocks>`)
-					for _, pn := range tc.blocks {
-						_, _ = fmt.Fprintf(&b, `<Block><Name>%s</Name><Size>7</Size></Block>`,
-							blockIDInt32ToBase64(pn))
-					}
-					b.WriteString(`</UncommittedBlocks></BlockList>`)
-					w.Header().Set("Content-Type", "application/xml")
-					_, _ = w.Write([]byte(b.String()))
 				default:
+					// max-parts=0 must not read the block list or the zero-byte parts.
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					http.Error(w, "unexpected request", http.StatusInternalServerError)
 				}
 			}))

@@ -2024,14 +2024,11 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 	if maxParts == 0 {
 		// S3 answers max-parts=0 with an empty page that isn't truncated.
 		return s3response.ListPartsResult{
-			Bucket:               *input.Bucket,
-			Key:                  *input.Key,
-			Parts:                []s3response.Part{},
-			NextPartNumberMarker: 0,
-			PartNumberMarker:     partNumberMarker,
-			IsTruncated:          false,
-			MaxParts:             0,
-			StorageClass:         types.StorageClassStandard,
+			Bucket:           *input.Bucket,
+			Key:              *input.Key,
+			Parts:            []s3response.Part{},
+			PartNumberMarker: partNumberMarker,
+			StorageClass:     types.StorageClassStandard,
 		}, nil
 	}
 

@@ -267,7 +267,7 @@ func ListParts_zero_max_parts(s *S3Conf) error {
 			return err
 		}
 
-		_, _, err = uploadParts(s3client, 10*1024*1024, 2, bucket, obj, *out.UploadId)
+		_, _, err = uploadParts(s3client, 100, 2, bucket, obj, *out.UploadId)
 		if err != nil {
 			return err
 		}
@@ -293,27 +293,27 @@ func ListParts_zero_max_parts(s *S3Conf) error {
 			}
 
 			if len(res.Parts) != 0 {
-				return fmt.Errorf("expected 0 parts, instead got %v", len(res.Parts))
+				return fmt.Errorf("marker %v: expected 0 parts, instead got %v", tc.wantMarker, len(res.Parts))
 			}
 			if res.IsTruncated == nil {
-				return fmt.Errorf("unexpected nil is-truncated")
+				return fmt.Errorf("marker %v: unexpected nil is-truncated", tc.wantMarker)
 			}
 			if *res.IsTruncated {
-				return fmt.Errorf("expected is-truncated to be false")
+				return fmt.Errorf("marker %v: expected is-truncated to be false", tc.wantMarker)
 			}
 			if res.MaxParts == nil {
-				return fmt.Errorf("unexpected nil max-parts")
+				return fmt.Errorf("marker %v: unexpected nil max-parts", tc.wantMarker)
 			}
 			if *res.MaxParts != 0 {
-				return fmt.Errorf("expected max-parts to be 0, instead got %v", *res.MaxParts)
+				return fmt.Errorf("marker %v: expected max-parts to be 0, instead got %v", tc.wantMarker, *res.MaxParts)
 			}
 			if getString(res.NextPartNumberMarker) != "0" {
-				return fmt.Errorf("expected next part number marker to be 0, instead got %v",
-					getString(res.NextPartNumberMarker))
+				return fmt.Errorf("marker %v: expected next part number marker to be 0, instead got %v",
+					tc.wantMarker, getString(res.NextPartNumberMarker))
 			}
 			if getString(res.PartNumberMarker) != tc.wantMarker {
-				return fmt.Errorf("expected part number marker to be %v, instead got %v",
-					tc.wantMarker, getString(res.PartNumberMarker))
+				return fmt.Errorf("marker %v: expected part number marker to be %v, instead got %v",
+					tc.wantMarker, tc.wantMarker, getString(res.PartNumberMarker))
 			}
 		}
 
