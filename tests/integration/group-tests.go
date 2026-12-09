@@ -576,6 +576,7 @@ func TestUploadPartCopy(ts *TestState) {
 	ts.Run(UploadPartCopy_non_existing_source_bucket)
 	ts.Run(UploadPartCopy_non_existing_source_object_key)
 	ts.Run(UploadPartCopy_success)
+	ts.Run(UploadPartCopy_ignores_range_header)
 	ts.Run(UploadPartCopy_by_range_invalid_ranges)
 	ts.Run(UploadPartCopy_exceeding_copy_source_range)
 	ts.Run(UploadPartCopy_greater_range_than_obj_size)
@@ -3706,6 +3707,7 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_non_existing_source_bucket":                                        UploadPartCopy_non_existing_source_bucket,
 		"UploadPartCopy_non_existing_source_object_key":                                    UploadPartCopy_non_existing_source_object_key,
 		"UploadPartCopy_success":                                                           UploadPartCopy_success,
+		"UploadPartCopy_ignores_range_header":                                              UploadPartCopy_ignores_range_header,
 		"UploadPartCopy_by_range_invalid_ranges":                                           UploadPartCopy_by_range_invalid_ranges,
 		"UploadPartCopy_exceeding_copy_source_range":                                       UploadPartCopy_exceeding_copy_source_range,
 		"UploadPartCopy_greater_range_than_obj_size":                                       UploadPartCopy_greater_range_than_obj_size,

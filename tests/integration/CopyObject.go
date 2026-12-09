@@ -15,7 +15,6 @@
 package integration
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -216,12 +215,7 @@ func CopyObject_range_headers(s *S3Conf) error {
 	testName := "CopyObject_range_headers"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcObj, dstObj := "source-object", "destination-object"
-		srcData := []byte("0123456789")
-		_, err := s3client.PutObject(context.Background(), &s3.PutObjectInput{
-			Bucket: &bucket,
-			Key:    &srcObj,
-			Body:   bytes.NewReader(srcData),
-		})
+		_, err := putObjects(s3client, []string{srcObj}, bucket)
 		if err != nil {
 			return err
 		}
@@ -292,46 +286,7 @@ func CopyObject_range_headers(s *S3Conf) error {
 			}
 		}
 
-		// UploadPartCopy takes no Range header either, but S3 ignores it
-		// there and copies the whole source
-		mp, err := createMp(s3client, bucket, dstObj)
-		if err != nil {
-			return err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
-			Bucket:     &bucket,
-			Key:        &dstObj,
-			CopySource: &copySource,
-			UploadId:   mp.UploadId,
-			PartNumber: getPtr(int32(1)),
-		}, withRequestHeader("Range", "bytes=0-3"))
-		cancel()
-		if err != nil {
-			return fmt.Errorf("upload part copy with a range header: %w", err)
-		}
-		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
-		parts, err := s3client.ListParts(ctx, &s3.ListPartsInput{
-			Bucket:   &bucket,
-			Key:      &dstObj,
-			UploadId: mp.UploadId,
-		})
-		cancel()
-		if err != nil {
-			return err
-		}
-		if len(parts.Parts) != 1 || parts.Parts[0].Size == nil || *parts.Parts[0].Size != int64(len(srcData)) {
-			return fmt.Errorf("expected one part of %v bytes, instead got %v", len(srcData), parts.Parts)
-		}
-
-		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
-		_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
-			Bucket:   &bucket,
-			Key:      &dstObj,
-			UploadId: mp.UploadId,
-		})
-		cancel()
-		return err
+		return nil
 	})
 }
 
