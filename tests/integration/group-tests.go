@@ -1934,6 +1934,16 @@ func TestIAMAssumeRole(ts *TestState) {
 	ts.Run(IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff)
 }
 
+// TestIAMStatelessSessions covers what is particular to stateless sessions.
+// Every test here skips itself unless the IAM service issues them and the
+// tests were given its session token keys (--iam-session-token-keys).
+func TestIAMStatelessSessions(ts *TestState) {
+	ts.Run(IAMStatelessSession_token_carries_the_session)
+	ts.Run(IAMStatelessSession_not_capped)
+	ts.Run(IAMStatelessSession_expired_token)
+	ts.Run(IAMStatelessSession_token_must_be_sealed_by_the_service)
+}
+
 func TestIAMAssumeRoleWithWebIdentity(ts *TestState) {
 	ts.Run(IAMAssumeRoleWithWebIdentity_missing_role_arn)
 	ts.Run(IAMAssumeRoleWithWebIdentity_role_arn_too_short)
@@ -2137,6 +2147,9 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_get_caller_identity_matches_s3_principal)
 	ts.Run(S3IAMSession_GetRole_role_last_used_recorded)
 	ts.Run(S3IAMSession_role_last_used_records_s3)
+	ts.Run(S3IAMStatelessSession_header_presigned_and_post)
+	ts.Run(S3IAMStatelessSession_expired_token)
+	ts.Run(S3IAMStatelessSession_token_must_be_sealed_by_the_service)
 }
 
 // TestS3IAMSessionAccessControl is the one group the OIDC workflow runs, so
@@ -2192,6 +2205,7 @@ func TestIAM(ts *TestState) {
 	TestIAMUntagOpenIDConnectProvider(ts)
 	TestIAMListOpenIDConnectProviderTags(ts)
 	TestIAMAssumeRole(ts)
+	TestIAMStatelessSessions(ts)
 	TestIAMAssumeRoleWithWebIdentity(ts)
 	TestIAMGetCallerIdentity(ts)
 	TestIAMAccessControl(ts)
@@ -2680,6 +2694,9 @@ func GetIntTests() IntTests {
 		"S3IAMSession_web_identity_session_on_s3":                                          S3IAMSession_web_identity_session_on_s3,
 		"S3IAMSession_GetRole_role_last_used_recorded":                                     S3IAMSession_GetRole_role_last_used_recorded,
 		"S3IAMSession_role_last_used_records_s3":                                           S3IAMSession_role_last_used_records_s3,
+		"S3IAMStatelessSession_header_presigned_and_post":                                  S3IAMStatelessSession_header_presigned_and_post,
+		"S3IAMStatelessSession_expired_token":                                              S3IAMStatelessSession_expired_token,
+		"S3IAMStatelessSession_token_must_be_sealed_by_the_service":                        S3IAMStatelessSession_token_must_be_sealed_by_the_service,
 		"S3IAMAccessControl_retention_extension_needs_no_bypass":                           S3IAMAccessControl_retention_extension_needs_no_bypass,
 		"S3IAMAccessControl_delete_objects_authorizes_each_key":                            S3IAMAccessControl_delete_objects_authorizes_each_key,
 		"S3IAMAccessControl_delete_objects_version_needs_separate_permission":              S3IAMAccessControl_delete_objects_version_needs_separate_permission,
@@ -3203,6 +3220,10 @@ func GetIntTests() IntTests {
 		"IAMAssumeRole_revoke_older_sessions_control_plane":                                IAMAssumeRole_revoke_older_sessions_control_plane,
 		"IAMAssumeRole_revoke_older_sessions_chaining_refused":                             IAMAssumeRole_revoke_older_sessions_chaining_refused,
 		"IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff":          IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff,
+		"IAMStatelessSession_token_carries_the_session":                                    IAMStatelessSession_token_carries_the_session,
+		"IAMStatelessSession_not_capped":                                                   IAMStatelessSession_not_capped,
+		"IAMStatelessSession_expired_token":                                                IAMStatelessSession_expired_token,
+		"IAMStatelessSession_token_must_be_sealed_by_the_service":                          IAMStatelessSession_token_must_be_sealed_by_the_service,
 		"IAMAssumeRoleWithWebIdentity_missing_role_arn":                                    IAMAssumeRoleWithWebIdentity_missing_role_arn,
 		"IAMAssumeRoleWithWebIdentity_role_arn_too_short":                                  IAMAssumeRoleWithWebIdentity_role_arn_too_short,
 		"IAMAssumeRoleWithWebIdentity_malformed_duration":                                  IAMAssumeRoleWithWebIdentity_malformed_duration,

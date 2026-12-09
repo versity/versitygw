@@ -52,6 +52,10 @@ type S3Conf struct {
 	sidecarTests      bool
 	tlsStatus         bool
 	httpClient        *http.Client
+	// sessionTokenKeyFile is the session token key file of the IAM service
+	// under test, set when that service issues stateless sessions; see
+	// WithIAMSessionTokenKeys.
+	sessionTokenKeyFile string
 }
 
 func NewS3Conf(opts ...Option) *S3Conf {
@@ -100,6 +104,17 @@ func WithEndpoint(e string) Option {
 // processes at once
 func WithIAMEndpoint(e string) Option {
 	return func(s *S3Conf) { s.iamEndpoint = e }
+}
+
+// WithIAMSessionTokenKeys tells the tests that the IAM service under test
+// issues stateless sessions (--stateless-sessions), sealed with the keys in
+// the file at path, which is the file the service was given as
+// --session-token-keys. It turns on the tests of stateless sessions, which
+// are skipped without it, and lets them seal session tokens of their own:
+// the only way to present the service with an expired session, a session
+// can last no less than 15 minutes.
+func WithIAMSessionTokenKeys(path string) Option {
+	return func(s *S3Conf) { s.sessionTokenKeyFile = path }
 }
 func WithWebsiteScheme(scheme string) Option {
 	return func(s *S3Conf) { s.websiteScheme = scheme }

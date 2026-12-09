@@ -15,6 +15,8 @@
 package iamutil
 
 import (
+	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/sessiontoken"
 )
 
 const (
@@ -67,8 +70,8 @@ func IsArnShaped(value string) bool {
 }
 
 // NewSession builds a session of role with freshly generated credentials,
-// issued at now and valid for durationSeconds from then, whose session token
-// is at least minTokenSize characters long. It is not stored.
+// issued at now and valid for durationSeconds from then. The session has no
+// session token yet and cannot be resolved: IssueSession gives it one.
 //
 // now is the moment the session is minted, so a caller takes it once every
 // check that could still refuse the request has passed. Taking it when the
@@ -83,7 +86,7 @@ func IsArnShaped(value string) bool {
 // second therefore also refuses the sessions issued later in that second,
 // while a cutoff on a whole second splits sessions exactly at the instant it
 // names.
-func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now time.Time, durationSeconds, minTokenSize int32) (types.Session, error) {
+func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now time.Time, durationSeconds int32) (types.Session, error) {
 	issued := now.UTC().Truncate(time.Second)
 
 	accessKeyID, err := GenerateTempAccessKeyID()
@@ -94,15 +97,10 @@ func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now tim
 	if err != nil {
 		return types.Session{}, err
 	}
-	sessionToken, err := GenerateSessionToken(minTokenSize)
-	if err != nil {
-		return types.Session{}, err
-	}
 
 	return types.Session{
 		AccessKeyId:     accessKeyID,
 		SecretAccessKey: secretAccessKey,
-		SessionToken:    sessionToken,
 		RoleArn:         role.Arn,
 		RoleName:        role.RoleName,
 		RoleID:          role.RoleID,
@@ -111,6 +109,64 @@ func NewSession(role *types.Role, roleSessionName, sessionPolicy string, now tim
 		Expiration:      issued.Add(time.Duration(durationSeconds) * time.Second),
 		Policy:          sessionPolicy,
 	}, nil
+}
+
+// SessionCreator stores a session for IdentityStore.GetSession to return.
+// storage.Storer satisfies it.
+type SessionCreator interface {
+	CreateSession(ctx context.Context, session types.Session) (*types.Session, error)
+}
+
+// IssueSession gives session its session token, at least minTokenSize
+// characters long, and returns the session with it. From then on
+// ResolveSessionByToken resolves the session, in one of two ways.
+//
+// A stored session, the default, gets a random token and is written to
+// store, where it is looked up by its access key.
+//
+// A stateless session is sealed into its token with the first of keys (see
+// sessiontoken) and nothing is written anywhere: the token is all that is
+// needed to resolve it, on any instance of the service that holds the key.
+// With no record there is nothing to count, so the cap a store puts on a
+// role's stored sessions does not apply.
+//
+// Which kind a session is does not show in how it is used, and the service
+// resolves both kinds at once whichever kind it is issuing, so switching
+// stateless on or off leaves the sessions already issued working.
+//
+// A stateless session too large for a session token is refused with STS's
+// PackedPolicyTooLarge, as STS refuses one. Only a session minted from a web
+// identity token can be: its token's subject has no bound, and everything
+// else a session carries fits even at its largest.
+func IssueSession(ctx context.Context, store SessionCreator, keys *sessiontoken.Keyring, stateless bool, session types.Session, minTokenSize int32) (types.Session, error) {
+	if stateless {
+		if keys == nil {
+			return types.Session{}, errors.New("iamapi: stateless sessions are enabled with no session token keys")
+		}
+		token, err := keys.Seal(session, int(minTokenSize))
+		if err != nil {
+			var tooLarge *sessiontoken.TooLargeError
+			if errors.As(err, &tooLarge) {
+				debuglogger.Logf("session of role %q does not fit in a session token: %v", session.RoleName, err)
+				return types.Session{}, iamerr.PackedPolicyTooLarge(tooLarge.Size, MaxSessionTokenSize)
+			}
+			debuglogger.Logf("failed to seal the session token of access key %q: %v", session.AccessKeyId, err)
+			return types.Session{}, err
+		}
+		session.SessionToken = token
+		return session, nil
+	}
+
+	token, err := GenerateSessionToken(minTokenSize)
+	if err != nil {
+		return types.Session{}, err
+	}
+	session.SessionToken = token
+	if _, err := store.CreateSession(ctx, session); err != nil {
+		debuglogger.Logf("failed to store the session of access key %q: %v", session.AccessKeyId, err)
+		return types.Session{}, err
+	}
+	return session, nil
 }
 
 // SessionCredentials returns the credentials of session in the shape the

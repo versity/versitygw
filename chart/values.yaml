@@ -672,6 +672,42 @@ iamServer:
       clientCert: ""
       clientCertKey: ""
 
+  # -- STS sessions --
+  # By default every session that AssumeRole and AssumeRoleWithWebIdentity
+  # issue is a record in the storage backend above, limited to 1000 per role.
+  # A stateless session is sealed into its session token instead, so issuing
+  # one writes nothing and that limit does not apply.
+  #
+  # Session token keys seal those tokens. Setting them alone makes the server
+  # accept stateless sessions; statelessSessions below makes it issue them.
+  # Only the IAM server pods mount the keys -- the gateway never holds them --
+  # and every replica reads the same file.
+  sessionTokenKeys:
+    # Secret holding the key file under the key "session-token.keys": one key
+    # per line, 32 random bytes in base64. The first key seals new tokens and
+    # every key opens them. Create it yourself, e.g.
+    #   kubectl create secret generic iam-session-token-keys \
+    #     --from-file=session-token.keys=<(openssl rand -base64 32)
+    # Whoever holds a key can forge a session of any role, so there is no
+    # literal value for it here: Helm release history would keep it.
+    #
+    # The server reads the file at startup and again on SIGHUP. After changing
+    # the Secret, restart the IAM server Deployment or signal the server from a
+    # sidecar (shareProcessNamespace). To rotate a key, add the new one below
+    # the first, then move it to the top, then remove the old one once its
+    # sessions have expired (12 hours at most), reloading after each step.
+    # Removing a key ends the sessions sealed with it.
+    existingSecret: ""
+    # Or mount a volume defined in iamServer.extraVolumes instead of a Secret
+    # (wins over existingSecret). Must provide session-token.keys.
+    volumeName: ""
+  # Issue stateless sessions, sealed with the first session token key.
+  # Requires sessionTokenKeys. Sessions issued before this is turned on, or
+  # after it is turned off again, keep working. With more than one replica,
+  # roll the keys out first and turn this on in a later upgrade: a replica
+  # still running without the keys refuses the tokens the others issue.
+  statelessSessions: false
+
   # -- Private mTLS endpoint --
   # Serves the derive-signing-key/evaluate-policy/resolve-identity calls that
   # gateways configured with iam.type: standalone use internally. Required

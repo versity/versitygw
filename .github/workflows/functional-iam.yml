@@ -5,8 +5,20 @@ on: pull_request
 
 jobs:
   build:
-    name: RunIAMTests
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Stored sessions, the default: every session is a record in the
+          # IAM store.
+          - name: RunIAMTests
+            flags: ""
+          # Stateless sessions: a session lives only in its sealed session
+          # token.
+          - name: RunIAMTestsStatelessSessions
+            flags: --stateless-sessions
     services:
       vault:
         image: hashicorp/vault:1.21.4@sha256:6c77f568e6b6310d5bc68befb5711b9215c574de7da489e7c24332581176888b
@@ -43,7 +55,7 @@ jobs:
         VAULT_TOKEN: iam-ci-root
       run: |
         make testbin
-        ./runiamtests.sh
+        ./runiamtests.sh ${{ matrix.flags }}
 
     - name: Coverage Report
       run: |

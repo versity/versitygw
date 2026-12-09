@@ -50,7 +50,7 @@ func (p *PrivateAPI) handleDeriveSigningKey(ctx fiber.Ctx) error {
 		return errMalformedRequestBody
 	}
 
-	identity, secret, err := resolvePrivateIdentity(ctx.Context(), p.store, req.AccessKeyID, req.SessionToken)
+	identity, secret, err := resolvePrivateIdentity(ctx.Context(), p.store, p.sessionKeys, req.AccessKeyID, req.SessionToken)
 	if err != nil {
 		return mapResolveError(err)
 	}
@@ -177,7 +177,7 @@ func (p *PrivateAPI) handleEvaluatePolicy(ctx fiber.Ctx) error {
 		return errMalformedRequestBody
 	}
 
-	identity, _, err := resolvePrivateIdentity(ctx.Context(), p.store, req.AccessKeyID, req.SessionToken)
+	identity, _, err := resolvePrivateIdentity(ctx.Context(), p.store, p.sessionKeys, req.AccessKeyID, req.SessionToken)
 	if err != nil {
 		return mapResolveError(err)
 	}

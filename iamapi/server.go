@@ -32,6 +32,7 @@ import (
 	"github.com/versity/versitygw/iamapi/storage"
 	"github.com/versity/versitygw/internal/clientip"
 	"github.com/versity/versitygw/internal/netutil"
+	"github.com/versity/versitygw/internal/sessiontoken"
 )
 
 const (
@@ -47,6 +48,42 @@ type CertStorage = netutil.CertStorage
 
 func NewCertStorage() *CertStorage {
 	return netutil.NewCertStorage()
+}
+
+// SessionTokenKeys holds the keys that seal stateless STS sessions into
+// their session tokens and open those tokens again. It is created once, by
+// NewSessionTokenKeys, and given both to this API (WithSessionTokenKeys) and
+// to the private endpoints (private.WithPrivateSessionTokenKeys), which
+// resolve the same sessions for the S3 gateway. Its Reload method reads the
+// keys again, which is how they are rotated while the service runs.
+type SessionTokenKeys = sessiontoken.Keyring
+
+// NewSessionTokenKeys loads session token keys from source, which returns
+// the contents of a key file: one key on each line, 32 random bytes in
+// base64, with blank lines and lines starting with "#" ignored. The first
+// key seals new session tokens and every key opens them. source is called
+// again on every Reload, so it can read a file (SessionTokenKeyFile) or
+// fetch the keys from wherever an embedder keeps them.
+func NewSessionTokenKeys(source func() ([]byte, error)) (*SessionTokenKeys, error) {
+	return sessiontoken.NewKeyring(source)
+}
+
+// SessionTokenKeyFile is a NewSessionTokenKeys source that reads the key
+// file at path.
+func SessionTokenKeyFile(path string) func() ([]byte, error) {
+	return sessiontoken.FileSource(path)
+}
+
+// SessionConfig says how this API issues STS sessions and which session
+// tokens it accepts. The zero value stores every session and accepts only
+// the tokens of stored sessions.
+type SessionConfig struct {
+	// Keys opens the session tokens of stateless sessions; see
+	// WithSessionTokenKeys.
+	Keys *SessionTokenKeys
+	// Stateless seals each new session into its session token instead of
+	// storing it; see WithStatelessSessions.
+	Stateless bool
 }
 
 type IAMApiServer struct {
@@ -66,6 +103,9 @@ type IAMApiServer struct {
 	// oidc holds the OIDC provider settings threaded into the router,
 	// controller, and policy middleware; see OIDCConfig.
 	oidc OIDCConfig
+	// sessions holds the STS session settings threaded into the router,
+	// controller and auth middleware; see SessionConfig.
+	sessions SessionConfig
 	// corsAllowOrigin is the single origin browsers may call this API from
 	corsAllowOrigin string
 	// clientIPHeader and trustedProxies control the address recorded in the
@@ -179,6 +219,9 @@ func New(store storage.Storer, root RootCredentials, opts ...Option) (*IAMApiSer
 	if err := server.oidc.parseDiscoveryURLs(); err != nil {
 		return nil, err
 	}
+	if server.sessions.Stateless && server.sessions.Keys == nil {
+		return nil, fmt.Errorf("iamapi: stateless sessions require session token keys")
+	}
 
 	// validate the header once here, so the request path can compare it
 	// directly instead of re-normalizing on every request
@@ -204,6 +247,7 @@ func New(store storage.Storer, root RootCredentials, opts ...Option) (*IAMApiSer
 	server.Router.app = app
 	server.Router.rootCreds = server.rootCreds
 	server.Router.oidc = server.oidc
+	server.Router.sessions = server.sessions
 
 	app.Use("*", recover.New(recover.Config{
 		EnableStackTrace:  true,
@@ -358,6 +402,26 @@ func WithOIDCAllowInsecureTransport() Option {
 // exempt from the private-address check without WithOIDCAllowPrivateEndpoints.
 func WithOIDCDiscoveryURLs(pairs []string) Option {
 	return func(s *IAMApiServer) { s.oidc.DiscoveryURLs = pairs }
+}
+
+// WithSessionTokenKeys makes this API accept the session tokens of
+// stateless sessions: tokens that carry their session, sealed with one of
+// keys. On their own the keys change nothing about how sessions are issued,
+// so every instance of the service can be given a key before any of them
+// seals with it; WithStatelessSessions turns that on.
+func WithSessionTokenKeys(keys *SessionTokenKeys) Option {
+	return func(s *IAMApiServer) { s.sessions.Keys = keys }
+}
+
+// WithStatelessSessions makes AssumeRole and AssumeRoleWithWebIdentity seal
+// each new session into its session token, with the first of the
+// WithSessionTokenKeys keys, instead of storing it. Issuing a session then
+// writes nothing, and the store's cap on a role's sessions does not apply.
+// Sessions stored earlier keep working, and so do stateless ones after this
+// is turned off again, for as long as their key is still loaded. New fails
+// when this is set without WithSessionTokenKeys.
+func WithStatelessSessions() Option {
+	return func(s *IAMApiServer) { s.sessions.Stateless = true }
 }
 
 func (s *IAMApiServer) ServeMultiPort(ports []string) error {
