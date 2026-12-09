@@ -34,6 +34,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	iamtypes "github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -944,4 +946,143 @@ func requireS3Access(s *S3Conf, bucket string, principal *s3IAMPrincipal, deny f
 		return fmt.Errorf("%s: POST upload: %w", principal.arn, err)
 	}
 	return nil
+}
+
+// The helpers below serve the tests of stateless sessions, in
+// iam_stateless_sessions.go and s3_iam_stateless_sessions.go.
+
+const statelessSessionSkipReason = "needs an IAM service that issues stateless sessions, and its key file given as --iam-session-token-keys"
+
+// statelessSessions reports whether the tests were told that the IAM service
+// under test issues stateless sessions.
+func (c *S3Conf) statelessSessions() bool {
+	return c.sessionTokenKeyFile != ""
+}
+
+// sessionTokenKeys loads the session token keys of the IAM service under
+// test, with which a test seals session tokens of its own.
+func (c *S3Conf) sessionTokenKeys() (*sessiontoken.Keyring, error) {
+	keys, err := sessiontoken.NewKeyring(sessiontoken.FileSource(c.sessionTokenKeyFile))
+	if err != nil {
+		return nil, fmt.Errorf("load the session token keys of the IAM service: %w", err)
+	}
+	return keys, nil
+}
+
+// iamStatelessActionHandler is iamActionHandler for a test of stateless
+// sessions: it skips the test unless the IAM service issues them, and hands
+// the test the service's session token keys.
+func iamStatelessActionHandler(s *S3Conf, testName string, handler func(root *iam.Client, keys *sessiontoken.Keyring) error) error {
+	if !s.statelessSessions() {
+		skipF("%v: %v", testName, statelessSessionSkipReason)
+		return nil
+	}
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		keys, err := s.sessionTokenKeys()
+		if err != nil {
+			return err
+		}
+		return handler(root, keys)
+	})
+}
+
+// foreignSessionTokenKeys returns session token keys the IAM service under
+// test does not hold, as anyone could make.
+func foreignSessionTokenKeys() (*sessiontoken.Keyring, error) {
+	key, err := sessiontoken.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	return sessiontoken.NewKeyring(func() ([]byte, error) { return []byte(key), nil })
+}
+
+// sealedSessionOf seals a session of role with keys, as the IAM service
+// seals one, and returns the principal its credentials would authenticate
+// as. The session was issued at issued and expires at expiration, which
+// the service cannot be asked for: it issues no session shorter than 15
+// minutes, and none in the past.
+func sealedSessionOf(s *S3Conf, keys *sessiontoken.Keyring, role *iamRoleRef, issued, expiration time.Time) (*s3IAMPrincipal, error) {
+	sessionName := "sealed-" + genRandString(8)
+	session := iamtypes.Session{
+		AccessKeyId:     "ASIA" + strings.ToUpper(genRandString(16)),
+		SecretAccessKey: genRandString(40),
+		RoleArn:         role.arn,
+		RoleName:        role.name,
+		RoleID:          role.id,
+		RoleSessionName: sessionName,
+		CreateDate:      issued.UTC().Truncate(time.Second),
+		Expiration:      expiration.UTC().Truncate(time.Second),
+	}
+	token, err := keys.Seal(session, 0)
+	if err != nil {
+		return nil, fmt.Errorf("seal a session token: %w", err)
+	}
+
+	conf := *s
+	conf.awsID = session.AccessKeyId
+	conf.awsSecret = session.SecretAccessKey
+	return &s3IAMPrincipal{
+		name:         role.name,
+		arn:          assumedRoleArnFor(role.name, sessionName),
+		conf:         conf,
+		client:       s3ClientWithSessionCreds(s, session.AccessKeyId, session.SecretAccessKey, token),
+		sessionToken: token,
+	}, nil
+}
+
+// iamRoleRef is what a session records of its role.
+type iamRoleRef struct {
+	name, arn, id string
+}
+
+// newStatelessTestRole creates a role caller may assume, carrying policy
+// as its inline permission policy when policy is not empty.
+func newStatelessTestRole(root *iam.Client, caller *s3IAMPrincipal, policy string) (*iamRoleRef, func(), error) {
+	roleName := newIAMRoleName()
+	out, err := createIAMRole(root, &iam.CreateRoleInput{
+		RoleName:                 aws.String(roleName),
+		AssumeRolePolicyDocument: aws.String(trustAllowingAWS(caller.arn)),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("create role: %w", err)
+	}
+	cleanup := func() { deleteIAMRoleAndPolicies(root, roleName) }
+	if policy != "" {
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName: aws.String(roleName), PolicyName: aws.String("p"), PolicyDocument: aws.String(policy),
+		}); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("attach role policy: %w", err)
+		}
+	}
+	return &iamRoleRef{name: roleName, arn: aws.ToString(out.Role.Arn), id: aws.ToString(out.Role.RoleId)}, cleanup, nil
+}
+
+// changedSessionToken returns token with one character in its middle
+// replaced, which leaves it well-formed and no longer what the key sealed.
+func changedSessionToken(token string) string {
+	changed := []byte(token)
+	if i := len(changed) / 2; changed[i] == 'A' {
+		changed[i] = 'B'
+	} else {
+		changed[i] = 'A'
+	}
+	return string(changed)
+}
+
+// getCallerIdentityAs calls STS GetCallerIdentity signed with principal's
+// credentials.
+func getCallerIdentityAs(s *S3Conf, principal *s3IAMPrincipal) (*sts.GetCallerIdentityOutput, error) {
+	return getCallerIdentityWithSessionCreds(*s, principal.conf.awsID, principal.conf.awsSecret, principal.sessionToken)
+}
+
+// getRoleAs calls IAM GetRole on roleName signed with principal's
+// credentials.
+func getRoleAs(principal *s3IAMPrincipal, roleName string) error {
+	cfg := principal.conf.iamConfig()
+	cfg.Credentials = credentials.NewStaticCredentialsProvider(principal.conf.awsID, principal.conf.awsSecret, principal.sessionToken)
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	_, err := iam.NewFromConfig(cfg).GetRole(ctx, &iam.GetRoleInput{RoleName: &roleName})
+	return err
 }

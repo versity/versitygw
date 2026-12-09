@@ -74,11 +74,14 @@ func GenerateTempAccessKeyID() (string, error) {
 }
 
 // GenerateSessionToken returns a new cryptographically random opaque
-// session token for temporary credentials, at least minSize characters
-// long. Unlike AWS's own STS, whose session token self-encodes the session
-// (so any STS host can validate it without shared state), this gateway
-// looks the token up in its own session store, so an opaque random value
-// is sufficient.
+// session token for the temporary credentials of a stored session, at least
+// minSize characters long. The token says nothing about its session: the
+// service looks the session up by its access key and compares the token it
+// stored, so a random value is sufficient. A stateless session's token
+// carries the session instead, and is made by sessiontoken.Keyring.Seal.
+//
+// The token is unpadded base64url, so it never contains a ".", which is how
+// it is told apart from a sealed one (see sessiontoken.IsSealed).
 //
 // A minSize the token already reaches changes nothing. A larger one is
 // rounded up to a multiple of 4, the way STS pads its base64 tokens: a

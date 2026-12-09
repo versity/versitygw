@@ -711,6 +711,13 @@ func MinimumSessionTokenSizeTooHigh(value int32) Error {
 	return ValidationError(fmt.Sprintf("1 validation error detected: Value '%d' at 'minimumSessionTokenSize' failed to satisfy constraint: Member must have value less than or equal to 4096", value))
 }
 
+func PackedPolicyTooLarge(size, maxSize int) Error {
+	return newSenderError("PackedPolicyTooLarge", fmt.Sprintf(
+		"Serialized token too large for session. Token size of %d bytes exceeds the maximum allowed limit of %d bytes.",
+		size, maxSize,
+	), http.StatusBadRequest)
+}
+
 func DurationExceedsMaxSessionDuration() Error {
 	return ValidationError("The requested DurationSeconds exceeds the MaxSessionDuration set for this role.")
 }

@@ -168,6 +168,44 @@ type IAMConfig struct {
 	// VaultClientCertKey is the PEM-encoded private key for VaultClientCert.
 	VaultClientCertKey string
 
+	// STS sessions
+	//
+	// By default every session AssumeRole and AssumeRoleWithWebIdentity
+	// issue is a record in the IAM API's storage. With StatelessSessions the
+	// session is sealed into its session token instead, encrypted and
+	// authenticated with a session token key: issuing one writes nothing,
+	// resolving one needs only the token and the key, and no cap applies to
+	// how many a role has. Both kinds are accepted at the same time.
+	//
+	// The keys belong to the IAM service alone. Every instance serving the
+	// same sessions needs the same keys, and the S3 gateway needs none.
+
+	// SessionTokenKeyFile is the path of the session token key file: one key
+	// on each line, 32 random bytes in base64 (openssl rand -base64 32), with
+	// blank lines and lines starting with "#" ignored. The first key seals
+	// new session tokens, and every key opens them, which is what lets keys
+	// be rotated: a new key is added below the first on every instance,
+	// then moved to the top on every instance, and the old key is removed
+	// once the last session it sealed has expired, at most 12 hours later.
+	// Removing a key invalidates every session sealed with it. The file is
+	// read again on SigHup, and if it cannot be read or is not valid then,
+	// the keys already loaded stay in use.
+	//
+	// The keys alone only make the service accept stateless sessions, so
+	// they can be put in place everywhere before StatelessSessions is turned
+	// on anywhere, and left in place after it is turned off.
+	SessionTokenKeyFile string
+	// SessionTokenKeys supplies the session token keys from code instead of
+	// from SessionTokenKeyFile, for an embedder that keeps them somewhere
+	// other than a file, such as a secret manager. It returns what the file
+	// would contain. It is called once at startup and again on every SigHup,
+	// with the same handling of a failure. It is an error to set both.
+	SessionTokenKeys func() ([]byte, error)
+	// StatelessSessions makes AssumeRole and AssumeRoleWithWebIdentity issue
+	// stateless sessions, sealed with the first session token key. It
+	// requires SessionTokenKeyFile or SessionTokenKeys.
+	StatelessSessions bool
+
 	// CORSAllowOrigin is the Access-Control-Allow-Origin value the IAM API
 	// returns to browsers, and the switch that enables preflight handling.
 	// No browser can reach this API without it, so leaving it empty while
@@ -211,8 +249,8 @@ type IAMConfig struct {
 	Region string
 
 	// SigHup is an optional channel that signals the IAM API to reload its
-	// TLS certificates and the private listener's client CA bundle. When
-	// nil, this feature is disabled.
+	// TLS certificates, the private listener's client CA bundle and the
+	// session token keys. When nil, this feature is disabled.
 	SigHup <-chan struct{}
 
 	// Version, Build, and BuildTime are displayed in the startup banner.
@@ -267,7 +305,7 @@ type privateAPIServer struct {
 // newPrivateAPI builds the standalone IAM service's private endpoint set
 // and the TLS options ServeMultiPort will enforce (mTLS, or nothing at all
 // for a unix-socket-only deployment — see netutil.RequireSecureTransport).
-func newPrivateAPI(store storage.Storer, cfg *IAMConfig) (*privateAPIServer, error) {
+func newPrivateAPI(store storage.Storer, sessionKeys *iamapi.SessionTokenKeys, cfg *IAMConfig) (*privateAPIServer, error) {
 	allSet := cfg.PrivateCertFile != "" && cfg.PrivateKeyFile != "" && cfg.PrivateClientCAFile != ""
 	noneSet := cfg.PrivateCertFile == "" && cfg.PrivateKeyFile == "" && cfg.PrivateClientCAFile == ""
 	if !allSet && !noneSet {
@@ -307,6 +345,9 @@ func newPrivateAPI(store storage.Storer, cfg *IAMConfig) (*privateAPIServer, err
 	if cfg.Version != "" {
 		privOpts = append(privOpts, private.WithPrivateServerVersion(cfg.Version))
 	}
+	if sessionKeys != nil {
+		privOpts = append(privOpts, private.WithPrivateSessionTokenKeys(sessionKeys))
+	}
 
 	p, err := private.New(store, iamapi.RootCredentials{
 		Access: cfg.RootUserAccess,
@@ -317,6 +358,53 @@ func newPrivateAPI(store storage.Storer, cfg *IAMConfig) (*privateAPIServer, err
 	}
 
 	return &privateAPIServer{api: p, tlsOpts: tlsOpts, certStorage: certStorage, clientCAs: clientCAs}, nil
+}
+
+// newSessionTokenKeys loads the session token keys cfg names, from its key
+// file or from its own source. It returns nil when cfg names none, which
+// leaves the service accepting stored sessions only.
+func newSessionTokenKeys(cfg *IAMConfig) (*iamapi.SessionTokenKeys, error) {
+	var source func() ([]byte, error)
+	switch {
+	case cfg.SessionTokenKeyFile != "" && cfg.SessionTokenKeys != nil:
+		return nil, fmt.Errorf("session token keys: SessionTokenKeyFile and SessionTokenKeys are both set")
+	case cfg.SessionTokenKeyFile != "":
+		source = iamapi.SessionTokenKeyFile(cfg.SessionTokenKeyFile)
+	case cfg.SessionTokenKeys != nil:
+		source = cfg.SessionTokenKeys
+	case cfg.StatelessSessions:
+		return nil, fmt.Errorf("stateless sessions require session token keys (--session-token-keys)")
+	default:
+		return nil, nil
+	}
+
+	keys, err := iamapi.NewSessionTokenKeys(source)
+	if err != nil {
+		return nil, fmt.Errorf("load session token keys: %w", err)
+	}
+	return keys, nil
+}
+
+// sessionTokenKeysSummary describes the session token keys in use, for the
+// line logged when they are loaded and each time they are reloaded: where
+// they come from, which key seals new sessions and which keys open them.
+// Keys are named by their id, which is what a token carries in the clear,
+// and the keys themselves are never logged.
+func sessionTokenKeysSummary(cfg *IAMConfig, keys *iamapi.SessionTokenKeys) string {
+	origin := "supplied by the embedder"
+	if cfg.SessionTokenKeyFile != "" {
+		origin = "file: " + cfg.SessionTokenKeyFile
+	}
+	ids := keys.KeyIDs()
+	if !cfg.StatelessSessions {
+		return fmt.Sprintf("(%s): accepting stateless sessions sealed with key %s; stateless sessions are off, new sessions are stored",
+			origin, strings.Join(ids, ", "))
+	}
+	summary := fmt.Sprintf("(%s): sealing new sessions with key %s", origin, ids[0])
+	if len(ids) > 1 {
+		summary += ", also accepting sessions sealed with key " + strings.Join(ids[1:], ", ")
+	}
+	return summary
 }
 
 // iamWebUIGateways resolves the IAM service URLs the WebUI login page offers.
@@ -542,6 +630,16 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 		}
 		opts = append(opts, iamapi.WithSocketPerm(os.FileMode(perm)))
 	}
+	sessionKeys, err := newSessionTokenKeys(cfg)
+	if err != nil {
+		return err
+	}
+	if sessionKeys != nil {
+		opts = append(opts, iamapi.WithSessionTokenKeys(sessionKeys))
+	}
+	if cfg.StatelessSessions {
+		opts = append(opts, iamapi.WithStatelessSessions())
+	}
 	if cfg.CertFile != "" || cfg.KeyFile != "" {
 		if cfg.CertFile == "" {
 			return fmt.Errorf("TLS key specified without cert file")
@@ -566,7 +664,7 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 
 	var privateAPI *privateAPIServer
 	if len(cfg.PrivatePorts) > 0 {
-		privateAPI, err = newPrivateAPI(store, cfg)
+		privateAPI, err = newPrivateAPI(store, sessionKeys, cfg)
 		if err != nil {
 			return err
 		}
@@ -579,6 +677,9 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 
 	if !cfg.Quiet {
 		cfg.printBanner()
+		if sessionKeys != nil {
+			fmt.Printf("session token keys loaded %s\n", sessionTokenKeysSummary(cfg, sessionKeys))
+		}
 	}
 
 	errCh := make(chan error, 3)
@@ -641,6 +742,18 @@ Loop:
 					debuglogger.InternalError(fmt.Errorf("private iam api client ca reload failed: %w", reloadErr))
 				} else {
 					fmt.Printf("private iam api client ca reloaded (ca: %s)\n", cfg.PrivateClientCAFile)
+				}
+			}
+			// rotated session token keys are picked up here too. A file
+			// that cannot be read, or is not a valid key file, changes
+			// nothing: the keys loaded before stay in use, so a botched
+			// edit does not cut off the sessions already issued.
+			if sessionKeys != nil {
+				reloadErr := sessionKeys.Reload()
+				if reloadErr != nil {
+					debuglogger.InternalError(fmt.Errorf("session token keys reload failed, the keys loaded before stay in use: %w", reloadErr))
+				} else {
+					fmt.Printf("session token keys reloaded %s\n", sessionTokenKeysSummary(cfg, sessionKeys))
 				}
 			}
 			if webSrv != nil && webSrv.CertStorage != nil {

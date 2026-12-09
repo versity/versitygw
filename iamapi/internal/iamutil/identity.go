@@ -18,8 +18,10 @@ import (
 	"errors"
 	"time"
 
+	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/internal/sigv4auth"
 )
 
@@ -46,7 +48,9 @@ var (
 )
 
 // ErrSessionNotFound is returned by IdentityStore.GetSession when
-// accessKeyID names no session the store still keeps a record of.
+// accessKeyID names no session the store still keeps a record of. A
+// stateless session never has a record, so its access key is always
+// reported this way: only its token resolves it.
 var ErrSessionNotFound = errors.New("iamapi: session not found")
 
 // IdentityStore resolves an access key id to the session or long-term user
@@ -72,30 +76,48 @@ type IdentityStore interface {
 	RecordRoleUsage(ctx context.Context, roleName, region string, when time.Time) error
 }
 
-// ResolveSessionByToken resolves a temporary (ASIA…) access key to the
-// session that owns it, requiring token to match the session's stored
-// SessionToken. The empty-token rejection and the constant-time comparison
-// both live here rather than in any caller: this is the only function that
-// may turn a session access key id into a secret, so no caller can be
-// written that skips them.
+// ResolveSessionByToken resolves a temporary (ASIA…) access key and the
+// session token presented with it to the session they belong to. The
+// empty-token rejection and the token check both live here rather than in
+// any caller: this is the only function that may turn a session access key
+// id into a secret, so no caller can be written that skips them.
 //
 // It does not itself verify a SigV4 signature — request-pipeline callers do
 // that next, so a stolen or guessed access key id plus token is never
 // sufficient on its own.
 //
-// A session that has expired, presented with its own token, is
-// ErrSessionExpired for as long as the store keeps its record (see
-// IdentityStore.GetSession), and ErrIdentityNotFound after that. AWS
-// checks a token's expiry before the access key and the signature that go
-// with it, and before whether the session's role still exists, so an
-// expired session of a deleted role is ErrSessionExpired, and a request with
-// a wrong signature gets ExpiredToken too, which it does here since the
-// signature is checked only after this returns. AWS
-// also answers ExpiredToken for an expired token presented with some other
-// access key, which needs a token that carries its own expiry; here a token
-// is only compared against the record of the session the access key names,
-// so that case is ErrInvalidSessionToken or ErrIdentityNotFound.
-func ResolveSessionByToken(ctx context.Context, store IdentityStore, accessKeyID, token string) (*types.Identity, string, error) {
+// The token says which kind of session it belongs to (see
+// sessiontoken.IsSealed), and each kind is resolved its own way, never the
+// other's: a sealed token is opened with keys and never looked up in store,
+// and any other token is compared with the session store holds and never
+// opened. So a token of one kind cannot pass for the other, and the service
+// accepts both kinds whichever kind it is issuing. keys is nil when the
+// service has none, and no sealed token is valid then.
+//
+// Whatever kind it is, a session resolves only while its role exists and is
+// still the role it was minted against (see SessionRole), which is read
+// from store every time.
+//
+// The checks run in the order AWS applies them, which decides the error for
+// a request failing several: the token, then the session's expiry, then the
+// access key, then the role. AWS checks all of these before the signature,
+// so a request with a wrong signature gets these errors too, which it does
+// here since the signature is checked only after this returns.
+//
+// A sealed token carries everything needed to follow that order exactly. A
+// token that is not one of keys' is ErrInvalidSessionToken, whatever the
+// access key. An expired one is ErrSessionExpired for as long as its key is
+// loaded, with any access key and although its role may be gone. A valid
+// one presented with an access key other than its own is
+// ErrIdentityNotFound.
+//
+// A stored session can only be found by its access key, so for one the
+// access key comes first: one that names no session is ErrIdentityNotFound
+// whatever the token, and a token that is not the session's is
+// ErrInvalidSessionToken. The session's own token is ErrSessionExpired once
+// the session has expired, for as long as the store keeps its record (see
+// IdentityStore.GetSession), and ErrIdentityNotFound after that.
+func ResolveSessionByToken(ctx context.Context, store IdentityStore, keys *sessiontoken.Keyring, accessKeyID, token string) (*types.Identity, string, error) {
 	// No token means there is nothing to resolve the access key against, so
 	// the key is reported as simply not existing rather than as a bad token
 	// — matching real S3, which answers InvalidAccessKeyId for a temporary
@@ -105,22 +127,15 @@ func ResolveSessionByToken(ctx context.Context, store IdentityStore, accessKeyID
 		return nil, "", ErrIdentityNotFound
 	}
 
-	session, err := store.GetSession(ctx, accessKeyID)
+	var session *types.Session
+	var err error
+	if sessiontoken.IsSealed(token) {
+		session, err = sealedSession(keys, accessKeyID, token)
+	} else {
+		session, err = storedSession(ctx, store, accessKeyID, token)
+	}
 	if err != nil {
-		if errors.Is(err, ErrSessionNotFound) {
-			return nil, "", ErrIdentityNotFound
-		}
 		return nil, "", err
-	}
-
-	// The token is compared first, so that only a caller holding it learns
-	// that the session has expired.
-	if !sigv4auth.SecureCompare(token, session.SessionToken) {
-		return nil, "", ErrInvalidSessionToken
-	}
-
-	if !session.ActiveAt(time.Now().UTC()) {
-		return nil, "", ErrSessionExpired
 	}
 
 	role, err := SessionRole(ctx, store, session)
@@ -135,6 +150,56 @@ func ResolveSessionByToken(ctx context.Context, store IdentityStore, accessKeyID
 		SessionPolicy:    session.Policy,
 	}
 	return identity, session.SecretAccessKey, nil
+}
+
+// sealedSession returns the unexpired session sealed in token, which
+// accessKeyID must be the access key of.
+func sealedSession(keys *sessiontoken.Keyring, accessKeyID, token string) (*types.Session, error) {
+	if keys == nil {
+		debuglogger.Logf("sealed session token presented with access key %q, and no session token keys are loaded", accessKeyID)
+		return nil, ErrInvalidSessionToken
+	}
+	session, err := keys.Open(token)
+	if err != nil {
+		// A token sealed with a key that is not loaded shows up here, which
+		// is what an instance left out of a key rotation looks like.
+		debuglogger.Logf("session token presented with access key %q refused: %v", accessKeyID, err)
+		return nil, ErrInvalidSessionToken
+	}
+
+	if !session.ActiveAt(time.Now().UTC()) {
+		return nil, ErrSessionExpired
+	}
+	// The token is valid, so its holder may learn that it belongs to another
+	// access key. The comparison is constant-time all the same, as every
+	// comparison of a credential here is.
+	if !sigv4auth.SecureCompare(accessKeyID, session.AccessKeyId) {
+		return nil, ErrIdentityNotFound
+	}
+	return session, nil
+}
+
+// storedSession returns the unexpired session store holds for accessKeyID,
+// which token must be the token of.
+func storedSession(ctx context.Context, store IdentityStore, accessKeyID, token string) (*types.Session, error) {
+	session, err := store.GetSession(ctx, accessKeyID)
+	if err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			return nil, ErrIdentityNotFound
+		}
+		return nil, err
+	}
+
+	// The token is compared first, so that only a caller holding it learns
+	// that the session has expired.
+	if !sigv4auth.SecureCompare(token, session.SessionToken) {
+		return nil, ErrInvalidSessionToken
+	}
+
+	if !session.ActiveAt(time.Now().UTC()) {
+		return nil, ErrSessionExpired
+	}
+	return session, nil
 }
 
 // SessionRole returns the role session was minted against, or

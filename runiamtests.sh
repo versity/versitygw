@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
+#
+# Run the iam test group against a standalone IAM service over HTTP, over
+# HTTPS and with the Vault backend.
+#
+# Usage: runiamtests.sh [--stateless-sessions]
+#
+# By default the IAM service stores every session it issues. With
+# --stateless-sessions it is started with a session token key and
+# --stateless-sessions instead, so that a session lives only in its sealed
+# session token, and the tests are told which key file the service uses: that
+# turns on the tests that only apply to stateless sessions. Every other test
+# runs in both modes.
 
 set -Eeuo pipefail
+
+STATELESS_SESSIONS=false
+for arg in "$@"; do
+	case "$arg" in
+	--stateless-sessions) STATELESS_SESSIONS=true ;;
+	*)
+		echo "usage: $0 [--stateless-sessions]" >&2
+		exit 1
+		;;
+	esac
+done
 
 IAM_PID=""
 IAM_HTTPS_PID=""
@@ -74,22 +97,38 @@ openssl genpkey -algorithm RSA -out "$CERT_DIR/key.pem" -pkeyopt rsa_keygen_bits
 openssl req -new -x509 -key "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" \
 	-days 1 -subj "/C=US/ST=California/L=San Francisco/O=Versity/OU=Software/CN=versity.com"
 
+# Extra flags for the IAM service and for the test command, both empty unless
+# the sessions are stateless. They are expanded as ${array[@]+"${array[@]}"}
+# because bash before 4.4 treats an empty array as unset under "set -u".
+IAM_SESSION_FLAGS=()
+TEST_SESSION_FLAGS=()
+if $STATELESS_SESSIONS; then
+	echo "Generating a session token key: the IAM service issues stateless sessions"
+	SESSION_TOKEN_KEYS="$CERT_DIR/session-token.keys"
+	(umask 077 && openssl rand -base64 32 >"$SESSION_TOKEN_KEYS")
+	IAM_SESSION_FLAGS=(--session-token-keys "$SESSION_TOKEN_KEYS" --stateless-sessions)
+	TEST_SESSION_FLAGS=(--iam-session-token-keys "$SESSION_TOKEN_KEYS")
+fi
+
 echo "Running IAM API integration tests over HTTP"
 GOCOVERDIR=/tmp/iam.covdata ./versitygw --health /healthz -p :7075 -a user -s pass \
-	iam --dir /tmp/iam &
+	iam --dir /tmp/iam ${IAM_SESSION_FLAGS[@]+"${IAM_SESSION_FLAGS[@]}"} &
 IAM_PID=$!
 wait_for_server "IAM API HTTP server" "http://127.0.0.1:7075/healthz" "$IAM_PID"
-./versitygw test -a user -s pass -e http://127.0.0.1:7075 iam
+./versitygw test -a user -s pass -e http://127.0.0.1:7075 \
+	${TEST_SESSION_FLAGS[@]+"${TEST_SESSION_FLAGS[@]}"} iam
 stop_process "$IAM_PID"
 IAM_PID=""
 
 echo "Running IAM API integration tests over HTTPS"
 GOCOVERDIR=/tmp/iam.https.covdata ./versitygw --health /healthz \
 	--cert "$CERT_DIR/cert.pem" --key "$CERT_DIR/key.pem" \
-	-p :7076 -a user -s pass iam --dir /tmp/iam-https &
+	-p :7076 -a user -s pass iam --dir /tmp/iam-https \
+	${IAM_SESSION_FLAGS[@]+"${IAM_SESSION_FLAGS[@]}"} &
 IAM_HTTPS_PID=$!
 wait_for_server "IAM API HTTPS server" "https://127.0.0.1:7076/healthz" "$IAM_HTTPS_PID" --insecure
-./versitygw test --allow-insecure -a user -s pass -e https://127.0.0.1:7076 iam
+./versitygw test --allow-insecure -a user -s pass -e https://127.0.0.1:7076 \
+	${TEST_SESSION_FLAGS[@]+"${TEST_SESSION_FLAGS[@]}"} iam
 stop_process "$IAM_HTTPS_PID"
 IAM_HTTPS_PID=""
 
@@ -175,10 +214,12 @@ VGW_IAM_VAULT_ROLE_SECRET="$vault_role_secret" \
 	--vault-auth-method approle \
 	--vault-role-id "$vault_role_id" \
 	--vault-mount-path "$VAULT_MOUNT_PATH" \
-	--vault-secret-storage-path "$VAULT_SECRET_PATH" &
+	--vault-secret-storage-path "$VAULT_SECRET_PATH" \
+	${IAM_SESSION_FLAGS[@]+"${IAM_SESSION_FLAGS[@]}"} &
 IAM_VAULT_PID=$!
 wait_for_server "IAM API Vault server" "http://127.0.0.1:7077/healthz" "$IAM_VAULT_PID"
-./versitygw test -a user -s pass -e http://127.0.0.1:7077 iam
+./versitygw test -a user -s pass -e http://127.0.0.1:7077 \
+	${TEST_SESSION_FLAGS[@]+"${TEST_SESSION_FLAGS[@]}"} iam
 stop_process "$IAM_VAULT_PID"
 IAM_VAULT_PID=""
 

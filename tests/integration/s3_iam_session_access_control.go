@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -574,13 +575,33 @@ func S3IAMSession_missing_and_wrong_security_token(s *S3Conf) error {
 			return fmt.Errorf("missing security token: %w", err)
 		}
 
-		// A token that doesn't match the session it names.
+		// A token that doesn't match the session it names. For a stored
+		// session, any token but its own is such a token. A stateless
+		// session has no record to compare a token with: a token that is
+		// not sealed is looked up as a stored session's, and the access key
+		// names none.
+		wantWrongToken := s3err.S3Error(s3err.GetAPIError(s3err.ErrInvalidToken))
+		if sessiontoken.IsSealed(session.sessionToken) {
+			wantWrongToken = s3err.GetInvalidAccessKeyIdErr(session.conf.awsID)
+		}
 		wrongToken := s3ClientWithSessionCreds(s, session.conf.awsID, session.conf.awsSecret, "not-the-real-session-token")
 		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
 		_, err = wrongToken.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
 		cancel()
-		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidToken)); err != nil {
+		if err := checkApiErr(err, wantWrongToken); err != nil {
 			return fmt.Errorf("wrong security token: %w", err)
+		}
+
+		// A token shaped like a sealed one, which no key of the IAM service
+		// sealed, is not a token whichever kind the session is.
+		for _, token := range []string{sessiontoken.Prefix + "bm90LWEtc2VhbGVkLXNlc3Npb24tdG9rZW4", "not.the.real.session.token"} {
+			notSealed := s3ClientWithSessionCreds(s, session.conf.awsID, session.conf.awsSecret, token)
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = notSealed.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidToken)); err != nil {
+				return fmt.Errorf("security token %q: %w", token, err)
+			}
 		}
 		return nil
 	})

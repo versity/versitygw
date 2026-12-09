@@ -15,6 +15,7 @@
 package iamutil
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"math"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/sessiontoken"
 )
 
 func TestValidateExternalID(t *testing.T) {
@@ -121,6 +123,176 @@ func TestGenerateSessionToken(t *testing.T) {
 	}
 }
 
+// sessionRecorder is the store IssueSession writes a stored session to.
+type sessionRecorder struct {
+	created []types.Session
+	err     error
+}
+
+func (r *sessionRecorder) CreateSession(_ context.Context, session types.Session) (*types.Session, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	r.created = append(r.created, session)
+	return &session, nil
+}
+
+// issuableSession returns a session as NewSession builds one, which
+// IssueSession has yet to give a token.
+func issuableSession(t *testing.T) types.Session {
+	t.Helper()
+	role := &types.Role{RoleName: "reader", RoleID: "AROAREADER", Arn: "arn:aws:iam::000000000000:role/team/reader"}
+	session, err := NewSession(role, "s", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`, time.Now(), 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.SessionToken != "" {
+		t.Fatalf("NewSession gave the session token %q", session.SessionToken)
+	}
+	return session
+}
+
+// TestIssueSession covers the two kinds of session IssueSession issues: a
+// stored one, written to the store under a random token, and a stateless
+// one, sealed in its token and written nowhere.
+func TestIssueSession(t *testing.T) {
+	keys := newTestKeyring(t)
+
+	// What tells the two kinds apart must hold for every token of each.
+	if MaxSessionTokenSize != sessiontoken.MaxSize {
+		t.Fatalf("MaxSessionTokenSize = %d and sessiontoken.MaxSize = %d: a sealed token must fit the STS limit exactly", MaxSessionTokenSize, sessiontoken.MaxSize)
+	}
+
+	sizes := []struct {
+		minSize       int32
+		wantStored    int
+		wantStateless int // 0: the token's natural size
+	}{
+		{0, 171, 0},
+		{1, 171, 0},
+		{172, 172, 0},
+		{1000, 1000, 1000},
+		{1001, 1004, 1004},
+		{1002, 1004, 1004},
+		{1003, 1004, 1004},
+		{4093, 4096, 4096},
+		{4096, 4096, 4096},
+	}
+
+	t.Run("stored", func(t *testing.T) {
+		for _, withKeys := range []*sessiontoken.Keyring{nil, keys} {
+			for _, tt := range sizes {
+				store := &sessionRecorder{}
+				session := issuableSession(t)
+				issued, err := IssueSession(context.Background(), store, withKeys, false, session, tt.minSize)
+				if err != nil {
+					t.Fatalf("IssueSession(minSize %d): %v", tt.minSize, err)
+				}
+				if sessiontoken.IsSealed(issued.SessionToken) {
+					t.Fatalf("stored session got the sealed token %q", issued.SessionToken)
+				}
+				if len(issued.SessionToken) != tt.wantStored {
+					t.Errorf("stored token for minSize %d is %d bytes, want %d", tt.minSize, len(issued.SessionToken), tt.wantStored)
+				}
+				want := session
+				want.SessionToken = issued.SessionToken
+				if issued != want {
+					t.Errorf("IssueSession changed more than the token: %+v, want %+v", issued, want)
+				}
+				if len(store.created) != 1 || store.created[0] != issued {
+					t.Errorf("store holds %+v, want the issued session alone", store.created)
+				}
+			}
+		}
+	})
+
+	t.Run("stored, store failure", func(t *testing.T) {
+		limit := iamerr.GetAPIError(iamerr.ErrInternalFailure)
+		_, err := IssueSession(context.Background(), &sessionRecorder{err: limit}, keys, false, issuableSession(t), 0)
+		if !errors.Is(err, limit) {
+			t.Fatalf("IssueSession error = %v, want the store's %v", err, limit)
+		}
+	})
+
+	t.Run("stateless", func(t *testing.T) {
+		natural := 0
+		for _, tt := range sizes {
+			// A store that fails any write: a stateless session makes none.
+			store := &sessionRecorder{err: errors.New("a stateless session was written to the store")}
+			session := issuableSession(t)
+			issued, err := IssueSession(context.Background(), store, keys, true, session, tt.minSize)
+			if err != nil {
+				t.Fatalf("IssueSession(minSize %d): %v", tt.minSize, err)
+			}
+			if !sessiontoken.IsSealed(issued.SessionToken) || !strings.HasPrefix(issued.SessionToken, sessiontoken.Prefix) {
+				t.Fatalf("stateless session got the token %q, want a sealed one", issued.SessionToken)
+			}
+			if natural == 0 {
+				natural = len(issued.SessionToken)
+			}
+			wantLen := tt.wantStateless
+			if wantLen == 0 {
+				wantLen = natural
+			}
+			if len(issued.SessionToken) != wantLen {
+				t.Errorf("stateless token for minSize %d is %d bytes, want %d", tt.minSize, len(issued.SessionToken), wantLen)
+			}
+			want := session
+			want.SessionToken = issued.SessionToken
+			if issued != want {
+				t.Errorf("IssueSession changed more than the token: %+v, want %+v", issued, want)
+			}
+
+			// The token alone gives the session back.
+			opened, err := keys.Open(issued.SessionToken)
+			if err != nil {
+				t.Fatalf("Open(minSize %d): %v", tt.minSize, err)
+			}
+			if *opened != issued {
+				t.Errorf("token opens as %+v, want %+v", *opened, issued)
+			}
+		}
+		if natural < 200 || natural >= 1000 {
+			t.Errorf("an unpadded stateless token is %d bytes: the size cases above assume between 200 and 1000", natural)
+		}
+	})
+
+	t.Run("stateless, session too large", func(t *testing.T) {
+		// Only a web identity session can be: its subject has no bound.
+		session := issuableSession(t)
+		session.Provider, session.Audience = "arn:aws:iam::000000000000:oidc-provider/idp.example.com", "client"
+		session.Subject = strings.Repeat("s", 4000)
+
+		for _, minSize := range []int32{0, 4096} {
+			_, err := IssueSession(context.Background(), &sessionRecorder{}, keys, true, session, minSize)
+			var got iamerr.Error
+			if !errors.As(err, &got) || got.Code != "PackedPolicyTooLarge" || got.HTTPStatusCode != 400 {
+				t.Fatalf("IssueSession(minSize %d) error = %v, want PackedPolicyTooLarge", minSize, err)
+			}
+			if !strings.HasPrefix(got.Message, "Serialized token too large for session. Token size of ") ||
+				!strings.HasSuffix(got.Message, " bytes exceeds the maximum allowed limit of 4096 bytes.") {
+				t.Errorf("message = %q", got.Message)
+			}
+		}
+
+		// The same session is no trouble to store.
+		store := &sessionRecorder{}
+		if _, err := IssueSession(context.Background(), store, keys, false, session, 0); err != nil || len(store.created) != 1 {
+			t.Fatalf("stored IssueSession: %v, %d sessions stored", err, len(store.created))
+		}
+	})
+
+	t.Run("stateless, no keys", func(t *testing.T) {
+		store := &sessionRecorder{}
+		if _, err := IssueSession(context.Background(), store, nil, true, issuableSession(t), 0); err == nil {
+			t.Fatal("IssueSession sealed a session with no keys")
+		}
+		if len(store.created) != 0 {
+			t.Fatal("IssueSession fell back to storing the session")
+		}
+	})
+}
+
 func TestValidateMinimumSessionTokenSize(t *testing.T) {
 	tests := []struct {
 		size    int32
@@ -190,7 +362,7 @@ func TestNewSessionIssueTime(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			session, err := NewSession(role, "s", "", tt.now, 900, 0)
+			session, err := NewSession(role, "s", "", tt.now, 900)
 			if err != nil {
 				t.Fatal(err)
 			}

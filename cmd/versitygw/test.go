@@ -27,6 +27,7 @@ var (
 	awsSecret         string
 	endpoint          string
 	iamEndpoint       string
+	iamSessionKeys    string
 	websiteSchemeTest string
 	websiteDomainTest string
 	websitePortTest   string
@@ -88,6 +89,12 @@ func initTestFlags() []cli.Flag {
 			Usage:       "standalone IAM/STS service endpoint, when it is a separate process from the s3 endpoint (defaults to --endpoint)",
 			Destination: &iamEndpoint,
 			Aliases:     []string{"ie"},
+		},
+		&cli.StringFlag{
+			Name: "iam-session-token-keys",
+			Usage: "session token key file of the IAM service under test, when that service runs with --stateless-sessions: " +
+				"the file it was given as --session-token-keys. Runs the stateless session tests, which are skipped without it",
+			Destination: &iamSessionKeys,
 		},
 		&cli.BoolFlag{
 			Name:        "host-style",
@@ -477,6 +484,7 @@ func getAction(tf testFunc) func(ctx *cli.Context) error {
 			integration.WithRegion(region),
 			integration.WithEndpoint(endpoint),
 			integration.WithIAMEndpoint(iamEndpoint),
+			integration.WithIAMSessionTokenKeys(iamSessionKeys),
 			integration.WithTLSStatus(tlsStatus),
 		}
 		if testDebug {
@@ -528,6 +536,7 @@ func extractIntTests() (commands []*cli.Command) {
 					integration.WithRegion(region),
 					integration.WithEndpoint(endpoint),
 					integration.WithIAMEndpoint(iamEndpoint),
+					integration.WithIAMSessionTokenKeys(iamSessionKeys),
 					integration.WithTLSStatus(tlsStatus),
 				}
 				if testDebug {

@@ -21,6 +21,7 @@ import (
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/internal/sigv4auth"
 )
 
@@ -30,12 +31,14 @@ import (
 //
 // sessionToken is required for, and only meaningful to, a temporary access
 // key; it is what makes resolving a session here safe (see
-// iamutil.ResolveSessionByToken). Errors are the iamutil.ErrIdentityNotFound
-// / iamutil.ErrInvalidSessionToken sentinels, so the caller can report which
+// iamutil.ResolveSessionByToken), and for a stateless session it is the
+// session itself, which keys opens. Errors are the
+// iamutil.ErrIdentityNotFound / iamutil.ErrInvalidSessionToken /
+// iamutil.ErrSessionExpired sentinels, so the caller can report which
 // failure occurred.
-func resolvePrivateIdentity(ctx context.Context, store iamutil.IdentityStore, accessKeyID, sessionToken string) (*types.Identity, string, error) {
+func resolvePrivateIdentity(ctx context.Context, store iamutil.IdentityStore, keys *sessiontoken.Keyring, accessKeyID, sessionToken string) (*types.Identity, string, error) {
 	if sigv4auth.IsTempAccessKeyID(accessKeyID) {
-		return iamutil.ResolveSessionByToken(ctx, store, accessKeyID, sessionToken)
+		return iamutil.ResolveSessionByToken(ctx, store, keys, accessKeyID, sessionToken)
 	}
 	if sessionToken != "" {
 		// A token alongside a permanent credential is always a caller
@@ -61,6 +64,12 @@ const (
 // makes it safe to resolve a temporary (ASIA…) key here with no session
 // token: knowing a session exists grants nothing, whereas knowing its secret
 // grants everything.
+//
+// Only a stored session can be answered for that way. A stateless session
+// has no record anywhere, and its access key alone says nothing about it, so
+// its key is reported as not found. That costs the one consumer nothing: it
+// already treats a session's key as one that does not exist, since such a
+// key stops existing when its session ends.
 //
 // It backs the S3 gateway's IAMService.GetUserAccount, whose only real
 // consumer is auth.CheckIfAccountsExist — validating the principals named in

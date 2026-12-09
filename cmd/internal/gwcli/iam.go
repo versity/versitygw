@@ -129,6 +129,16 @@ func IAMCommand() *cli.Command {
 				Usage:   "fetch one OIDC provider's discovery document from somewhere other than the provider URL itself, as '<provider url>=<discovery url>' (can be specified multiple times); the discovery URL is fetched exactly as given, so include the '/.well-known/openid-configuration' path, and it may be a private in-cluster address without --oidc-allow-private-endpoints. Tokens are still matched against the provider URL, and keys are still read from the jwks_uri the fetched document publishes",
 				EnvVars: []string{"VGW_IAM_OIDC_DISCOVERY_URLS"},
 			},
+			&cli.StringFlag{
+				Name:    "session-token-keys",
+				Usage:   "file of keys for stateless STS sessions: one key per line, 32 random bytes in base64 ('openssl rand -base64 32'), '#' starts a comment line. The first key seals new session tokens and every key opens them, so a key is rotated by adding the new one below the first, then moving it to the top, then removing the old one once its sessions have expired (12 hours at most); removing a key invalidates the sessions sealed with it. Give every IAM service instance the same file, and reload it with SIGHUP. On its own this only makes the service accept stateless sessions; --stateless-sessions makes it issue them",
+				EnvVars: []string{"VGW_IAM_SESSION_TOKEN_KEYS"},
+			},
+			&cli.BoolFlag{
+				Name:    "stateless-sessions",
+				Usage:   "issue stateless STS sessions: AssumeRole and AssumeRoleWithWebIdentity seal each new session into its session token with the first --session-token-keys key instead of storing it, so issuing a session writes nothing and the limit on a role's stored sessions does not apply. Sessions issued before, or after this is turned off again, keep working (requires --session-token-keys)",
+				EnvVars: []string{"VGW_IAM_STATELESS_SESSIONS"},
+			},
 			&cli.StringSliceFlag{
 				Name:    "private-ports",
 				Usage:   "private endpoint listen address: a unix socket path, or <ip>:<port>/:<port> when mTLS (--private-cert/--private-cert-key/--private-client-ca) is also configured — refuses to start otherwise (can be specified multiple times)",
