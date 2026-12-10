@@ -262,8 +262,9 @@ func StreamResponseBody(ctx fiber.Ctx, rdr io.ReadCloser, bodysize int) {
 			// measured.
 			rdr = &backend.FileSectionReadCloser{R: io.LimitReader(f, int64(bodysize)), F: f}
 		}
-		// A body with its own WriteTo already writes large chunks.
-		if _, ok := rdr.(io.WriterTo); !ok {
+		// A body with its own WriteTo already writes large chunks, but
+		// fasthttp only calls it when the size is known.
+		if _, ok := rdr.(io.WriterTo); !ok || bodysize < 0 {
 			rdr = &tlsBody{rdr}
 		}
 	}
@@ -307,6 +308,9 @@ func (b *tlsBody) WriteTo(w io.Writer) (int64, error) {
 			written += int64(nw)
 			if werr != nil {
 				return written, werr
+			}
+			if nw != n {
+				return written, io.ErrShortWrite
 			}
 		}
 		if err == io.EOF {

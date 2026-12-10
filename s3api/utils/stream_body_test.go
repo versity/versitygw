@@ -199,3 +199,37 @@ func TestStreamResponseBodyOverTLSRejectsLongStream(t *testing.T) {
 		t.Fatal("the body was not closed")
 	}
 }
+
+func TestStreamResponseBodyOverTLSUnknownSizeHidesWriteTo(t *testing.T) {
+	// fasthttp does not call a body's own WriteTo when the size is unknown
+	f, data := streamBodyFile(t, 3*tlsBodyBufSize+17)
+
+	body, out, _ := streamBody(t, true, f, -1)
+	if out.largest <= fiber.DefaultWriteBufferSize {
+		t.Fatalf("largest write to the connection was %d bytes, want more than the %d byte write buffer",
+			out.largest, fiber.DefaultWriteBufferSize)
+	}
+	got, err := io.ReadAll(httputil.NewChunkedReader(bytes.NewReader(body)))
+	if err != nil {
+		t.Fatalf("read chunked body: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("body differs: got %d bytes, want %d", len(got), len(data))
+	}
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestTLSBodyWriteToShortWrite(t *testing.T) {
+	b := &tlsBody{io.NopCloser(strings.NewReader("abc"))}
+
+	n, err := b.WriteTo(shortWriter{})
+	if err != io.ErrShortWrite {
+		t.Fatalf("WriteTo error = %v, want %v", err, io.ErrShortWrite)
+	}
+	if n != 2 {
+		t.Fatalf("WriteTo wrote %d bytes, want 2", n)
+	}
+}
