@@ -314,11 +314,17 @@ func ListObjects_max_keys_0(s *S3Conf) error {
 		})
 		cancel()
 		if err != nil {
-			return nil
+			return err
 		}
 
 		if len(out.Contents) > 0 {
 			return fmt.Errorf("unexpected output for list objects with max-keys 0")
+		}
+		if out.MaxKeys == nil || *out.MaxKeys != 0 {
+			return fmt.Errorf("expected max-keys to be 0, instead got %v", out.MaxKeys)
+		}
+		if out.IsTruncated == nil || *out.IsTruncated {
+			return fmt.Errorf("expected the result not to be truncated")
 		}
 
 		return nil

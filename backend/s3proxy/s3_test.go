@@ -1069,3 +1069,111 @@ func TestGetPart(t *testing.T) {
 		})
 	}
 }
+
+// A zero max-keys, max-uploads or max-parts is a value the client asked for
+// (the api layer fills in the default when it is absent), so it has to reach
+// the backend, which would otherwise answer with a full page.
+func TestListingsForwardZeroLimit(t *testing.T) {
+	ctx := context.Background()
+	bucket, key := aws.String("test-bucket"), aws.String("obj")
+	zero := func() *int32 { return aws.Int32(0) }
+
+	query := func(name string) func(*captureHTTPClient) string {
+		return func(c *captureHTTPClient) string { return c.query.Get(name) }
+	}
+	header := func(name string) func(*captureHTTPClient) string {
+		return func(c *captureHTTPClient) string { return c.header.Get(name) }
+	}
+
+	tests := []struct {
+		name string
+		sent func(*captureHTTPClient) string
+		call func(*S3Proxy) error
+	}{
+		{"ListObjects", query("max-keys"), func(p *S3Proxy) error {
+			_, err := p.ListObjects(ctx, &s3.ListObjectsInput{Bucket: bucket, MaxKeys: zero()})
+			return err
+		}},
+		{"ListObjectsV2", query("max-keys"), func(p *S3Proxy) error {
+			_, err := p.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: bucket, MaxKeys: zero()})
+			return err
+		}},
+		{"ListObjectVersions", query("max-keys"), func(p *S3Proxy) error {
+			_, err := p.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: bucket, MaxKeys: zero()})
+			return err
+		}},
+		{"ListMultipartUploads", query("max-uploads"), func(p *S3Proxy) error {
+			_, err := p.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: bucket, MaxUploads: zero()})
+			return err
+		}},
+		{"ListParts", query("max-parts"), func(p *S3Proxy) error {
+			_, err := p.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: key, UploadId: aws.String("id"), MaxParts: zero()})
+			return err
+		}},
+		{"GetObjectAttributes", header("X-Amz-Max-Parts"), func(p *S3Proxy) error {
+			_, err := p.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{
+				Bucket:           bucket,
+				Key:              key,
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesObjectParts},
+				MaxParts:         zero(),
+			})
+			return err
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, capture := newCaptureProxy(t)
+			if err := tt.call(p); err != nil {
+				t.Fatal(err)
+			}
+			if got := tt.sent(capture); got != "0" {
+				t.Errorf("expected a zero limit to be sent, got %q", got)
+			}
+		})
+	}
+}
+
+func TestListPartsMapsZeroLimitPage(t *testing.T) {
+	p, capture := newCaptureProxy(t)
+	capture.respBody = `<ListPartsResult><Bucket>test-bucket</Bucket><Key>obj</Key><UploadId>id</UploadId>` +
+		`<PartNumberMarker>0</PartNumberMarker><NextPartNumberMarker>0</NextPartNumberMarker>` +
+		`<MaxParts>0</MaxParts><IsTruncated>false</IsTruncated></ListPartsResult>`
+
+	res, err := p.ListParts(context.Background(), &s3.ListPartsInput{
+		Bucket:   aws.String("test-bucket"),
+		Key:      aws.String("obj"),
+		UploadId: aws.String("id"),
+		MaxParts: aws.Int32(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Bucket != "test-bucket" || res.Key != "obj" || res.UploadID != "id" {
+		t.Errorf("unexpected upload identity: %+v", res)
+	}
+	if res.MaxParts != 0 || res.IsTruncated || len(res.Parts) != 0 ||
+		res.PartNumberMarker != 0 || res.NextPartNumberMarker != 0 {
+		t.Errorf("expected an empty, not truncated page, got %+v", res)
+	}
+}
+
+// The api layer leaves MpuObjectSize nil without x-amz-mp-object-size, so a
+// zero was sent by the client and the backend has to validate it.
+func TestCompleteMultipartUploadForwardsZeroObjectSize(t *testing.T) {
+	p, capture := newCaptureProxy(t)
+	capture.respBody = `<CompleteMultipartUploadResult></CompleteMultipartUploadResult>`
+
+	_, _, err := p.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+		Bucket:        aws.String("test-bucket"),
+		Key:           aws.String("obj"),
+		UploadId:      aws.String("id"),
+		MpuObjectSize: aws.Int64(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := capture.header.Get("X-Amz-Mp-Object-Size"); got != "0" {
+		t.Errorf("expected x-amz-mp-object-size=0 to be sent, got %q", got)
+	}
+}
