@@ -852,7 +852,8 @@ const (
 // - if-none-match
 // - if-modified-since
 // - if-unmodified-since
-// if-match and if-none-match are ETag comparisons
+// if-match and if-none-match are ETag comparisons, each taking a single ETag or
+// a list of them
 // if-match "*" matches any ETag, and if-none-match "*" matches no ETag
 // if-modified-since and if-unmodified-since are last modifed time comparisons
 // A failed if-match or if-unmodified-since is a 412 PreconditionFailed, and
@@ -890,6 +891,24 @@ func EvaluateCopySourcePreconditions(etag string, modTime time.Time, preconditio
 	return nil
 }
 
+// etagListMatches reports whether the if-match or if-none-match header
+// value, which can be a list of ETags, matches etag. As S3 does, it takes any
+// token between quotes, commas and white space that is "*" or the ETag, so
+// weak (W/"...") validators match too.
+// It applies only to the read and copy-source preconditions: the object put
+// and delete preconditions compare the whole value.
+func etagListMatches(list, etag string) bool {
+	isSeparator := func(r rune) bool {
+		return r == '"' || r == ',' || r == ' ' || r == '\t'
+	}
+	for _, v := range strings.FieldsFunc(list, isSeparator) {
+		if v == "*" || v == etag {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluatePreconditions(etag string, modTime time.Time, preconditions PreConditions) failedPrecondition {
 	if preconditions.IfMatch == nil && preconditions.IfNoneMatch == nil && preconditions.IfModSince == nil && preconditions.IfUnmodeSince == nil {
 		return preconditionsHold
@@ -900,10 +919,10 @@ func evaluatePreconditions(etag string, modTime time.Time, preconditions PreCond
 	// convert all conditions to *bool to evaluate the conditions
 	var ifMatch, ifNoneMatch, ifModSince, ifUnmodeSince *bool
 	if preconditions.IfMatch != nil {
-		ifMatch = getBoolPtr(*preconditions.IfMatch == "*" || *preconditions.IfMatch == etag)
+		ifMatch = getBoolPtr(etagListMatches(*preconditions.IfMatch, etag))
 	}
 	if preconditions.IfNoneMatch != nil {
-		ifNoneMatch = getBoolPtr(*preconditions.IfNoneMatch != "*" && *preconditions.IfNoneMatch != etag)
+		ifNoneMatch = getBoolPtr(!etagListMatches(*preconditions.IfNoneMatch, etag))
 	}
 	// the dates are compared in seconds, the precision of Last-Modified, so a
 	// date equal to the object Last-Modified means it hasn't been modified since

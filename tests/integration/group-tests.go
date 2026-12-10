@@ -306,6 +306,7 @@ func TestGetObject(ts *TestState) {
 	ts.Run(GetObject_invalid_parent)
 	ts.Sync(GetObject_large_object)
 	ts.Run(GetObject_conditional_reads)
+	ts.Run(GetObject_conditional_reads_repeated_header_lines)
 	ts.Run(GetObject_conditional_reads_date_formats)
 	ts.Run(GetObject_not_modified_headers)
 	//TODO: remove the condition after implementing checksums in azure
@@ -3520,6 +3521,7 @@ func GetIntTests() IntTests {
 		"GetObject_large_object":                                                           GetObject_large_object,
 		"GetObject_conditional_reads":                                                      GetObject_conditional_reads,
 		"GetObject_conditional_reads_date_formats":                                         GetObject_conditional_reads_date_formats,
+		"GetObject_conditional_reads_repeated_header_lines":                                GetObject_conditional_reads_repeated_header_lines,
 		"GetObject_not_modified_headers":                                                   GetObject_not_modified_headers,
 		"GetObject_not_enabled_checksum_mode":                                              GetObject_not_enabled_checksum_mode,
 		"GetObject_checksums":                                                              GetObject_checksums,

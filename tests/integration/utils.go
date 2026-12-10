@@ -388,6 +388,17 @@ func presignedAuthHandler(s *S3Conf, testName string, handler func(client *s3.Pr
 }
 
 func createSignedReq(method, endpoint, path, access, secret, service, region, overrideSha256 string, body []byte, date time.Time, headers map[string]string) (*http.Request, error) {
+	header := http.Header{}
+	for key, val := range headers {
+		header.Add(key, val)
+	}
+
+	return createSignedReqWithHeader(method, endpoint, path, access, secret, service, region, overrideSha256, body, date, header)
+}
+
+// createSignedReqWithHeader is createSignedReq for requests which repeat a
+// header line
+func createSignedReqWithHeader(method, endpoint, path, access, secret, service, region, overrideSha256 string, body []byte, date time.Time, headers http.Header) (*http.Request, error) {
 	req, err := http.NewRequest(method, fmt.Sprintf("%v/%v", endpoint, path), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to send the request: %w", err)
@@ -407,8 +418,10 @@ func createSignedReq(method, endpoint, path, access, secret, service, region, ov
 	if service == "s3" {
 		req.Header.Set("X-Amz-Content-Sha256", hexPayload)
 	}
-	for key, val := range headers {
-		req.Header.Add(key, val)
+	for key, vals := range headers {
+		for _, val := range vals {
+			req.Header.Add(key, val)
+		}
 	}
 
 	signErr := signer.SignHTTP(req.Context(), aws.Credentials{AccessKeyID: access, SecretAccessKey: secret}, req, hexPayload, service, region, date)
@@ -1793,6 +1806,11 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 	preEpoch := time.Unix(-1, 0)
 	etag := obj.res.ETag
 	etagTrimmed := strings.Trim(*etag, `"`)
+	listLast := `"invalid_etag", ` + *etag
+	listFirst := *etag + `,"invalid_etag"`
+	listNoMatch := `"invalid_etag", "other_etag"`
+	listStar := `"invalid_etag", *`
+	weak := `W/"` + etagTrimmed + `"`
 
 	// the object hasn't been modified since its Last-Modified date
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -1963,6 +1981,23 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		{nil, getPtr("*"), nil, &before, errIfUnmodSince},
 		{getPtr("invalid_etag"), getPtr("*"), nil, nil, errIfMatch},
 
+		// lists of ETags and weak validators
+		{&listLast, nil, nil, nil, nil},
+		{&listFirst, nil, nil, nil, nil},
+		{&listNoMatch, nil, nil, nil, errIfMatch},
+		{&listStar, nil, nil, nil, nil},
+		{&weak, nil, nil, nil, nil},
+		{nil, &listLast, nil, nil, errIfNoneMatch},
+		{nil, &listFirst, nil, nil, errIfNoneMatch},
+		{nil, &listNoMatch, nil, nil, nil},
+		{nil, &listStar, nil, nil, errIfNoneMatch},
+		{nil, &weak, nil, nil, errIfNoneMatch},
+		{&listLast, getPtr("invalid_etag"), nil, nil, nil},
+		{getPtr("invalid_etag"), &listLast, nil, nil, errIfMatch},
+		{etag, &listLast, nil, nil, errIfNoneMatch},
+		{&listLast, etag, nil, nil, errIfNoneMatch},
+		{&listNoMatch, etag, nil, nil, errIfMatch},
+
 		// dates equal to Last-Modified
 		{nil, nil, nil, &lastModified, nil},
 		{nil, nil, &lastModified, nil, errIfModSince},
@@ -2017,6 +2052,46 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("test case %d failed: expected the copy to succeed, instead got %v: %s",
 				i, resp.StatusCode, body)
+		}
+	}
+
+	// the SDK sends a single header line, so sign raw requests repeating the
+	// header, one ETag per line
+	srcPath := fmt.Sprintf("%s/%s", bucket, key)
+	for i, test := range []struct {
+		header string
+		status int
+		err    s3err.S3Error
+	}{
+		{"X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
+		{"X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errIfNoneMatch},
+	} {
+		header := http.Header{}
+		header.Set("X-Amz-Copy-Source", srcPath)
+		header.Add(test.header, `"invalid_etag"`)
+		header.Add(test.header, *etag)
+
+		req, err := createSignedReqWithHeader(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+			"s3", s.awsRegion, "", nil, time.Now(), header)
+		if err != nil {
+			return fmt.Errorf("repeated header lines test case %d: %w", i, err)
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("repeated header lines test case %d: %w", i, err)
+		}
+
+		if test.err != nil {
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("repeated header lines test case %d failed: %w", i, err)
+			}
+			continue
+		}
+
+		resp.Body.Close()
+		if resp.StatusCode != test.status {
+			return fmt.Errorf("repeated header lines test case %d failed: expected status %d, instead got %d",
+				i, test.status, resp.StatusCode)
 		}
 	}
 
