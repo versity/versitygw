@@ -2021,6 +2021,16 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 	if input.MaxParts != nil {
 		maxParts = *input.MaxParts
 	}
+	if maxParts == 0 {
+		// S3 answers max-parts=0 with an empty page that isn't truncated.
+		return s3response.ListPartsResult{
+			Bucket:           *input.Bucket,
+			Key:              *input.Key,
+			Parts:            []s3response.Part{},
+			PartNumberMarker: partNumberMarker,
+			StorageClass:     types.StorageClassStandard,
+		}, nil
+	}
 
 	resp, blockListErr := client.GetBlockList(ctx, blockblob.BlockListTypeUncommitted, nil)
 	if blockListErr != nil {
