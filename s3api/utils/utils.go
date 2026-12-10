@@ -22,9 +22,11 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -251,9 +253,73 @@ func SetResponseHeaders(ctx fiber.Ctx, headers []CustomHeader) {
 
 // Streams the response body by chunks
 func StreamResponseBody(ctx fiber.Ctx, rdr io.ReadCloser, bodysize int) {
+	if ctx.RequestCtx().IsTLS() {
+		if f, ok := rdr.(*os.File); ok && bodysize >= 0 {
+			// fasthttp gives a file to the write buffer's ReadFrom, which is
+			// the small copy, and never calls the file's WriteTo. So send
+			// the file as a plain reader. It stops at bodysize, as fasthttp
+			// does for a file, which may have grown since its size was
+			// measured.
+			rdr = &backend.FileSectionReadCloser{R: io.LimitReader(f, int64(bodysize)), F: f}
+		}
+		// A body with its own WriteTo already writes large chunks, but
+		// fasthttp only calls it when the size is known.
+		if _, ok := rdr.(io.WriterTo); !ok || bodysize < 0 {
+			rdr = &tlsBody{rdr}
+		}
+	}
 	// SetBodyStream will call Close() on the reader when the stream is done
 	// since rdr is a ReadCloser
 	ctx.RequestCtx().SetBodyStream(rdr, bodysize)
+}
+
+const tlsBodyBufSize = 256 * 1024
+
+var tlsBodyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, tlsBodyBufSize)
+		return &b
+	},
+}
+
+// tlsBody is a response body sent over TLS. A TLS connection has no ReadFrom,
+// so fasthttp copies the body through the connection's write buffer, 8 KiB at
+// a time by default. fasthttp calls WriteTo instead when a body has one, and
+// a write larger than that buffer goes straight to the connection.
+type tlsBody struct {
+	io.ReadCloser
+}
+
+// SupportsBodyWriteTo lets fasthttp use WriteTo for a body of unknown size
+// too, which it only does for a body that says WriteTo reads as Read does.
+func (*tlsBody) SupportsBodyWriteTo() bool { return true }
+
+// WriteTo is a plain read/write loop because io.CopyBuffer would hand the copy
+// to w's ReadFrom, which is the write buffer's small copy again.
+func (b *tlsBody) WriteTo(w io.Writer) (int64, error) {
+	bufp := tlsBodyBufPool.Get().(*[]byte)
+	defer tlsBodyBufPool.Put(bufp)
+
+	var written int64
+	for {
+		n, err := b.Read(*bufp)
+		if n > 0 {
+			nw, werr := w.Write((*bufp)[:n])
+			written += int64(nw)
+			if werr != nil {
+				return written, werr
+			}
+			if nw != n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if err == io.EOF {
+			return written, nil
+		}
+		if err != nil {
+			return written, err
+		}
+	}
 }
 
 func IsValidBucketName(bucket string) bool {
