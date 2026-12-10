@@ -33,7 +33,7 @@ parse_object_tags_rest() {
 }
 
 get_check_object_tags_single_set_go() {
-  if ! check_param_count_gt "bucket, key, expected tag key, expected tag value, params" 4 $#; then
+  if ! check_param_count_ge "bucket, key, expected tag key, expected tag value, params" 4 $#; then
     return 1
   fi
   expected_key="$3"

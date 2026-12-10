@@ -17,7 +17,7 @@
 source ./tests/drivers/list.sh
 
 list_check_single_object() {
-  if ! check_param_count_gt "bucket, key, env params (optional)" 2 $#; then
+  if ! check_param_count_ge "bucket, key, env params (optional)" 2 $#; then
     return 1
   fi
 
@@ -58,7 +58,7 @@ list_objects_success_or_access_denied() {
 }
 
 check_v2_objects() {
-  if ! check_param_count_gt "data file, expected objects" 1 $#; then
+  if ! check_param_count_ge "data file, expected objects" 1 $#; then
     return 1
   fi
   object_count=$(($#-1))
@@ -88,7 +88,7 @@ list_check_objects_rest_v2() {
 }
 
 list_objects_with_prefix_and_delimiter_check_results() {
-  if ! check_param_count_gt "bucket name, ListObjects version, prefix, delimiter, expected common prefixes, --, expected keys" 6 $#; then
+  if ! check_param_count_ge "bucket name, ListObjects version, prefix, delimiter, expected common prefixes, --, expected keys" 6 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "check_prefixes_delimiters_and_keys" "-bucketName" "$1" "-query" "list-type=$2&delimiter=$4&prefix=$3" "--" "ListBucketResult" "Contents" "${@:3}"; then
@@ -125,7 +125,7 @@ check_if_key_exists() {
 }
 
 check_count_and_keys() {
-  if ! check_param_count_gt "data file, count, keys" 2 $#; then
+  if ! check_param_count_ge "data file, count, keys" 2 $#; then
     return 1
   fi
   if ! xml_data=$(check_validity_and_or_parse_xml_data "$1" 2>&1); then
@@ -147,7 +147,7 @@ check_count_and_keys() {
 }
 
 list_objects_check_count_and_keys() {
-  if ! check_param_count_gt "bucket name, count, keys, additional params if any" 1 $#; then
+  if ! check_param_count_ge "bucket name, count, keys, additional params if any" 1 $#; then
     return 1
   fi
   local count="$2"
@@ -160,7 +160,7 @@ list_objects_check_count_and_keys() {
 }
 
 check_count_keys_and_get_token() {
-  if ! check_param_count_gt "data file, expected continuation token, count, last keys, keys" 4 $#; then
+  if ! check_param_count_ge "data file, expected continuation token, count, last keys, keys" 4 $#; then
     return 1
   fi
 
@@ -193,7 +193,7 @@ check_count_keys_and_get_token() {
 }
 
 list_objects_v2_check_count_and_keys_get_token() {
-  if ! check_param_count_gt "bucket name, expected token, count, last keys, keys, additional params if any" 4 $#; then
+  if ! check_param_count_ge "bucket name, expected token, count, last keys, keys, additional params if any" 4 $#; then
     return 1
   fi
   local count="$3"
@@ -220,7 +220,7 @@ check_start_after_no_continuation_token() {
 }
 
 list_objects_check_start_after_response() {
-  if ! check_param_count_gt "bucket, start after token, listed files" 2 $#; then
+  if ! check_param_count_ge "bucket, start after token, listed files" 2 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "check_start_after_response" "-bucketName" "$1" "-query" "start-after=$2&list-type=2" "--" "$2" "${@:3}"; then
@@ -231,7 +231,7 @@ list_objects_check_start_after_response() {
 }
 
 check_start_after_response() {
-  if ! check_param_count_gt "data file, start after file, listed files" 2 $#; then
+  if ! check_param_count_ge "data file, start after file, listed files" 2 $#; then
     return 1
   fi
 
@@ -266,7 +266,7 @@ check_start_after_response() {
 }
 
 list_objects_verify_owner_info_missing() {
-  if ! check_param_count_gt "bucket name, files" 1 $#; then
+  if ! check_param_count_ge "bucket name, files" 1 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "verify_owner_info_missing" "-bucketName" "$1" "-query" "list-type=2&fetch-owner=false" "--" "${@:2}"; then
@@ -276,7 +276,7 @@ list_objects_verify_owner_info_missing() {
 }
 
 verify_owner_info_missing() {
-  if ! check_param_count_gt "data file, files" 1 $#; then
+  if ! check_param_count_ge "data file, files" 1 $#; then
     return 1
   fi
 
@@ -297,7 +297,7 @@ verify_owner_info_missing() {
 }
 
 list_objects_verify_owner_info_exists() {
-  if ! check_param_count_gt "bucket name, files" 1 $#; then
+  if ! check_param_count_ge "bucket name, files" 1 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "verify_owner_info_exists" "-bucketName" "$1" "-query" "list-type=2&fetch-owner=true" "--" "${@:2}"; then
@@ -307,7 +307,7 @@ list_objects_verify_owner_info_exists() {
 }
 
 verify_owner_info_exists() {
-  if ! check_param_count_gt "data file, files" 1 $#; then
+  if ! check_param_count_ge "data file, files" 1 $#; then
     return 1
   fi
 

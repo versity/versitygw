@@ -352,7 +352,7 @@ put_and_check_policy_rest() {
 
 log_bucket_policy() {
   log 6 "log_bucket_policy"
-  if ! check_param_count_gt "bucket, params (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket, params (optional)" 1 $#; then
     return 1
   fi
   local bucket="$1"

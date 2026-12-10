@@ -52,9 +52,9 @@ assert_param_count() {
   return 0
 }
 
-check_param_count_gt() {
+check_param_count_ge() {
   if [ $# -lt 3 ]; then
-    log 2 "'check_param_count_gt' requires params list, expected minimum, actual"
+    log 2 "'check_param_count_ge' requires params list, expected minimum, actual"
     return 1
   fi
   if [ "$2" -gt "$3" ]; then

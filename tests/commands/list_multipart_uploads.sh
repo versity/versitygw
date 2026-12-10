@@ -15,7 +15,7 @@
 # under the License.
 
 list_multipart_uploads() {
-  if ! check_param_count_gt "bucket name, parameters (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket name, parameters (optional)" 1 $#; then
     return 1
   fi
   local response

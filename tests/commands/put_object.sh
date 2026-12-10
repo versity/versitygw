@@ -68,7 +68,7 @@ put_object_with_user() {
 }
 
 put_object_rest() {
-  if ! check_param_count_gt "local file, bucket name, key, env vars (optional)" 3 $#; then
+  if ! check_param_count_ge "local file, bucket name, key, env vars (optional)" 3 $#; then
     return 1
   fi
   env_vars="DATA_FILE=$1 BUCKET_NAME=$2 OBJECT_KEY=$3 $4"
@@ -96,7 +96,7 @@ put_object_rest_special_chars() {
 }
 
 put_object_rest_with_user() {
-  if ! check_param_count_gt "username, password, local file, bucket name, key, env vars (optional)" 5 $#; then
+  if ! check_param_count_ge "username, password, local file, bucket name, key, env vars (optional)" 5 $#; then
     return 1
   fi
   if ! put_object_rest "$3" "$4" "$5" "AWS_ACCESS_KEY_ID=$1 AWS_SECRET_ACCESS_KEY=$2 $6"; then
@@ -107,7 +107,7 @@ put_object_rest_with_user() {
 }
 
 put_object_rest_expect_error() {
-  if ! check_param_count_gt "local file, bucket name, key, env vars, response code, error code, message" 7 $#; then
+  if ! check_param_count_ge "local file, bucket name, key, env vars, response code, error code, message" 7 $#; then
     return 1
   fi
   env_vars="DATA_FILE=$1 BUCKET_NAME=$2 OBJECT_KEY=$3 $4"

@@ -60,7 +60,7 @@ list_object_versions_rest() {
 }
 
 list_object_versions_rest_v2() {
-  if ! check_param_count_gt "bucket name, callback, params (optional)" 2 $#; then
+  if ! check_param_count_ge "bucket name, callback, params (optional)" 2 $#; then
     return 1
   fi
   local bucket="$1" callback="$2" params=("${@:3}")
