@@ -249,19 +249,30 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 		// name is recreated is not covered by this. Closing the
 		// window fully needs a lock shared by the gateways.
 		exists, err := s.bucketExists(ctx, *input.Bucket)
+		// a bucket the backend's upstream account can use
+		reachable := exists
 		if err != nil {
 			// HEAD errors have no body. A 403 (the bucket is
 			// owned by another upstream account) or a 301 (it is
 			// in another region) means the bucket exists. Any
 			// other error (throttling, 5xx, transport) leaves it
-			// unknown and is returned.
+			// unknown: it is an upstream fault, so it is not
+			// passed through with a code derived from the status.
 			var re *awshttp.ResponseError
-			if !errors.As(err, &re) ||
-				(re.HTTPStatusCode() != http.StatusForbidden &&
-					re.HTTPStatusCode() != http.StatusMovedPermanently) {
-				return handleError(err)
+			if !errors.As(err, &re) {
+				debuglogger.Logf("create bucket %q: head bucket: %v", *input.Bucket, err)
+				return s3err.GetAPIError(s3err.ErrInternalError)
 			}
-			exists = true
+			switch re.HTTPStatusCode() {
+			case http.StatusForbidden, http.StatusMovedPermanently:
+				exists = true
+			case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+				debuglogger.Logf("create bucket %q: head bucket status %d: %v", *input.Bucket, re.HTTPStatusCode(), err)
+				return s3err.GetAPIError(s3err.ErrServiceUnavailable)
+			default:
+				debuglogger.Logf("create bucket %q: head bucket status %d: %v", *input.Bucket, re.HTTPStatusCode(), err)
+				return s3err.GetAPIError(s3err.ErrInternalError)
+			}
 		}
 		if exists {
 			var owner string
@@ -272,7 +283,10 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 				}
 				owner = existing.Owner
 			}
-			if owner == "" {
+			// root owns an existing bucket without an acl only when
+			// its upstream account can use it: a 403 or 301 is a
+			// bucket of another upstream account or region
+			if owner == "" && (hasAcl || reachable) {
 				owner, _ = ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string)
 			}
 

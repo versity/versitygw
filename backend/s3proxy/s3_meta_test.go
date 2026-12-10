@@ -388,7 +388,7 @@ func TestCreateBucketKeepsMetaOnHeadBucketError(t *testing.T) {
 	meta["vgw-meta-cors-unknown"] = []byte("cors")
 	fake.headStatus = http.StatusInternalServerError
 
-	metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("newuser"), p, "unknown", "newuser"), "InternalServerError")
+	metaAssertAPIErr(t, metaCreateBucket(metaAcctCtx("newuser"), p, "unknown", "newuser"), "InternalError")
 	if _, ok := fake.buckets["unknown"]; ok {
 		t.Fatal("bucket created upstream")
 	}
@@ -487,13 +487,15 @@ func TestCreateBucketWithoutACLExistingUpstreamIsRootOwned(t *testing.T) {
 	for _, status := range []int{http.StatusForbidden, http.StatusMovedPermanently} {
 		fake.headStatus = status
 		metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "elsewhere", "other"), "BucketAlreadyExists")
+		// another upstream account's or region's bucket: root can't use it
+		metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("root", "root"), p, "elsewhere", "root"), "BucketAlreadyExists")
 	}
 	if _, ok := fake.buckets["elsewhere"]; ok {
 		t.Fatal("bucket created upstream")
 	}
 
 	fake.headStatus = http.StatusInternalServerError
-	metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "unknown", "other"), "InternalServerError")
+	metaAssertAPIErr(t, metaCreateBucket(metaRootCtx("other", "root"), p, "unknown", "other"), "InternalError")
 	if _, ok := fake.buckets["unknown"]; ok {
 		t.Fatal("bucket created upstream")
 	}
@@ -505,13 +507,15 @@ func TestCreateBucketHeadBucketOtherErrorsReturned(t *testing.T) {
 		status int
 		code   string
 	}{
-		{http.StatusTooManyRequests, "TooManyRequests"},
-		{http.StatusBadRequest, "BadRequest"},
-		{http.StatusUnauthorized, "Unauthorized"},
-		{http.StatusMethodNotAllowed, "MethodNotAllowed"},
+		{http.StatusTooManyRequests, "ServiceUnavailable"},
 		{http.StatusServiceUnavailable, "ServiceUnavailable"},
+		{http.StatusBadRequest, "InternalError"},
+		{http.StatusUnauthorized, "InternalError"},
+		{http.StatusMethodNotAllowed, "InternalError"},
+		{http.StatusInternalServerError, "InternalError"},
+		{http.StatusBadGateway, "InternalError"},
 	} {
-		t.Run(tc.code, func(t *testing.T) {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			p, fake := newMetaProxy(t)
 			meta := fake.buckets[testMetaBucket]
 			meta["vgw-meta-acl-stale"] = metaACLFor("owner")

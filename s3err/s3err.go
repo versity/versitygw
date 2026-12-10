@@ -206,6 +206,7 @@ const (
 	ErrRequestHeaderSectionTooLarge
 	ErrUnsupportedAuthorizationMechanism
 	ErrNoBucketInRequest
+	ErrServiceUnavailable
 
 	// Non-AWS errors
 	ErrExistingObjectIsDirectory
@@ -779,6 +780,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrSlowDown: {
 		Code:           "SlowDown",
 		Description:    "Please reduce your request rate.",
+		HTTPStatusCode: http.StatusServiceUnavailable,
+	},
+	ErrServiceUnavailable: {
+		Code:           "ServiceUnavailable",
+		Description:    "Service is unable to handle request.",
 		HTTPStatusCode: http.StatusServiceUnavailable,
 	},
 	ErrMetadataTooLarge: {
