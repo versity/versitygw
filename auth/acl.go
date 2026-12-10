@@ -283,15 +283,25 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			}...)
 		}
 	} else {
+		// Grant headers and an AccessControlPolicy body replace the whole
+		// ACL, as on AWS, so the owner gets no FULL_CONTROL grant unless the
+		// request names it. Unlike AWS, the bucket owner keeps full access
+		// to its bucket without that grant, as the ACL check always lets
+		// the owner through. This is a deliberate divergence: on AWS the
+		// owner gets 403 on HeadBucket, ListObjectsV2, PutObject,
+		// DeleteObject and the like, but the gateway has no object ACLs,
+		// so enforcing that would also block reads of existing objects,
+		// which AWS allows.
 		accs := []string{}
 
 		if input.GrantRead != nil || input.GrantReadACP != nil || input.GrantFullControl != nil || input.GrantWrite != nil || input.GrantWriteACP != nil {
 			fullControlList, readList, readACPList, writeList, writeACPList := []string{}, []string{}, []string{}, []string{}, []string{}
+			headerGrantees := []Grantee{}
 
 			if input.GrantFullControl != nil && *input.GrantFullControl != "" {
 				fullControlList = splitUnique(*input.GrantFullControl, ",")
 				for _, str := range fullControlList {
-					defaultGrantees = append(defaultGrantees, Grantee{
+					headerGrantees = append(headerGrantees, Grantee{
 						Access:     str,
 						Permission: PermissionFullControl,
 						Type:       types.TypeCanonicalUser,
@@ -301,7 +311,7 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			if input.GrantRead != nil && *input.GrantRead != "" {
 				readList = splitUnique(*input.GrantRead, ",")
 				for _, str := range readList {
-					defaultGrantees = append(defaultGrantees, Grantee{
+					headerGrantees = append(headerGrantees, Grantee{
 						Access:     str,
 						Permission: PermissionRead,
 						Type:       types.TypeCanonicalUser,
@@ -311,7 +321,7 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			if input.GrantReadACP != nil && *input.GrantReadACP != "" {
 				readACPList = splitUnique(*input.GrantReadACP, ",")
 				for _, str := range readACPList {
-					defaultGrantees = append(defaultGrantees, Grantee{
+					headerGrantees = append(headerGrantees, Grantee{
 						Access:     str,
 						Permission: PermissionReadAcp,
 						Type:       types.TypeCanonicalUser,
@@ -321,7 +331,7 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			if input.GrantWrite != nil && *input.GrantWrite != "" {
 				writeList = splitUnique(*input.GrantWrite, ",")
 				for _, str := range writeList {
-					defaultGrantees = append(defaultGrantees, Grantee{
+					headerGrantees = append(headerGrantees, Grantee{
 						Access:     str,
 						Permission: PermissionWrite,
 						Type:       types.TypeCanonicalUser,
@@ -331,7 +341,7 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			if input.GrantWriteACP != nil && *input.GrantWriteACP != "" {
 				writeACPList = splitUnique(*input.GrantWriteACP, ",")
 				for _, str := range writeACPList {
-					defaultGrantees = append(defaultGrantees, Grantee{
+					headerGrantees = append(headerGrantees, Grantee{
 						Access:     str,
 						Permission: PermissionWriteAcp,
 						Type:       types.TypeCanonicalUser,
@@ -340,15 +350,25 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			}
 
 			accs = append(append(append(append(fullControlList, readList...), writeACPList...), readACPList...), writeList...)
+
+			// Only CreateBucket gets here without a grant: it always passes
+			// the grant headers, empty when none were sent, and then keeps
+			// the owner's default grant. PutBucketAcl only gets here when at
+			// least one header is set.
+			if len(headerGrantees) > 0 {
+				defaultGrantees = headerGrantees
+			}
 		} else {
 			cache := make(map[string]bool)
+			// an empty Grants list leaves the bucket with no grants
+			bodyGrantees := []Grantee{}
 			for _, grt := range input.AccessControlPolicy.AccessControlList.Grants {
 				if grt.Grantee == nil || grt.Grantee.ID == "" || grt.Permission == "" {
 					return nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
 				}
 
 				access := grt.Grantee.ID
-				defaultGrantees = append(defaultGrantees, Grantee{
+				bodyGrantees = append(bodyGrantees, Grantee{
 					Access:     access,
 					Permission: grt.Permission,
 					Type:       types.TypeCanonicalUser,
@@ -358,6 +378,7 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 					accs = append(accs, access)
 				}
 			}
+			defaultGrantees = bodyGrantees
 		}
 
 		// Check if the specified accounts exist
