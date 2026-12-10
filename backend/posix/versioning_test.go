@@ -391,7 +391,7 @@ func TestVersionDirNotDir(t *testing.T) {
 			{"stale, still there", dir, syscall.ESTALE, false},
 			{"other error", missing, syscall.EIO, false},
 		} {
-			assert.Equal(t, tc.gone, versionDirGone(tc.path, tc.err), tc.name)
+			assert.Equal(t, tc.gone, versionPathGone(tc.path, tc.err), tc.name)
 		}
 	})
 }
@@ -782,4 +782,22 @@ func TestDeleteMarkerPublishFailure(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestRemoveVersionFile covers the removal of a version file: an existing one is
+// removed and a missing one is reported as gone.
+func TestRemoveVersionFile(t *testing.T) {
+	dir := t.TempDir()
+
+	file := filepath.Join(dir, "version")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	gone, err := removeVersionFile(file)
+	require.NoError(t, err)
+	assert.False(t, gone)
+	_, err = os.Lstat(file)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+
+	gone, err = removeVersionFile(file)
+	require.NoError(t, err)
+	assert.True(t, gone)
 }
