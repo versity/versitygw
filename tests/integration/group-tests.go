@@ -444,6 +444,7 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_should_replace_tagging)
 	ts.Run(CopyObject_should_copy_tagging)
 	ts.Run(CopyObject_invalid_tagging_directive)
+	ts.Run(CopyObject_range_headers)
 	ts.Run(CopyObject_to_itself_with_new_metadata)
 	ts.Run(CopyObject_long_metadata)
 	ts.Run(CopyObject_copy_source_starting_with_slash)
@@ -578,6 +579,7 @@ func TestUploadPartCopy(ts *TestState) {
 	ts.Run(UploadPartCopy_non_existing_source_bucket)
 	ts.Run(UploadPartCopy_non_existing_source_object_key)
 	ts.Run(UploadPartCopy_success)
+	ts.Run(UploadPartCopy_ignores_range_header)
 	ts.Run(UploadPartCopy_by_range_invalid_ranges)
 	ts.Run(UploadPartCopy_exceeding_copy_source_range)
 	ts.Run(UploadPartCopy_greater_range_than_obj_size)
@@ -3641,6 +3643,7 @@ func GetIntTests() IntTests {
 		"CopyObject_should_replace_tagging":                                                CopyObject_should_replace_tagging,
 		"CopyObject_should_copy_tagging":                                                   CopyObject_should_copy_tagging,
 		"CopyObject_invalid_tagging_directive":                                             CopyObject_invalid_tagging_directive,
+		"CopyObject_range_headers":                                                         CopyObject_range_headers,
 		"CopyObject_long_metadata":                                                         CopyObject_long_metadata,
 		"CopyObject_to_itself_with_new_metadata":                                           CopyObject_to_itself_with_new_metadata,
 		"CopyObject_copy_source_starting_with_slash":                                       CopyObject_copy_source_starting_with_slash,
@@ -3744,6 +3747,7 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_non_existing_source_bucket":                                        UploadPartCopy_non_existing_source_bucket,
 		"UploadPartCopy_non_existing_source_object_key":                                    UploadPartCopy_non_existing_source_object_key,
 		"UploadPartCopy_success":                                                           UploadPartCopy_success,
+		"UploadPartCopy_ignores_range_header":                                              UploadPartCopy_ignores_range_header,
 		"UploadPartCopy_by_range_invalid_ranges":                                           UploadPartCopy_by_range_invalid_ranges,
 		"UploadPartCopy_exceeding_copy_source_range":                                       UploadPartCopy_exceeding_copy_source_range,
 		"UploadPartCopy_greater_range_than_obj_size":                                       UploadPartCopy_greater_range_than_obj_size,

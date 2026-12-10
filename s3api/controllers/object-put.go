@@ -587,7 +587,16 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
 
-	err := utils.ValidateCopySource(copySource, c.be)
+	err := utils.ValidateCopyObjectRangeHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	err = utils.ValidateCopySource(copySource, c.be)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{

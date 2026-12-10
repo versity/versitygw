@@ -1056,6 +1056,29 @@ func ValidateGetPartParams(ctx fiber.Ctx) error {
 	return nil
 }
 
+// ValidateCopyObjectRangeHeaders returns the error S3 gives a CopyObject
+// sent with a range header, an empty one included: CopyObject copies a whole
+// object, and a part of an object is copied with UploadPartCopy.
+// x-amz-copy-source-range is reported before Range, with the first value sent.
+func ValidateCopyObjectRangeHeaders(ctx fiber.Ctx) error {
+	for _, hdr := range []struct {
+		name string
+		code s3err.InvalidArgErrorCode
+	}{
+		{"X-Amz-Copy-Source-Range", s3err.InvalidArgCopyObjectCopySourceRangeHeader},
+		{"Range", s3err.InvalidArgCopyObjectRangeHeader},
+	} {
+		// fasthttp may hold an empty value as a nil slice, so whether the
+		// header is sent is told by the values sent with its name
+		values := ctx.Request().Header.PeekAll(hdr.name)
+		if len(values) != 0 {
+			debuglogger.Logf("copy object with a %v header: %s", hdr.name, values[0])
+			return s3err.GetInvalidArgumentErr(hdr.code, string(values[0]))
+		}
+	}
+	return nil
+}
+
 // ApplyOverride returns the override value if it exists and status is 200, otherwise returns original
 func ApplyOverride(original, override *string) *string {
 	if override != nil {

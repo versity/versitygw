@@ -211,6 +211,85 @@ func CopyObject_invalid_tagging_directive(s *S3Conf) error {
 	})
 }
 
+func CopyObject_range_headers(s *S3Conf) error {
+	testName := "CopyObject_range_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, dstObj := "source-object", "destination-object"
+		_, err := putObjects(s3client, []string{srcObj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		testuser := getUser("user")
+		err = createUsers(s, []user{testuser})
+		if err != nil {
+			return err
+		}
+
+		copySource := fmt.Sprintf("%v/%v", bucket, srcObj)
+		rangeErr := func(value string) s3err.S3Error {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, value)
+		}
+		copySourceRangeErr := func(value string) s3err.S3Error {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, value)
+		}
+
+		for i, test := range []struct {
+			headers    map[string]string
+			asTestUser bool
+			err        s3err.S3Error
+		}{
+			{map[string]string{"Range": "bytes=0-3"}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"X-Amz-Copy-Source-Range": "bytes=0-3"}, false, copySourceRangeErr("bytes=0-3")},
+			// a header sent with an empty value is refused too
+			{map[string]string{"Range": ""}, false, rangeErr("")},
+			{map[string]string{"X-Amz-Copy-Source-Range": ""}, false, copySourceRangeErr("")},
+			// x-amz-copy-source-range is reported before Range
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Copy-Source-Range": "bytes=4-7"}, false, copySourceRangeErr("bytes=4-7")},
+			// the range is refused before any other check of the request
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Metadata-Directive": "invalid"}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Copy-Source": bucket}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"Range": "bytes=0-3"}, true, rangeErr("bytes=0-3")},
+		} {
+			if _, ok := test.headers["X-Amz-Copy-Source"]; !ok {
+				test.headers["X-Amz-Copy-Source"] = copySource
+			}
+			access, secret := s.awsID, s.awsSecret
+			if test.asTestUser {
+				access, secret = testuser.access, testuser.secret
+			}
+			req, err := createSignedReq(http.MethodPut, s.endpoint, fmt.Sprintf("%s/%s", bucket, dstObj),
+				access, secret, "s3", s.awsRegion, "", nil, time.Now(), test.headers)
+			if err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+
+			// nothing is copied
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &dstObj,
+			})
+			cancel()
+			if err == nil {
+				return fmt.Errorf("test case %v: expected the destination object not to exist", i)
+			}
+			if err := checkSdkApiErr(err, "NotFound"); err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+		}
+
+		return nil
+	})
+}
+
 func CopyObject_should_copy_tagging(s *S3Conf) error {
 	testName := "CopyObject_should_copy_tagging"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
