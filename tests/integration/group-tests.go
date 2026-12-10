@@ -81,6 +81,7 @@ func TestPresignedAuthentication(ts *TestState) {
 		ts.Run(PresignedAuth_Put_GetObject_with_UTF8_chars)
 	}
 	ts.Run(PresignedAuth_UploadPart)
+	ts.Run(PresignedAuth_PutObject_multipart_form_data_body)
 	ts.Run(PresignedAuth_absolute_form_request_target)
 	ts.Run(PresignedAuth_absolute_form_another_bucket_host)
 	ts.Run(PresignedAuth_absolute_form_another_host)
@@ -557,6 +558,7 @@ func TestUploadPart(ts *TestState) {
 		ts.Run(UploadPart_concurrent_complete)
 	}
 	ts.Run(UploadPart_success)
+	ts.Run(UploadPart_multipart_form_data_body)
 	ts.Run(UploadPart_plain_body_with_decoded_length)
 	ts.Run(UploadPart_etag_quoting_consistency)
 	ts.Run(UploadPart_object_lock_checksum_required)
@@ -3379,6 +3381,7 @@ func GetIntTests() IntTests {
 		"PresignedAuth_Put_GetObject_with_data":                                            PresignedAuth_Put_GetObject_with_data,
 		"PresignedAuth_Put_GetObject_with_UTF8_chars":                                      PresignedAuth_Put_GetObject_with_UTF8_chars,
 		"PresignedAuth_UploadPart":                                                         PresignedAuth_UploadPart,
+		"PresignedAuth_PutObject_multipart_form_data_body":                                 PresignedAuth_PutObject_multipart_form_data_body,
 		"PresignedAuth_absolute_form_request_target":                                       PresignedAuth_absolute_form_request_target,
 		"PresignedAuth_absolute_form_another_bucket_host":                                  PresignedAuth_absolute_form_another_bucket_host,
 		"PresignedAuth_absolute_form_another_host":                                         PresignedAuth_absolute_form_another_host,
@@ -3722,6 +3725,7 @@ func GetIntTests() IntTests {
 		"UploadPart_no_checksum_with_composite_checksum_type":                              UploadPart_no_checksum_with_composite_checksum_type,
 		"UploadPart_with_checksums_success":                                                UploadPart_with_checksums_success,
 		"UploadPart_success":                                                               UploadPart_success,
+		"UploadPart_multipart_form_data_body":                                              UploadPart_multipart_form_data_body,
 		"UploadPart_etag_quoting_consistency":                                              UploadPart_etag_quoting_consistency,
 		"UploadPart_object_lock_checksum_required":                                         UploadPart_object_lock_checksum_required,
 		"UploadPart_default_retention_checksum_required":                                   UploadPart_default_retention_checksum_required,

@@ -5296,6 +5296,53 @@ func getStoredContentEncoding(s3client *s3.Client, bucket, object string) (strin
 	return *out.ContentEncoding, nil
 }
 
+// multipartFormBody returns a multipart/form-data body with a text field and
+// a file part, as a browser or fetch(FormData) builds one, and its
+// Content-Type, boundary included.
+func multipartFormBody() ([]byte, string, error) {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	if err := w.WriteField("key", "value"); err != nil {
+		return nil, "", err
+	}
+	part, err := w.CreateFormFile("file", "file.bin")
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := part.Write([]byte("file content")); err != nil {
+		return nil, "", err
+	}
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+
+	return body.Bytes(), w.FormDataContentType(), nil
+}
+
+// checkObjectDataAndContentType checks that an object holds data and that its
+// stored Content-Type is contentType.
+func checkObjectDataAndContentType(s3client *s3.Client, bucket, key string, data []byte, contentType string) error {
+	if err := checkObjectData(s3client, bucket, key, "", data); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	out, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if got := getString(out.ContentType); got != contentType {
+		return fmt.Errorf("expected the stored Content-Type of %v to be %q, instead got %q",
+			key, contentType, got)
+	}
+
+	return nil
+}
+
 // Settings of the races between uploads and deletes of objects that share
 // their parent directories. A delete only removes a directory that no other
 // object is in, so the workers share their directories in pairs: with more
