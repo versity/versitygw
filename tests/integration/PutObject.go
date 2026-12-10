@@ -23,7 +23,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"sort"
@@ -1424,33 +1423,56 @@ func PutObject_default_content_type(s *S3Conf) error {
 }
 
 // PutObject_multipart_form_data_body stores a body typed multipart/form-data
-// as sent: only POST Object reads a form.
+// as sent, with its Content-Type, whether or not the body is a form: only
+// POST Object reads a form.
 func PutObject_multipart_form_data_body(s *S3Conf) error {
 	testName := "PutObject_multipart_form_data_body"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
-		var body bytes.Buffer
-		w := multipart.NewWriter(&body)
-		if err := w.WriteField("key", "value"); err != nil {
-			return err
-		}
-		if err := w.Close(); err != nil {
-			return err
-		}
-
-		key := "my-obj"
-		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:      &bucket,
-			Key:         &key,
-			Body:        bytes.NewReader(body.Bytes()),
-			ContentType: getPtr(w.FormDataContentType()),
-		})
-		cancel()
+		form, formContentType, err := multipartFormBody()
 		if err != nil {
 			return err
 		}
+		// object data that the boundary does not split into parts
+		notForm := []byte("object data, not a form")
 
-		return checkObjectData(s3client, bucket, key, "", body.Bytes())
+		for i, test := range []struct {
+			body        []byte
+			contentType string
+			contentMD5  bool
+		}{
+			{form, formContentType, false},
+			{notForm, formContentType, false},
+			// Content-MD5 is checked against the body as sent
+			{form, formContentType, true},
+			{notForm, formContentType, true},
+			{notForm, "multipart/form-data", false},
+		} {
+			key := fmt.Sprintf("my-obj-%v", i)
+			input := &s3.PutObjectInput{
+				Bucket:      &bucket,
+				Key:         &key,
+				Body:        bytes.NewReader(test.body),
+				ContentType: getPtr(test.contentType),
+			}
+			if test.contentMD5 {
+				sum := md5.Sum(test.body)
+				input.ContentMD5 = getPtr(base64.StdEncoding.EncodeToString(sum[:]))
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.PutObject(ctx, input)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("test %v failed: %w", i+1, err)
+			}
+
+			err = checkObjectDataAndContentType(s3client, bucket, key, test.body, test.contentType)
+			if err != nil {
+				return fmt.Errorf("test %v failed: %w", i+1, err)
+			}
+		}
+
+		return nil
 	})
 }
 

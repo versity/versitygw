@@ -577,6 +577,53 @@ func UploadPart_success(s *S3Conf) error {
 	})
 }
 
+// UploadPart_multipart_form_data_body stores a part typed multipart/form-data
+// as sent: only POST Object reads a form.
+func UploadPart_multipart_form_data_body(s *S3Conf) error {
+	testName := "UploadPart_multipart_form_data_body"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj, partNumber := "my-obj", int32(1)
+		body, contentType, err := multipartFormBody()
+		if err != nil {
+			return err
+		}
+
+		mp, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			UploadId:   mp.UploadId,
+			PartNumber: &partNumber,
+			Body:       bytes.NewReader(body),
+		}, withRequestHeader("Content-Type", contentType))
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: mp.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{{ETag: res.ETag, PartNumber: &partNumber}},
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		return checkObjectData(s3client, bucket, obj, "", body)
+	})
+}
+
 // UploadPart_plain_body_with_decoded_length checks that a complete plain part
 // uses Content-Length rather than X-Amz-Decoded-Content-Length. The latter is
 // only meaningful for aws-chunked uploads and must not preallocate a zero tail.

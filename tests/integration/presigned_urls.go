@@ -15,6 +15,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -1004,6 +1005,47 @@ func PresignedAuth_UploadPart(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+// PresignedAuth_PutObject_multipart_form_data_body stores the form a client
+// such as fetch(FormData) sends to a presigned URL as sent, with the
+// Content-Type the client gave it: only POST Object reads a form.
+func PresignedAuth_PutObject_multipart_form_data_body(s *S3Conf) error {
+	testName := "PresignedAuth_PutObject_multipart_form_data_body"
+	return presignedAuthHandler(s, testName, func(client *s3.PresignClient, bucket string) error {
+		obj := "my-obj"
+		body, contentType, err := multipartFormBody()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		v4req, err := client.PresignPutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &obj})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		req, err := http.NewRequest(v4req.Method, v4req.URL, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		// not signed, as a browser or fetch sends it
+		req.Header.Set("Content-Type", contentType)
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected the response status code to be %v, instead got %v",
+				http.StatusOK, resp.StatusCode)
+		}
+
+		return checkObjectDataAndContentType(s.GetClient(), bucket, obj, body, contentType)
 	})
 }
 
