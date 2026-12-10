@@ -1484,7 +1484,44 @@ func PostObject_invalid_tagging(s *S3Conf) error {
 			return err
 		}
 
-		return checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrMalformedXML))
+		if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrMalformedXML)); err != nil {
+			return err
+		}
+
+		postTagKey := func(key string) (*http.Response, error) {
+			taggingXML := fmt.Sprintf("<Tagging><TagSet><Tag><Key>%s</Key><Value>value</Value></Tag></TagSet></Tagging>", key)
+			return sendPostObject(PostRequestConfig{
+				bucket:      bucket,
+				key:         "test-object",
+				s3Conf:      s,
+				fileContent: []byte("data"),
+				policyConditions: []any{
+					[]any{"eq", "$tagging", taggingXML},
+				},
+				extraFields: map[string]string{
+					"tagging": taggingXML,
+				},
+			})
+		}
+
+		resp, err = postTagKey("aws:x")
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)); err != nil {
+			return err
+		}
+
+		// the object tag prefix check is case sensitive
+		resp, err = postTagKey("AWS:x")
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("expected status 204, got %d", resp.StatusCode)
+		}
+
+		return nil
 	})
 }
 

@@ -154,6 +154,9 @@ func PutObject_tagging(s *S3Conf) error {
 			expectedErr error
 		}{
 			// success cases
+			{"AWS:x=value", map[string]string{"AWS:x": "value"}, nil},
+			{"aws=value", map[string]string{"aws": "value"}, nil},
+			{"key=aws:x", map[string]string{"key": "aws:x"}, nil},
 			{"&", map[string]string{}, nil},
 			{"&&&", map[string]string{}, nil},
 			{"key", map[string]string{"key": ""}, nil},
@@ -175,6 +178,9 @@ func PutObject_tagging(s *S3Conf) error {
 			{"key=" + strings.Repeat("v", 255) + "%41%41", nil, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			// tag count limit
 			{strings.Join(elevenTags, "&"), nil, s3err.GetAPIError(s3err.ErrObjectTaggingLimited)},
+			// reserved prefix
+			{"aws:x=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
+			{"aws%3Ax=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
 			// invalid tag keys
 			{"key?=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
 			{"key(=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},

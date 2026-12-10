@@ -851,18 +851,8 @@ func ParseCreateMpChecksumHeaders(ctx fiber.Ctx) (types.ChecksumAlgorithm, types
 	return algo, chType, nil
 }
 
-// TagLimit specifies the allowed tag count in a tag set
-type TagLimit int
-
-const (
-	// Tag limit for bucket tagging
-	TagLimitBucket TagLimit = 50
-	// Tag limit for object tagging
-	TagLimitObject TagLimit = 10
-)
-
 // Parses and validates tagging
-func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
+func ParseTagging(data []byte, kind backend.TagSetKind) (map[string]string, error) {
 	// the tags are decoded as pointers to tell a missing
 	// Key or Value element from an empty one
 	var tagging struct {
@@ -874,12 +864,7 @@ func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
 		return nil, s3err.GetAPIError(s3err.ErrMalformedXML)
 	}
 
-	limitErr := s3err.ErrBucketTaggingLimited
-	if limit == TagLimitObject {
-		limitErr = s3err.ErrObjectTaggingLimited
-	}
-
-	tagSet, err := backend.ParseTagSet(tagging.Tags, int(limit), limitErr)
+	tagSet, err := backend.ParseTagSet(tagging.Tags, kind)
 	if err != nil {
 		debuglogger.Logf("invalid tagging: %v", err)
 		return nil, err
@@ -891,7 +876,7 @@ func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
 // ConvertTaggingXMLToQueryString parses object tagging XML and converts it into the
 // x-amz-tagging query-string form expected by PutObject requests.
 func ConvertTaggingXMLToQueryString(data []byte) (string, error) {
-	tags, err := ParseTagging(data, TagLimitObject)
+	tags, err := ParseTagging(data, backend.ObjectTagSet)
 	if err != nil {
 		return "", err
 	}

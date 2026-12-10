@@ -394,7 +394,7 @@ func ParseObjectTags(tagging string) (map[string]string, error) {
 		}
 
 		// the tag limits apply to the unescaped key and value
-		if err := validateTag(key, value); err != nil {
+		if err := validateTag(key, value, ObjectTagSet); err != nil {
 			return nil, err
 		}
 
@@ -421,13 +421,31 @@ func ParseCreateBucketTags(tagging []types.Tag) (map[string]string, error) {
 		return nil, nil
 	}
 
-	return ParseTagSet(tagging, 50, s3err.ErrBucketTaggingLimited)
+	return ParseTagSet(tagging, CreateBucketTagSet)
 }
+
+// TagSetKind is the kind of tag set being validated. S3 applies the
+// reserved "aws:" key prefix differently to each of them.
+type TagSetKind int
+
+const (
+	// ObjectTagSet is the tag set of an object
+	ObjectTagSet TagSetKind = iota
+	// BucketTagSet is the tag set of PutBucketTagging
+	BucketTagSet
+	// CreateBucketTagSet is the tag set of CreateBucket
+	CreateBucketTagSet
+)
 
 // ParseTagSet validates the tags of an XML tag set (Tagging or
 // CreateBucketConfiguration) and returns them as a key/value map.
-// limitErr is returned when there are more than limit tags.
-func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[string]string, error) {
+// The tag count limit depends on the kind of the tag set.
+func ParseTagSet(tags []types.Tag, kind TagSetKind) (map[string]string, error) {
+	limit, limitErr := 50, s3err.ErrBucketTaggingLimited
+	if kind == ObjectTagSet {
+		limit, limitErr = 10, s3err.ErrObjectTaggingLimited
+	}
+
 	// a Tag without a Key or Value element fails the schema
 	// validation, which precedes the checks on the tags
 	for _, tag := range tags {
@@ -439,7 +457,7 @@ func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[str
 	tagSet := make(map[string]string, len(tags))
 
 	for _, tag := range tags {
-		if err := validateTag(*tag.Key, *tag.Value); err != nil {
+		if err := validateTag(*tag.Key, *tag.Value, kind); err != nil {
 			return nil, err
 		}
 
@@ -451,7 +469,22 @@ func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[str
 		tagSet[*tag.Key] = *tag.Value
 	}
 
-	// the tag count is only checked once every tag is valid
+	// the exact-case "aws:" prefix of bucket tag keys is checked only
+	// after the whole tag set is valid, but before the tag count
+	if kind != ObjectTagSet {
+		for _, tag := range tags {
+			if !strings.HasPrefix(*tag.Key, awsTagPrefix) {
+				continue
+			}
+
+			if kind == CreateBucketTagSet {
+				return nil, s3err.GetAPIError(s3err.ErrCreateBucketTagKeyAWSPrefix)
+			}
+
+			return nil, s3err.GetInvalidTagErr(s3err.ErrBucketSystemTag, *tag.Key, "")
+		}
+	}
+
 	if len(tags) > limit {
 		return nil, s3err.GetAPIError(limitErr)
 	}
@@ -459,14 +492,30 @@ func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[str
 	return tagSet, nil
 }
 
+// awsTagPrefix is the tag key prefix reserved for AWS-generated tags
+const awsTagPrefix = "aws:"
+
 // validateTag validates a tag key and value against the S3 tag rules
-func validateTag(key, value string) error {
+func validateTag(key, value string, kind TagSetKind) error {
 	if l := utf16Len(key); l == 0 || l > 128 || !isValidTagComponent(key) {
 		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, key, "")
 	}
 
+	// for object tags the reserved prefix check is case sensitive and
+	// precedes the value check
+	if kind == ObjectTagSet && strings.HasPrefix(key, awsTagPrefix) {
+		return s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, key, "")
+	}
+
 	if utf16Len(value) > 256 || !isValidTagComponent(value) {
 		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagValue, key, value)
+	}
+
+	// bucket tag keys with the prefix in any other letter case are
+	// rejected tag by tag
+	if kind != ObjectTagSet && !strings.HasPrefix(key, awsTagPrefix) &&
+		len(key) >= len(awsTagPrefix) && strings.EqualFold(key[:len(awsTagPrefix)], awsTagPrefix) {
+		return s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, key, "")
 	}
 
 	return nil

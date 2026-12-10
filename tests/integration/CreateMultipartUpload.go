@@ -571,6 +571,9 @@ func CreateMultipartUpload_with_tagging(s *S3Conf) error {
 			expectedErr error
 		}{
 			// success cases
+			{"AWS:x=value", map[string]string{"AWS:x": "value"}, nil},
+			{"aws=value", map[string]string{"aws": "value"}, nil},
+			{"key=aws:x", map[string]string{"key": "aws:x"}, nil},
 			{"&", map[string]string{}, nil},
 			{"&&&", map[string]string{}, nil},
 			{"key", map[string]string{"key": ""}, nil},
@@ -585,6 +588,9 @@ func CreateMultipartUpload_with_tagging(s *S3Conf) error {
 			{"key%", nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgURLEncodedTagging, "")},
 			// duplicate keys
 			{"key=val&key=val", nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgURLEncodedTagging, "")},
+			// reserved prefix
+			{"aws:x=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
+			{"aws%3Ax=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
 			// invalid tag keys
 			{"key?=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
 			{"key(=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
