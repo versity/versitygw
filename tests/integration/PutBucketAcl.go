@@ -357,6 +357,177 @@ func PutBucketAcl_empty_grantee_ID_in_body(s *S3Conf) error {
 	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
 }
 
+func PutBucketAcl_missing_grantee_in_body(s *S3Conf) error {
+	testName := "PutBucketAcl_missing_grantee_in_body"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			AccessControlPolicy: &types.AccessControlPolicy{
+				Grants: []types.Grant{
+					{
+						Permission: types.PermissionRead,
+					},
+				},
+				Owner: &types.Owner{
+					ID: &s.awsID,
+				},
+			},
+		})
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrMalformedACL)); err != nil {
+			return err
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+func PutBucketAcl_malformed_group_grantee_in_body(s *S3Conf) error {
+	testName := "PutBucketAcl_malformed_group_grantee_in_body"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// a Group grantee has one URI and nothing else, and a CanonicalUser
+		// grantee has no URI
+		for _, test := range []struct {
+			name    string
+			grantee *types.Grantee
+		}{
+			{
+				name: "group named by an ID",
+				grantee: &types.Grantee{
+					Type: types.TypeGroup,
+					ID:   getPtr("all-users"),
+				},
+			},
+			{
+				name: "group with an ID and a URI",
+				grantee: &types.Grantee{
+					Type: types.TypeGroup,
+					ID:   &s.awsID,
+					URI:  getPtr(allUsersGroupURI),
+				},
+			},
+			{
+				name: "group with a display name",
+				grantee: &types.Grantee{
+					Type:        types.TypeGroup,
+					URI:         getPtr(allUsersGroupURI),
+					DisplayName: getPtr("all-users"),
+				},
+			},
+			{
+				name: "canonical user with an ID and a URI",
+				grantee: &types.Grantee{
+					Type: types.TypeCanonicalUser,
+					ID:   &s.awsID,
+					URI:  getPtr(allUsersGroupURI),
+				},
+			},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+				Bucket: &bucket,
+				AccessControlPolicy: &types.AccessControlPolicy{
+					Grants: []types.Grant{
+						{
+							Grantee:    test.grantee,
+							Permission: types.PermissionRead,
+						},
+					},
+					Owner: &types.Owner{
+						ID: &s.awsID,
+					},
+				},
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrMalformedACL)); err != nil {
+				return fmt.Errorf("%v: %w", test.name, err)
+			}
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+func PutBucketAcl_invalid_group_uri_in_body(s *S3Conf) error {
+	testName := "PutBucketAcl_invalid_group_uri_in_body"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		unknown := "http://acs.amazonaws.com/groups/global/Everyone"
+		for _, test := range []struct {
+			name  string
+			uri   string
+			owner string
+		}{
+			{"unknown group", unknown, s.awsID},
+			{"empty uri", "", s.awsID},
+			{"group in another case", "http://acs.amazonaws.com/groups/global/allusers", s.awsID},
+			// the group uri is checked before the owner id
+			{"unknown group and another owner", unknown, "another-owner"},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+				Bucket: &bucket,
+				AccessControlPolicy: &types.AccessControlPolicy{
+					Grants: []types.Grant{
+						{
+							Grantee: &types.Grantee{
+								Type: types.TypeGroup,
+								URI:  &test.uri,
+							},
+							Permission: types.PermissionRead,
+						},
+					},
+					Owner: &types.Owner{
+						ID: &test.owner,
+					},
+				},
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgGroupURI, test.uri)); err != nil {
+				return fmt.Errorf("%v: %w", test.name, err)
+			}
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+func PutBucketAcl_unsupported_group_in_body(s *S3Conf) error {
+	testName := "PutBucketAcl_unsupported_group_in_body"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// valid S3 groups that the gateway can't enforce a grant to
+		for _, uri := range []string{
+			"http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+			"http://acs.amazonaws.com/groups/s3/LogDelivery",
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+				Bucket: &bucket,
+				AccessControlPolicy: &types.AccessControlPolicy{
+					Grants: []types.Grant{
+						{
+							Grantee: &types.Grantee{
+								Type: types.TypeGroup,
+								URI:  &uri,
+							},
+							Permission: types.PermissionRead,
+						},
+					},
+					Owner: &types.Owner{
+						ID: &s.awsID,
+					},
+				},
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrNotImplemented)); err != nil {
+				return fmt.Errorf("%v: %w", uri, err)
+			}
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
 func PutBucketAcl_success_access_denied(s *S3Conf) error {
 	testName := "PutBucketAcl_success_access_denied"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -590,6 +761,266 @@ func PutBucketAcl_success_grant_headers_round_trip(s *S3Conf) error {
 		if !compareGrants(out.Grants, grants) {
 			return fmt.Errorf("expected grants after the round trip to be %v, instead got %v",
 				grants, out.Grants)
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+func PutBucketAcl_success_group_grantee(s *S3Conf) error {
+	testName := "PutBucketAcl_success_group_grantee"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		_, err := putObjects(s3client, []string{obj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		grants := []types.Grant{
+			{
+				Grantee: &types.Grantee{
+					ID:   &s.awsID,
+					Type: types.TypeCanonicalUser,
+				},
+				Permission: types.PermissionFullControl,
+			},
+			{
+				Grantee: &types.Grantee{
+					URI:  getPtr(allUsersGroupURI),
+					Type: types.TypeGroup,
+				},
+				Permission: types.PermissionRead,
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			AccessControlPolicy: &types.AccessControlPolicy{
+				Grants: grants,
+				Owner: &types.Owner{
+					ID: &s.awsID,
+				},
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.GetBucketAcl(ctx, &s3.GetBucketAclInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if !compareGrants(out.Grants, grants) {
+			return fmt.Errorf("expected grants to be %v, instead got %v",
+				grants, out.Grants)
+		}
+
+		// the AllUsers READ grant lets anyone list the bucket, but not write to it
+		anonClient := s.GetAnonymousClient()
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		objs, err := anonClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("anonymous ListObjectsV2: %w", err)
+		}
+		if len(objs.Contents) != 1 || getString(objs.Contents[0].Key) != obj {
+			return fmt.Errorf("expected anonymous ListObjectsV2 to list only the object %v, instead got %v", obj, objs.Contents)
+		}
+
+		_, err = putObjects(anonClient, []string{"anon-obj"}, bucket)
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return fmt.Errorf("anonymous PutObject: %w", err)
+		}
+
+		// the Group type is also taken in lower case, and stored as Group
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			AccessControlPolicy: &types.AccessControlPolicy{
+				Grants: []types.Grant{
+					{
+						Grantee: &types.Grantee{
+							URI:  getPtr(allUsersGroupURI),
+							Type: types.Type("group"),
+						},
+						Permission: types.PermissionWrite,
+					},
+				},
+				Owner: &types.Owner{
+					ID: &s.awsID,
+				},
+			},
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("lower case group type: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		out, err = s3client.GetBucketAcl(ctx, &s3.GetBucketAclInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		grants = []types.Grant{
+			{
+				Grantee: &types.Grantee{
+					URI:  getPtr(allUsersGroupURI),
+					Type: types.TypeGroup,
+				},
+				Permission: types.PermissionWrite,
+			},
+		}
+		if !compareGrants(out.Grants, grants) {
+			return fmt.Errorf("expected grants after the lower case group type to be %v, instead got %v",
+				grants, out.Grants)
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+func PutBucketAcl_success_canned_acl_round_trip(s *S3Conf) error {
+	testName := "PutBucketAcl_success_canned_acl_round_trip"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			ACL:    types.BucketCannedACLPublicRead,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		grants := []types.Grant{
+			{
+				Grantee: &types.Grantee{
+					ID:   &s.awsID,
+					Type: types.TypeCanonicalUser,
+				},
+				Permission: types.PermissionFullControl,
+			},
+			{
+				Grantee: &types.Grantee{
+					URI:  getPtr(allUsersGroupURI),
+					Type: types.TypeGroup,
+				},
+				Permission: types.PermissionRead,
+			},
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.GetBucketAcl(ctx, &s3.GetBucketAclInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if !compareGrants(out.Grants, grants) {
+			return fmt.Errorf("expected grants to be %v, instead got %v",
+				grants, out.Grants)
+		}
+
+		// putting the returned acl back as the body should leave it unchanged
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			AccessControlPolicy: &types.AccessControlPolicy{
+				Grants: out.Grants,
+				Owner:  out.Owner,
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		out, err = s3client.GetBucketAcl(ctx, &s3.GetBucketAclInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if !compareGrants(out.Grants, grants) {
+			return fmt.Errorf("expected grants after the round trip to be %v, instead got %v",
+				grants, out.Grants)
+		}
+
+		return nil
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+func PutBucketAcl_success_all_users_full_control(s *S3Conf) error {
+	testName := "PutBucketAcl_success_all_users_full_control"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			AccessControlPolicy: &types.AccessControlPolicy{
+				Grants: []types.Grant{
+					{
+						Grantee: &types.Grantee{
+							URI:  getPtr(allUsersGroupURI),
+							Type: types.TypeGroup,
+						},
+						Permission: types.PermissionFullControl,
+					},
+				},
+				Owner: &types.Owner{
+					ID: &s.awsID,
+				},
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		// FULL_CONTROL gives anyone READ, WRITE and READ_ACP
+		anonClient := s.GetAnonymousClient()
+		obj := "anon-obj"
+		_, err = putObjects(anonClient, []string{obj}, bucket)
+		if err != nil {
+			return fmt.Errorf("anonymous PutObject: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		objs, err := anonClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("anonymous ListObjectsV2: %w", err)
+		}
+		if len(objs.Contents) != 1 || getString(objs.Contents[0].Key) != obj {
+			return fmt.Errorf("expected anonymous ListObjectsV2 to list only the object %v, instead got %v", obj, objs.Contents)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = anonClient.GetBucketAcl(ctx, &s3.GetBucketAclInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("anonymous GetBucketAcl: %w", err)
 		}
 
 		return nil

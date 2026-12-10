@@ -85,6 +85,7 @@ const (
 	InvalidArgChecksumMode
 	InvalidArgCopyObjectRangeHeader
 	InvalidArgCopyObjectCopySourceRangeHeader
+	InvalidArgGroupURI
 )
 
 var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
@@ -275,6 +276,10 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 	InvalidArgCannedAcl: {
 		Description:  "",
 		ArgumentName: "x-amz-acl",
+	},
+	InvalidArgGroupURI: {
+		Description:  "Invalid group uri",
+		ArgumentName: "Group/URI",
 	},
 	InvalidArgOnlyAws4HmacSha256: {
 		Description:  "Only AWS4-HMAC-SHA256 is supported",

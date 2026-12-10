@@ -2431,6 +2431,11 @@ func containsTag(tag types.Tag, list []types.Tag) bool {
 	return false
 }
 
+// allUsersGroupURI names the AllUsers group in a grant
+const allUsersGroupURI = "http://acs.amazonaws.com/groups/global/AllUsers"
+
+// compareGrants reports whether two grant lists are equal, grantees named by
+// ID or by URI alike
 func compareGrants(grts1, grts2 []types.Grant) bool {
 	if len(grts1) != len(grts2) {
 		return false
@@ -2440,7 +2445,10 @@ func compareGrants(grts1, grts2 []types.Grant) bool {
 		if grt.Permission != grts2[i].Permission {
 			return false
 		}
-		if *grt.Grantee.ID != *grts2[i].Grantee.ID {
+		if getString(grt.Grantee.ID) != getString(grts2[i].Grantee.ID) {
+			return false
+		}
+		if getString(grt.Grantee.URI) != getString(grts2[i].Grantee.URI) {
 			return false
 		}
 		if grt.Grantee.Type != grts2[i].Grantee.Type {
