@@ -406,7 +406,7 @@ func AccessControl_user_PutBucketAcl_with_policy_access(s *S3Conf) error {
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionRead,

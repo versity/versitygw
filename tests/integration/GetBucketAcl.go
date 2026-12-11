@@ -52,7 +52,7 @@ func GetBucketAcl_translation_canned_public_read(s *S3Conf) error {
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionRead,
@@ -104,14 +104,14 @@ func GetBucketAcl_translation_canned_public_read_write(s *S3Conf) error {
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionRead,
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionWrite,

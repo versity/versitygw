@@ -29,15 +29,28 @@ import (
 	"github.com/versity/versitygw/s3err"
 )
 
+// The URIs that name the predefined Amazon S3 groups in a grant
+const (
+	allUsersGroupURI           = "http://acs.amazonaws.com/groups/global/AllUsers"
+	authenticatedUsersGroupURI = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
+	logDeliveryGroupURI        = "http://acs.amazonaws.com/groups/s3/LogDelivery"
+)
+
+// allUsersGroup is the Access of a stored grant to the AllUsers group, the
+// only group the gateway supports
+const allUsersGroup = "all-users"
+
 type ACL struct {
 	Owner    string
 	Grantees []Grantee
 }
 
-// IsPublic specifies if the acl grants public read access
+// IsPublic reports whether the acl grants permission to the AllUsers group,
+// either directly or through FULL_CONTROL
 func (acl *ACL) IsPublic(permission Permission) bool {
 	for _, grt := range acl.Grantees {
-		if grt.Permission == permission && grt.Type == types.TypeGroup && grt.Access == "all-users" {
+		if grt.Type == types.TypeGroup && grt.Access == allUsersGroup &&
+			(grt.Permission == permission || grt.Permission == PermissionFullControl) {
 			return true
 		}
 	}
@@ -73,18 +86,29 @@ type AccessControlPolicy struct {
 	Owner             *types.Owner
 }
 
+// Validate checks an AccessControlPolicy request body in the order S3 does:
+// the shape of every grant and the Owner ID element first, then the URI of
+// each group grantee, in order, and then the Owner ID's value.
 func (acp *AccessControlPolicy) Validate() error {
 	if !acp.AccessControlList.isValid() {
 		return s3err.GetAPIError(s3err.ErrMalformedACL)
 	}
 
-	// The Owner can't be nil
-	if acp.Owner == nil {
+	// The Owner and its ID element can't be missing
+	if acp.Owner == nil || acp.Owner.ID == nil {
 		return s3err.GetAPIError(s3err.ErrMalformedACL)
 	}
 
+	for _, grt := range acp.AccessControlList.Grants {
+		if grt.Grantee.Type == types.TypeGroup {
+			if _, err := groupAccess(grt.Grantee.URI); err != nil {
+				return err
+			}
+		}
+	}
+
 	// The Owner ID can't be empty
-	if acp.Owner.ID == nil || *acp.Owner.ID == "" {
+	if *acp.Owner.ID == "" {
 		return s3err.GetAPIError(s3err.ErrMalformedACL)
 	}
 
@@ -135,10 +159,21 @@ func (g *Grant) isValid() bool {
 	return g.Permission.isValid() && g.Grantee.isValid()
 }
 
+// Grt is a grantee. A CanonicalUser grantee is named by its ID and a Group
+// grantee by its URI.
 type Grt struct {
 	XMLNS string     `xml:"xmlns:xsi,attr"`
 	Type  types.Type `xml:"xsi:type,attr"`
-	ID    string     `xml:"ID"`
+	ID    string     `xml:"ID,omitempty"`
+	URI   string     `xml:"URI,omitempty"`
+
+	// elems counts the child elements a request body gave the grantee
+	elems granteeElems
+}
+
+// granteeElems counts the child elements of a grantee in a request body
+type granteeElems struct {
+	id, uri, displayName, other int
 }
 
 // Custom Unmarshalling for Grt to parse xsi:type properly
@@ -148,6 +183,11 @@ func (g *Grt) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		// Check if the attribute is xsi:type and belongs to the xsi namespace
 		if attr.Name.Space == "http://www.w3.org/2001/XMLSchema-instance" && attr.Name.Local == "type" {
 			g.Type = types.Type(attr.Value)
+			// S3 also takes the Group type in lower case, and stores it as
+			// Group, while every other type has to match its case
+			if g.Type == "group" {
+				g.Type = types.TypeGroup
+			}
 		}
 		// Handle xmlns:xsi
 		if attr.Name.Local == "xmlns:xsi" {
@@ -155,7 +195,8 @@ func (g *Grt) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		}
 	}
 
-	// Decode the inner XML elements like ID
+	// Decode the inner XML elements ID and URI, and count every child
+	// element, so that isValid can check the grantee's shape
 	for {
 		t, err := d.Token()
 		if err != nil {
@@ -164,8 +205,25 @@ func (g *Grt) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 
 		switch se := t.(type) {
 		case xml.StartElement:
-			if se.Name.Local == "ID" {
+			switch se.Name.Local {
+			case "ID":
+				g.elems.id++
 				if err := d.DecodeElement(&g.ID, &se); err != nil {
+					return err
+				}
+			case "URI":
+				g.elems.uri++
+				if err := d.DecodeElement(&g.URI, &se); err != nil {
+					return err
+				}
+			case "DisplayName":
+				g.elems.displayName++
+				if err := d.Skip(); err != nil {
+					return err
+				}
+			default:
+				g.elems.other++
+				if err := d.Skip(); err != nil {
 					return err
 				}
 			}
@@ -177,20 +235,49 @@ func (g *Grt) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	}
 }
 
-// Validates Grt
+// Validates the shape of a Grt decoded from a request body, as S3 does: a
+// CanonicalUser grantee has one ID and may have a DisplayName, and a Group
+// grantee has one URI and nothing else. Only these two types are supported
+// in the gateway. The group URI itself is checked by groupAccess.
 func (g *Grt) isValid() bool {
-	// Validate the Type
-	// Only these 2 types are supported in the gateway
-	if g.Type != types.TypeCanonicalUser && g.Type != types.TypeGroup {
+	if g == nil {
 		return false
 	}
 
-	// The ID prop shouldn't be empty
-	if g.ID == "" {
+	switch g.Type {
+	case types.TypeCanonicalUser:
+		return g.elems.id == 1 && g.ID != "" && g.elems.uri == 0 &&
+			g.elems.displayName <= 1 && g.elems.other == 0
+	case types.TypeGroup:
+		return g.elems == granteeElems{uri: 1}
+	default:
 		return false
 	}
+}
 
-	return true
+// groupAccess returns the stored Access for a grant to the group named by
+// uri. AuthenticatedUsers and LogDelivery are valid S3 groups, but the
+// gateway has no way to enforce a grant to either.
+func groupAccess(uri string) (string, error) {
+	switch uri {
+	case allUsersGroupURI:
+		return allUsersGroup, nil
+	case authenticatedUsersGroupURI, logDeliveryGroupURI:
+		debuglogger.Logf("unsupported acl group grantee: %v", uri)
+		return "", s3err.GetAPIError(s3err.ErrNotImplemented)
+	default:
+		debuglogger.Logf("invalid acl group grantee uri: %v", uri)
+		return "", s3err.GetInvalidArgumentErr(s3err.InvalidArgGroupURI, uri)
+	}
+}
+
+// groupURI returns the URI that names the group of a stored group grant
+func groupURI(access string) string {
+	if access == allUsersGroup {
+		return allUsersGroupURI
+	}
+
+	return access
 }
 
 func ParseACL(data []byte) (ACL, error) {
@@ -225,13 +312,18 @@ func ParseACLOutput(data []byte, owner string) (GetBucketAclOutput, error) {
 	}
 
 	for _, elem := range acl.Grantees {
-		acs := elem.Access
+		grantee := &Grt{
+			XMLNS: "http://www.w3.org/2001/XMLSchema-instance",
+			Type:  elem.Type,
+		}
+		if elem.Type == types.TypeGroup {
+			grantee.URI = groupURI(elem.Access)
+		} else {
+			grantee.ID = elem.Access
+		}
+
 		grants = append(grants, Grant{
-			Grantee: &Grt{
-				XMLNS: "http://www.w3.org/2001/XMLSchema-instance",
-				ID:    acs,
-				Type:  elem.Type,
-			},
+			Grantee:    grantee,
 			Permission: elem.Permission,
 		})
 	}
@@ -265,19 +357,19 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 		case types.BucketCannedACLPublicRead:
 			defaultGrantees = append(defaultGrantees, Grantee{
 				Permission: PermissionRead,
-				Access:     "all-users",
+				Access:     allUsersGroup,
 				Type:       types.TypeGroup,
 			})
 		case types.BucketCannedACLPublicReadWrite:
 			defaultGrantees = append(defaultGrantees, []Grantee{
 				{
 					Permission: PermissionRead,
-					Access:     "all-users",
+					Access:     allUsersGroup,
 					Type:       types.TypeGroup,
 				},
 				{
 					Permission: PermissionWrite,
-					Access:     "all-users",
+					Access:     allUsersGroup,
 					Type:       types.TypeGroup,
 				},
 			}...)
@@ -363,11 +455,29 @@ func UpdateACL(input *PutBucketAclInput, acl ACL, iam IAMService) ([]byte, error
 			// an empty Grants list leaves the bucket with no grants
 			bodyGrantees := []Grantee{}
 			for _, grt := range input.AccessControlPolicy.AccessControlList.Grants {
-				if grt.Grantee == nil || grt.Grantee.ID == "" || grt.Permission == "" {
+				if grt.Grantee == nil || grt.Permission == "" {
 					return nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
 				}
 
+				// a group is stored by its own name and is not an account,
+				// so it is not resolved below
+				if grt.Grantee.Type == types.TypeGroup {
+					access, err := groupAccess(grt.Grantee.URI)
+					if err != nil {
+						return nil, err
+					}
+					bodyGrantees = append(bodyGrantees, Grantee{
+						Access:     access,
+						Permission: grt.Permission,
+						Type:       types.TypeGroup,
+					})
+					continue
+				}
+
 				access := grt.Grantee.ID
+				if access == "" {
+					return nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
+				}
 				bodyGrantees = append(bodyGrantees, Grantee{
 					Access:     access,
 					Permission: grt.Permission,
@@ -468,13 +578,19 @@ func aclAllows(acl ACL, access string, action Action, disableACL bool) bool {
 		Type:       types.TypeCanonicalUser,
 	}
 	granteeAllUsers := Grantee{
-		Access:     "all-users",
+		Access:     allUsersGroup,
 		Permission: permission,
+		Type:       types.TypeGroup,
+	}
+	granteeAllUsersFullCtrl := Grantee{
+		Access:     allUsersGroup,
+		Permission: PermissionFullControl,
 		Type:       types.TypeGroup,
 	}
 
 	return slices.ContainsFunc(acl.Grantees, func(grt Grantee) bool {
-		return grt == grantee || grt == granteeFullCtrl || grt == granteeAllUsers
+		return grt == grantee || grt == granteeFullCtrl ||
+			grt == granteeAllUsers || grt == granteeAllUsersFullCtrl
 	})
 }
 

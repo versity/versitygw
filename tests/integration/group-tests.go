@@ -777,11 +777,18 @@ func TestPutBucketAcl(ts *TestState) {
 	ts.Run(PutBucketAcl_invalid_permission_in_body)
 	ts.Run(PutBucketAcl_invalid_grantee_type_in_body)
 	ts.Run(PutBucketAcl_empty_grantee_ID_in_body)
+	ts.Run(PutBucketAcl_missing_grantee_in_body)
+	ts.Run(PutBucketAcl_malformed_group_grantee_in_body)
+	ts.Run(PutBucketAcl_invalid_group_uri_in_body)
+	ts.Run(PutBucketAcl_unsupported_group_in_body)
 	ts.Run(PutBucketAcl_success_access_denied)
 	ts.Run(PutBucketAcl_success_grants)
 	ts.Run(PutBucketAcl_success_canned_acl)
 	ts.Run(PutBucketAcl_success_acp)
 	ts.Run(PutBucketAcl_success_grant_headers_round_trip)
+	ts.Run(PutBucketAcl_success_group_grantee)
+	ts.Run(PutBucketAcl_success_canned_acl_round_trip)
+	ts.Run(PutBucketAcl_success_all_users_full_control)
 	ts.Run(PutBucketAcl_body_size_limit)
 }
 
@@ -3905,11 +3912,18 @@ func GetIntTests() IntTests {
 		"PutBucketAcl_invalid_permission_in_body":                                          PutBucketAcl_invalid_permission_in_body,
 		"PutBucketAcl_invalid_grantee_type_in_body":                                        PutBucketAcl_invalid_grantee_type_in_body,
 		"PutBucketAcl_empty_grantee_ID_in_body":                                            PutBucketAcl_empty_grantee_ID_in_body,
+		"PutBucketAcl_missing_grantee_in_body":                                             PutBucketAcl_missing_grantee_in_body,
+		"PutBucketAcl_malformed_group_grantee_in_body":                                     PutBucketAcl_malformed_group_grantee_in_body,
+		"PutBucketAcl_invalid_group_uri_in_body":                                           PutBucketAcl_invalid_group_uri_in_body,
+		"PutBucketAcl_unsupported_group_in_body":                                           PutBucketAcl_unsupported_group_in_body,
 		"PutBucketAcl_success_access_denied":                                               PutBucketAcl_success_access_denied,
 		"PutBucketAcl_success_grants":                                                      PutBucketAcl_success_grants,
 		"PutBucketAcl_success_canned_acl":                                                  PutBucketAcl_success_canned_acl,
 		"PutBucketAcl_success_acp":                                                         PutBucketAcl_success_acp,
 		"PutBucketAcl_success_grant_headers_round_trip":                                    PutBucketAcl_success_grant_headers_round_trip,
+		"PutBucketAcl_success_group_grantee":                                               PutBucketAcl_success_group_grantee,
+		"PutBucketAcl_success_canned_acl_round_trip":                                       PutBucketAcl_success_canned_acl_round_trip,
+		"PutBucketAcl_success_all_users_full_control":                                      PutBucketAcl_success_all_users_full_control,
 		"PutBucketAcl_body_size_limit":                                                     PutBucketAcl_body_size_limit,
 		"GetBucketAcl_non_existing_bucket":                                                 GetBucketAcl_non_existing_bucket,
 		"GetBucketAcl_translation_canned_public_read":                                      GetBucketAcl_translation_canned_public_read,
