@@ -51,6 +51,7 @@ var (
 	region                                 string
 	allowAnyRegion                         bool
 	maxConnections, maxRequests            int
+	tlsBodyBufferSize                      int
 	adminMaxConnections, adminMaxRequests  int
 	corsAllowOrigin                        string
 	admCertFile, admKeyFile                string
@@ -422,6 +423,13 @@ func initFlags() []cli.Flag {
 			Value:       100000,
 			Destination: &maxRequests,
 			Aliases:     []string{"mr"},
+		},
+		&cli.IntFlag{
+			Name:        "tls-body-buffer-size",
+			Usage:       "size in bytes of the buffer an object download over TLS is copied through, which is the size of each backend read and TLS write; each download in progress over TLS holds one; plain HTTP does not use it",
+			EnvVars:     []string{"VGW_TLS_BODY_BUFFER_SIZE"},
+			Value:       utils.DefaultTLSBodyBufferSize,
+			Destination: &tlsBodyBufferSize,
 		},
 		&cli.StringFlag{
 			Name:        "cors-allow-origin",
@@ -1217,6 +1225,7 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		AdminPorts:                  admPorts,
 		MaxConnections:              maxConnections,
 		MaxRequests:                 maxRequests,
+		TLSBodyBufferSize:           tlsBodyBufferSize,
 		AdminMaxConnections:         adminMaxConnections,
 		AdminMaxRequests:            adminMaxRequests,
 		MultipartMaxParts:           mpMaxParts,

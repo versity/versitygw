@@ -273,13 +273,45 @@ func StreamResponseBody(ctx fiber.Ctx, rdr io.ReadCloser, bodysize int) {
 	ctx.RequestCtx().SetBodyStream(rdr, bodysize)
 }
 
-const tlsBodyBufSize = 256 * 1024
+// DefaultTLSBodyBufferSize is the default size in bytes of the buffer a
+// response body is copied through over TLS. Reads from a filesystem with an
+// empty page cache, and most of all from NFS, are faster in 1 MiB reads than
+// in smaller ones; larger buffers gained no more and used more memory.
+const DefaultTLSBodyBufferSize = 1024 * 1024
 
-var tlsBodyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, tlsBodyBufSize)
+// bodyBufPool holds the copy buffers of one size.
+type bodyBufPool struct {
+	size int
+	pool sync.Pool
+}
+
+func newBodyBufPool(size int) *bodyBufPool {
+	p := &bodyBufPool{size: size}
+	p.pool.New = func() any {
+		b := make([]byte, size)
 		return &b
-	},
+	}
+	return p
+}
+
+var tlsBodyBufs atomic.Pointer[bodyBufPool]
+
+func init() {
+	tlsBodyBufs.Store(newBodyBufPool(DefaultTLSBodyBufferSize))
+}
+
+// SetTLSBodyBufferSize sets the size in bytes of the buffer each response body
+// sent over TLS is copied through: the size of each read from the body and of
+// each write to the TLS connection. Each body being sent holds one buffer. A
+// size of zero or less restores DefaultTLSBodyBufferSize. A body already being
+// sent keeps the buffer it has.
+func SetTLSBodyBufferSize(size int) {
+	if size <= 0 {
+		size = DefaultTLSBodyBufferSize
+	}
+	if tlsBodyBufs.Load().size != size {
+		tlsBodyBufs.Store(newBodyBufPool(size))
+	}
 }
 
 // tlsBody is a response body sent over TLS. A TLS connection has no ReadFrom,
@@ -297,8 +329,9 @@ func (*tlsBody) SupportsBodyWriteTo() bool { return true }
 // WriteTo is a plain read/write loop because io.CopyBuffer would hand the copy
 // to w's ReadFrom, which is the write buffer's small copy again.
 func (b *tlsBody) WriteTo(w io.Writer) (int64, error) {
-	bufp := tlsBodyBufPool.Get().(*[]byte)
-	defer tlsBodyBufPool.Put(bufp)
+	bufs := tlsBodyBufs.Load()
+	bufp := bufs.pool.Get().(*[]byte)
+	defer bufs.pool.Put(bufp)
 
 	var written int64
 	for {
