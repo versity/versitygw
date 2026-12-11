@@ -72,6 +72,10 @@ setup() {
     return 1
   fi
 
+  if [ -n "$TIME_LOG_LEVEL" ]; then
+    set_time_log_level "$TIME_LOG_LEVEL"
+  fi
+  record_multiple_event_times "$TIME_LOG_TEST_IDX" "$TEST_ID" "$TIME_LOG_START_IDX" "$TIME_LOG_PHASE_IDX" "$TEST_ID startup" "$TIME_LOG_START_IDX"
   if ! setup_versitygw; then
     log 1 "error starting versitygw app: $response"
     return 1
@@ -81,6 +85,8 @@ setup() {
     log 1 "error setting up clients"
     return 1
   fi
+  record_multiple_event_times "$TIME_LOG_PHASE_IDX" "setup" "$TIME_LOG_END_IDX" "$TIME_LOG_PHASE_IDX" "main" "$TIME_LOG_START_IDX"
+  return 0
 }
 
 # bats teardown function

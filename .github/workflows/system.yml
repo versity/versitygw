@@ -110,7 +110,7 @@ jobs:
           USERNAME_TWO: OPQRSTU
           PASSWORD_TWO: 8901234
           TEST_FILE_FOLDER: /home/tester/test-files/versity-gwtest-files
-          REMOVE_TEST_FILE_FOLDER: true
+          REMOVE_TEST_FILE_FOLDER: false
           VERSIONING_DIR: /home/tester/test-files/versioning
           COMMAND_LOG: /home/tester/test-files/command.log
           TEST_LOG_FILE: /home/tester/test-files/test.log
@@ -126,6 +126,7 @@ jobs:
           WEBSITE_DOMAIN: localhost
           WEBSITE: :8071
           VERSITY_LOG_FILE: /home/tester/test-files/versity.log
+          FAST_TEARDOWN: true
         run: |
           cat > /home/tester/test-files/.env <<EOF
           IAM_TYPE=$IAM_TYPE
@@ -170,6 +171,7 @@ jobs:
           WEBSITE_DOMAIN=$WEBSITE_DOMAIN
           WEBSITE=$WEBSITE
           VERSITY_LOG_FILE=$VERSITY_LOG_FILE
+          FAST_TEARDOWN=$FAST_TEARDOWN
           EOF
           sudo chown tester:tester /home/tester/test-files/.env
           sudo chmod 600 /home/tester/test-files/.env
