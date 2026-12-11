@@ -191,8 +191,8 @@ var _ backend.Backend = &BackendMock{}
 //			ShutdownFunc: func()  {
 //				panic("mock out the Shutdown method")
 //			},
-//			StoresDotSegmentKeysFunc: func() bool {
-//				panic("mock out the StoresDotSegmentKeys method")
+//			StoresKeysVerbatimFunc: func() bool {
+//				panic("mock out the StoresKeysVerbatim method")
 //			},
 //			StringFunc: func() string {
 //				panic("mock out the String method")
@@ -381,8 +381,8 @@ type BackendMock struct {
 	// ShutdownFunc mocks the Shutdown method.
 	ShutdownFunc func()
 
-	// StoresDotSegmentKeysFunc mocks the StoresDotSegmentKeys method.
-	StoresDotSegmentKeysFunc func() bool
+	// StoresKeysVerbatimFunc mocks the StoresKeysVerbatim method.
+	StoresKeysVerbatimFunc func() bool
 
 	// StringFunc mocks the String method.
 	StringFunc func() string
@@ -838,8 +838,8 @@ type BackendMock struct {
 		// Shutdown holds details about calls to the Shutdown method.
 		Shutdown []struct {
 		}
-		// StoresDotSegmentKeys holds details about calls to the StoresDotSegmentKeys method.
-		StoresDotSegmentKeys []struct {
+		// StoresKeysVerbatim holds details about calls to the StoresKeysVerbatim method.
+		StoresKeysVerbatim []struct {
 		}
 		// String holds details about calls to the String method.
 		String []struct {
@@ -920,7 +920,7 @@ type BackendMock struct {
 	lockRestoreObject                 sync.RWMutex
 	lockSelectObjectContent           sync.RWMutex
 	lockShutdown                      sync.RWMutex
-	lockStoresDotSegmentKeys          sync.RWMutex
+	lockStoresKeysVerbatim            sync.RWMutex
 	lockString                        sync.RWMutex
 	lockUploadPart                    sync.RWMutex
 	lockUploadPartCopy                sync.RWMutex
@@ -3038,30 +3038,30 @@ func (mock *BackendMock) ShutdownCalls() []struct {
 	return calls
 }
 
-// StoresDotSegmentKeys calls StoresDotSegmentKeysFunc.
-func (mock *BackendMock) StoresDotSegmentKeys() bool {
-	if mock.StoresDotSegmentKeysFunc == nil {
-		panic("BackendMock.StoresDotSegmentKeysFunc: method is nil but Backend.StoresDotSegmentKeys was just called")
+// StoresKeysVerbatim calls StoresKeysVerbatimFunc.
+func (mock *BackendMock) StoresKeysVerbatim() bool {
+	if mock.StoresKeysVerbatimFunc == nil {
+		panic("BackendMock.StoresKeysVerbatimFunc: method is nil but Backend.StoresKeysVerbatim was just called")
 	}
 	callInfo := struct {
 	}{}
-	mock.lockStoresDotSegmentKeys.Lock()
-	mock.calls.StoresDotSegmentKeys = append(mock.calls.StoresDotSegmentKeys, callInfo)
-	mock.lockStoresDotSegmentKeys.Unlock()
-	return mock.StoresDotSegmentKeysFunc()
+	mock.lockStoresKeysVerbatim.Lock()
+	mock.calls.StoresKeysVerbatim = append(mock.calls.StoresKeysVerbatim, callInfo)
+	mock.lockStoresKeysVerbatim.Unlock()
+	return mock.StoresKeysVerbatimFunc()
 }
 
-// StoresDotSegmentKeysCalls gets all the calls that were made to StoresDotSegmentKeys.
+// StoresKeysVerbatimCalls gets all the calls that were made to StoresKeysVerbatim.
 // Check the length with:
 //
-//	len(mockedBackend.StoresDotSegmentKeysCalls())
-func (mock *BackendMock) StoresDotSegmentKeysCalls() []struct {
+//	len(mockedBackend.StoresKeysVerbatimCalls())
+func (mock *BackendMock) StoresKeysVerbatimCalls() []struct {
 } {
 	var calls []struct {
 	}
-	mock.lockStoresDotSegmentKeys.RLock()
-	calls = mock.calls.StoresDotSegmentKeys
-	mock.lockStoresDotSegmentKeys.RUnlock()
+	mock.lockStoresKeysVerbatim.RLock()
+	calls = mock.calls.StoresKeysVerbatim
+	mock.lockStoresKeysVerbatim.RUnlock()
 	return calls
 }
 

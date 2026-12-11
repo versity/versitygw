@@ -23,13 +23,14 @@ import (
 	"github.com/versity/versitygw/backend"
 )
 
-// dotKeyBackend stores "." and ".." segments as part of the key, as
-// object stores that don't map keys to files do.
-type dotKeyBackend struct {
+// verbatimKeyBackend stores every key as given, "." and ".." segments and
+// repeated slashes included, as object stores that don't map keys to files
+// do.
+type verbatimKeyBackend struct {
 	backend.BackendUnsupported
 }
 
-func (dotKeyBackend) StoresDotSegmentKeys() bool { return true }
+func (verbatimKeyBackend) StoresKeysVerbatim() bool { return true }
 
 // acceptsTarget runs a target through the checks PREPARE applies to
 // x-amz-rdma-target before authorizing it.
@@ -58,6 +59,11 @@ func TestValidTargetMatchesURIChecks(t *testing.T) {
 		{"/../obj", false},
 		{"/%2e%2e/obj", false},
 		{"/rc-bucket//", false},
+		{"/rc-bucket/dir/", true},
+		{"/rc-bucket//obj", false},
+		{"/rc-bucket/dir//obj", false},
+		{"/rc-bucket/dir%2F%2Fobj", false},
+		{"/rc-bucket/dir//", false},
 	}
 	for _, tt := range tests {
 		if got := acceptsTarget(tt.target, be); got != tt.want {
@@ -66,14 +72,19 @@ func TestValidTargetMatchesURIChecks(t *testing.T) {
 	}
 }
 
-func TestValidTargetFollowsBackendDotSegmentKeys(t *testing.T) {
-	// The URI check lets dot segments through to a backend that keeps
-	// them in the key; the target check does the same.
-	target := "/rc-bucket/../obj"
-	if acceptsTarget(target, backend.BackendUnsupported{}) {
-		t.Errorf("target %q accepted for a backend storing objects as files", target)
-	}
-	if !acceptsTarget(target, dotKeyBackend{}) {
-		t.Errorf("target %q rejected for a backend storing dot segment keys", target)
+func TestValidTargetFollowsBackendVerbatimKeys(t *testing.T) {
+	// The URI check lets dot segments and empty segments through to a
+	// backend that keeps them in the key; the target check does the same.
+	for _, target := range []string{
+		"/rc-bucket/../obj",
+		"/rc-bucket/dir//obj",
+		"/rc-bucket//obj",
+	} {
+		if acceptsTarget(target, backend.BackendUnsupported{}) {
+			t.Errorf("target %q accepted for a backend storing objects as files", target)
+		}
+		if !acceptsTarget(target, verbatimKeyBackend{}) {
+			t.Errorf("target %q rejected for a backend storing keys verbatim", target)
+		}
 	}
 }

@@ -110,8 +110,8 @@ func (s *S3Proxy) validate(ctx context.Context) error {
 	return nil
 }
 
-// StoresDotSegmentKeys reports true: the keys are passed on to the S3 service.
-func (s *S3Proxy) StoresDotSegmentKeys() bool {
+// StoresKeysVerbatim reports true: the keys are passed on to the S3 service.
+func (s *S3Proxy) StoresKeysVerbatim() bool {
 	return true
 }
 

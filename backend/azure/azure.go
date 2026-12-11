@@ -192,8 +192,8 @@ func (az *Azure) String() string {
 	return "Azure Blob Gateway"
 }
 
-// StoresDotSegmentKeys reports true: a blob name is a plain string.
-func (az *Azure) StoresDotSegmentKeys() bool {
+// StoresKeysVerbatim reports true: a blob name is a plain string.
+func (az *Azure) StoresKeysVerbatim() bool {
 	return true
 }
 

@@ -239,9 +239,11 @@ func TestPutObject(ts *TestState) {
 	}
 	ts.Run(PutObject_invalid_credentials)
 	ts.Run(PutObject_invalid_object_names)
-	// posix can't store keys holding dot segments, see PutObject_dot_segment_key
+	// posix can't store keys holding dot segments or empty segments, see
+	// PutObject_dot_segment_key and PutObject_empty_segment_key
 	if ts.conf.azureTests {
 		ts.Run(PutObject_dot_segment_object_names)
+		ts.Run(PutObject_empty_segment_object_names)
 	}
 	ts.Run(PutObject_object_acl_not_supported)
 	ts.Run(PutObject_long_metadata)
@@ -1212,7 +1214,6 @@ func TestPosix(ts *TestState) {
 	ts.Run(PutObject_overwrite_file_obj)
 	ts.Run(PutObject_overwrite_file_obj_with_nested_obj)
 	ts.Run(PutObject_dir_obj_with_data)
-	ts.Run(PutObject_with_slashes)
 	ts.Run(PutObject_windows_reserved_names)
 	ts.Run(CreateMultipartUpload_dir_obj)
 	ts.Run(PutObject_name_too_long)
@@ -1238,6 +1239,13 @@ func TestPosix(ts *TestState) {
 	ts.Run(DeleteObjects_dot_segment_key)
 	ts.Run(CopyObject_dot_segment_copy_source)
 	ts.Run(UploadPartCopy_dot_segment_copy_source)
+	ts.Run(PutObject_empty_segment_key)
+	ts.Run(GetObject_empty_segment_key)
+	ts.Run(DeleteObject_empty_segment_key)
+	ts.Run(PostObject_empty_segment_key)
+	ts.Run(DeleteObjects_empty_segment_key)
+	ts.Run(CopyObject_empty_segment_copy_source)
+	ts.Run(UploadPartCopy_empty_segment_copy_source)
 	if !ts.conf.windowsTests {
 		ts.Run(PutObject_race_with_delete)
 		ts.Run(PutObject_race_with_sibling_deletes)
@@ -1353,7 +1361,7 @@ func TestScoutfs(ts *TestState) {
 	ts.Run(PutObject_overwrite_file_obj)
 	ts.Run(PutObject_overwrite_file_obj_with_nested_obj)
 	ts.Run(PutObject_dir_obj_with_data)
-	ts.Run(PutObject_with_slashes)
+	ts.Run(PutObject_empty_segment_key)
 	ts.Run(PutObject_windows_reserved_names)
 	ts.Run(CreateMultipartUpload_dir_obj)
 	ts.Run(PutObject_name_too_long)
@@ -3481,6 +3489,7 @@ func GetIntTests() IntTests {
 		"PutObject_dir_object_overwrite_resets_attributes":                                 PutObject_dir_object_overwrite_resets_attributes,
 		"PutObject_invalid_object_names":                                                   PutObject_invalid_object_names,
 		"PutObject_dot_segment_object_names":                                               PutObject_dot_segment_object_names,
+		"PutObject_empty_segment_object_names":                                             PutObject_empty_segment_object_names,
 		"PutObject_object_acl_not_supported":                                               PutObject_object_acl_not_supported,
 		"PutObject_false_negative_object_names":                                            PutObject_false_negative_object_names,
 		"PutObject_racey_success":                                                          PutObject_racey_success,
@@ -4146,7 +4155,6 @@ func GetIntTests() IntTests {
 		"PutObject_overwrite_file_obj":                                                     PutObject_overwrite_file_obj,
 		"PutObject_overwrite_file_obj_with_nested_obj":                                     PutObject_overwrite_file_obj_with_nested_obj,
 		"PutObject_dir_obj_with_data":                                                      PutObject_dir_obj_with_data,
-		"PutObject_with_slashes":                                                           PutObject_with_slashes,
 		"PutObject_windows_reserved_names":                                                 PutObject_windows_reserved_names,
 		"PutObject_race_with_delete":                                                       PutObject_race_with_delete,
 		"PutObject_race_with_sibling_deletes":                                              PutObject_race_with_sibling_deletes,
@@ -4171,6 +4179,13 @@ func GetIntTests() IntTests {
 		"DeleteObjects_dot_segment_key":                                                    DeleteObjects_dot_segment_key,
 		"CopyObject_dot_segment_copy_source":                                               CopyObject_dot_segment_copy_source,
 		"UploadPartCopy_dot_segment_copy_source":                                           UploadPartCopy_dot_segment_copy_source,
+		"PutObject_empty_segment_key":                                                      PutObject_empty_segment_key,
+		"GetObject_empty_segment_key":                                                      GetObject_empty_segment_key,
+		"DeleteObject_empty_segment_key":                                                   DeleteObject_empty_segment_key,
+		"PostObject_empty_segment_key":                                                     PostObject_empty_segment_key,
+		"DeleteObjects_empty_segment_key":                                                  DeleteObjects_empty_segment_key,
+		"CopyObject_empty_segment_copy_source":                                             CopyObject_empty_segment_copy_source,
+		"UploadPartCopy_empty_segment_copy_source":                                         UploadPartCopy_empty_segment_copy_source,
 		"CreateMultipartUpload_dir_obj":                                                    CreateMultipartUpload_dir_obj,
 		"PutObject_sse_c_not_implemented":                                                  PutObject_sse_c_not_implemented,
 		"PutObject_unsupported_sse_not_implemented":                                        PutObject_unsupported_sse_not_implemented,
