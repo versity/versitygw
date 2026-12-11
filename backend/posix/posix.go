@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -115,6 +116,11 @@ type Posix struct {
 	// uploads there: it takes xattrs and can be linked (false: use a named
 	// temp file). Removed when the bucket is deleted.
 	otmpProbe sync.Map
+
+	// tmpSubdirs is PosixOpts.TmpSubdirs.
+	tmpSubdirs int
+	// tmpSubdirSeq picks temp subdirectories round-robin.
+	tmpSubdirSeq atomic.Uint64
 
 	// forceNoCopyFileRange is a flag to disable the use of io.Copy to
 	// reassemble multipart upload parts, which uses copy_file_range on
@@ -327,6 +333,10 @@ type PosixOpts struct {
 	// has no effect when O_TMPFILE is disabled or not supported, or outside
 	// Linux.
 	InheritDefaultACL bool
+	// TmpSubdirs creates named temp files in this many subdirectories of
+	// .sgwtmp, so concurrent creates do not contend for one directory lock.
+	// 0 disables it. No effect when O_TMPFILE is used.
+	TmpSubdirs int
 	// ForceNoCopyFileRange disables the use of io.Copy for multipart uploads parts
 	ForceNoCopyFileRange bool
 	// Fsync flushes each new object's data, metadata and directory entries
@@ -433,6 +443,11 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	rootdirAbs, err := filepath.Abs(rootdir)
 	if err != nil {
 		return nil, fmt.Errorf("get absolute path of %v: %w", rootdir, err)
+	}
+
+	if opts.TmpSubdirs < 0 || opts.TmpSubdirs > MaxTmpSubdirs {
+		return nil, fmt.Errorf("temp subdirs %d out of range [0, %d]",
+			opts.TmpSubdirs, MaxTmpSubdirs)
 	}
 
 	// A storer that keeps metadata on the object files (xattr) resolves
@@ -556,6 +571,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		forceNoTmpFile:       opts.ForceNoTmpFile,
 		inheritDefaultACL:    inheritDefaultACL,
 		fsync:                opts.Fsync,
+		tmpSubdirs:           opts.TmpSubdirs,
 		forceNoCopyFileRange: opts.ForceNoCopyFileRange,
 		objectLockMode:       objectLockMode,
 		enableODirect:        opts.EnableODirect,
@@ -1198,6 +1214,20 @@ func (p *Posix) removePartialBucket(bucket string) {
 			debuglogger.Logf("failed to remove partially created bucket version directory (%q): %v", bucket, err)
 		}
 	}
+}
+
+// MaxTmpSubdirs is the upper bound of PosixOpts.TmpSubdirs.
+const MaxTmpSubdirs = 256
+
+// tmpSubdir returns the subdirectory of .sgwtmp dir for the next temp file.
+// Subdirectories are only removed with their bucket, so a create never races
+// the removal of an empty one.
+func (p *Posix) tmpSubdir(dir string) string {
+	if p.tmpSubdirs <= 1 {
+		return dir
+	}
+	n := p.tmpSubdirSeq.Add(1) % uint64(p.tmpSubdirs)
+	return filepath.Join(dir, strconv.FormatUint(n, 10))
 }
 
 // mkdirAll is backend.MkdirAll with this backend's directory permissions and
