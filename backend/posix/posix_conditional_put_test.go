@@ -86,7 +86,7 @@ func TestObjectPublishLockHonorsContextWhileWaiting(t *testing.T) {
 	bucket := "testbucket"
 	createTestBucket(t, p, bucket)
 
-	slot := objLockSlot(sha256.Sum256([]byte(bucket)), objLockShard("cancel-wait"))
+	slot := objLockSlot(sha256.Sum256([]byte(bucket)), p.objLockShard(bucket, "cancel-wait"))
 	<-p.objLockSlots[slot]
 	defer func() { p.objLockSlots[slot] <- struct{}{} }()
 	if _, err := os.Stat(p.ObjectPath(bucket, objLockDir)); !errors.Is(err, fs.ErrNotExist) {
