@@ -271,6 +271,8 @@ list_users_direct() {
 
 list_users_direct_v2() {
   log 6 "list_users_direct"
+  local users users_list line
+
   # AWS_ENDPOINT_URL of s3.amazonaws.com doesn't work here
   if ! users=$(send_command aws --profile="$AWS_PROFILE" --endpoint-url=https://iam.amazonaws.com iam list-users 2>&1); then
     log 2 "error listing users via direct s3 call: $users"
@@ -280,9 +282,11 @@ list_users_direct_v2() {
     log 2 "error parsing users array: $users_list"
     return 1
   fi
-  while IFS= read -r line; do
-    printf '%s\n' "$line"
-  done <<< "$users_list"
+  if [ -n "$users_list" ]; then
+    while IFS= read -r line; do
+      printf '%s\n' "$line"
+    done <<< "$users_list"
+  fi
   return 0
 }
 
