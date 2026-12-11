@@ -53,6 +53,8 @@ jobs:
             "--set iam.enabled=true --set gateway.listBucketsScope=accessible"
             # requests signed for any region
             "--set gateway.allowAnyRegion=true"
+            # TLS with a smaller buffer for object downloads
+            "--set tls.enabled=true --set certificate.secretName=versitygw-tls --set tls.bodyBufferSize=262144"
           )
 
           for scenario in "${scenarios[@]}"; do

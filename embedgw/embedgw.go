@@ -49,6 +49,29 @@ import (
 
 const awsDefaultRegion = "us-east-1"
 
+// A TLS body buffer size outside these bounds is accepted with a warning.
+const (
+	tlsBodyBufferSizeLow  = 4 * 1024
+	tlsBodyBufferSizeHigh = 64 * 1024 * 1024
+)
+
+// tlsBodyBufferSizeWarning returns the warning to log for a TLS body buffer
+// size that works but is likely a mistake, such as a size given in the wrong
+// unit, or "" for none. Zero or less selects the default, so it never warns.
+func tlsBodyBufferSizeWarning(size int) string {
+	switch {
+	case size <= 0:
+		return ""
+	case size < tlsBodyBufferSizeLow:
+		return fmt.Sprintf("tls-body-buffer-size (%d) is below %d bytes, which slows object downloads over TLS",
+			size, tlsBodyBufferSizeLow)
+	case size > tlsBodyBufferSizeHigh:
+		return fmt.Sprintf("tls-body-buffer-size (%d) is above %d bytes, and each object download in progress over TLS holds a buffer of that size",
+			size, tlsBodyBufferSizeHigh)
+	}
+	return ""
+}
+
 // Config holds all configuration options for running the VersityGW gateway.
 type Config struct {
 	// RootUserAccess is the access key ID for the root account. The root
@@ -97,6 +120,13 @@ type Config struct {
 	// MaxRequests is the maximum number of concurrent in-flight S3 requests.
 	// Should not exceed MaxConnections; if it does, a warning is logged.
 	MaxRequests int
+	// TLSBodyBufferSize is the size in bytes of the buffer an object body
+	// sent over TLS is copied through: the size of each read from the backend
+	// and of each write to the TLS connection. Each download in progress over
+	// TLS holds one buffer. Plain HTTP does not use it. Zero or less selects
+	// utils.DefaultTLSBodyBufferSize. Any positive size is accepted; one below
+	// 4 KiB or above 64 MiB logs a warning.
+	TLSBodyBufferSize int
 
 	// IngressBandwidthLimit caps the aggregate bytes per second the S3 API
 	// server reads from all client connections on this gateway instance.
@@ -757,6 +787,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	if cfg.MultipartMaxParts < 1 {
 		return fmt.Errorf("mp-max-parts must be positive")
 	}
+	if warning := tlsBodyBufferSizeWarning(cfg.TLSBodyBufferSize); warning != "" {
+		log.Printf("WARNING: %s", warning)
+	}
 	listBucketsScope, err := auth.ParseListBucketsScope(cfg.ListBucketsScope)
 	if err != nil {
 		return err
@@ -858,6 +891,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 
 	utils.SetBucketNameValidationStrict(!cfg.DisableStrictBucketNames)
+	utils.SetTLSBodyBufferSize(cfg.TLSBodyBufferSize)
 
 	var parsedSocketPerm os.FileMode
 	if cfg.SocketPerm != "" {

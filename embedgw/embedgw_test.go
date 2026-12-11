@@ -218,6 +218,35 @@ func TestAppendPathPrefix(t *testing.T) {
 	}
 }
 
+func TestTLSBodyBufferSizeWarning(t *testing.T) {
+	tests := []struct {
+		size int
+		want string
+	}{
+		{size: -1},
+		{size: 0},
+		{size: 1, want: "is below 4096 bytes"},
+		{size: 4095, want: "is below 4096 bytes"},
+		{size: 4096},
+		{size: 1024 * 1024},
+		{size: 64 * 1024 * 1024},
+		{size: 64*1024*1024 + 1, want: "is above 67108864 bytes"},
+	}
+
+	for _, tt := range tests {
+		got := tlsBodyBufferSizeWarning(tt.size)
+		if tt.want == "" {
+			if got != "" {
+				t.Errorf("size %d: unexpected warning %q", tt.size, got)
+			}
+			continue
+		}
+		if !strings.Contains(got, tt.want) {
+			t.Errorf("size %d: warning = %q, want substring %q", tt.size, got, tt.want)
+		}
+	}
+}
+
 func TestRunVersityGWValidatesAdminPathPrefix(t *testing.T) {
 	tests := []struct {
 		name    string
