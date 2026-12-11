@@ -31,7 +31,12 @@ type Backend interface {
 	fmt.Stringer
 	Shutdown()
 	NormalizeObjectKey(bucket, object string) string
-	StoresDotSegmentKeys() bool
+	// StoresKeysVerbatim reports whether an object key is stored as given.
+	// A backend storing objects at the path of their key resolves its "."
+	// and ".." segments, and the empty segments of repeated or leading
+	// slashes, so such a key would name another object or a path outside
+	// the bucket, and the gateway rejects it.
+	StoresKeysVerbatim() bool
 	ValidateUploadID(uploadID string) error
 
 	// bucket operations
@@ -121,7 +126,7 @@ func (BackendUnsupported) String() string {
 func (BackendUnsupported) NormalizeObjectKey(_, object string) string {
 	return object
 }
-func (BackendUnsupported) StoresDotSegmentKeys() bool {
+func (BackendUnsupported) StoresKeysVerbatim() bool {
 	return false
 }
 func (BackendUnsupported) ValidateUploadID(string) error {

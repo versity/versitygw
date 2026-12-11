@@ -86,6 +86,14 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
+	emptySegmentKeyBody, err := xml.Marshal(s3response.DeleteObjects{
+		Objects: []types.ObjectIdentifier{
+			{Key: utils.GetStringPtr("a/b")},
+			{Key: utils.GetStringPtr("a//b")},
+		},
+	})
+	assert.NoError(t, err)
+
 	missingKeyBody, err := xml.Marshal(s3response.DeleteObjects{
 		Objects: []types.ObjectIdentifier{
 			{Key: utils.GetStringPtr("obj")},
@@ -396,7 +404,30 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 			},
 			configureMock: func(be *BackendMock) {
 				// a backend storing objects as files
-				be.StoresDotSegmentKeysFunc = func() bool { return false }
+				be.StoresKeysVerbatimFunc = func() bool { return false }
+				be.DeleteObjectsFunc = func(contextMoqParam context.Context, deleteObjectsInput *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
+					t.Error("backend DeleteObjects called for a request with an invalid key")
+					return s3response.DeleteResult{}, nil
+				}
+			},
+		},
+		{
+			name: "object key with repeated slashes",
+			input: testInput{
+				locals: defaultLocals,
+				body:   emptySegmentKeyBody,
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetAPIError(s3err.ErrBadRequest),
+			},
+			configureMock: func(be *BackendMock) {
+				// a backend storing objects as files
+				be.StoresKeysVerbatimFunc = func() bool { return false }
 				be.DeleteObjectsFunc = func(contextMoqParam context.Context, deleteObjectsInput *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
 					t.Error("backend DeleteObjects called for a request with an invalid key")
 					return s3response.DeleteResult{}, nil

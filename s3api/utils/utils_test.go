@@ -1706,7 +1706,7 @@ func TestValidateCopySource(t *testing.T) {
 	tests := []struct {
 		name       string
 		copysource string
-		dotKeys    bool // the backend stores dot segment keys
+		verbatim   bool // the backend stores keys verbatim
 		err        error
 	}{
 		// invalid encoding
@@ -1739,6 +1739,9 @@ func TestValidateCopySource(t *testing.T) {
 		{"invalid object name 6", "bucket/foo/../bar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "foo/../bar")},
 		{"invalid object name 7", "bucket/", true, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "")},
 		{"invalid object name 8", "bucket/safe%3FversionId%3D..%2f..%2fsecret.txt", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "safe?versionId=../../secret.txt")},
+		{"invalid object name 9", "bucket/foo//bar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "foo//bar")},
+		{"invalid object name 10", "bucket//foo", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "/foo")},
+		{"invalid object name 11", "bucket/foo%2F%2Fbar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "foo//bar")},
 		// invalid query
 		{"empty versionId", "bucket/object?versionId=", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, "")},
 		{"invalid copy source URI 1", "bucket/object?foo=bar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?foo=bar")},
@@ -1754,12 +1757,15 @@ func TestValidateCopySource(t *testing.T) {
 		{"no error 7", "bucket/.?versionId=smth", true, nil},
 		{"no error 8", "bucket/object%3FversionId%3D", false, nil},
 		{"no error 9", "/bucket/object?versionId=null", false, nil},
+		{"no error 10", "bucket/foo//bar", true, nil},
+		{"no error 11", "bucket//foo", true, nil},
+		{"no error 12", "bucket/dir/", false, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var be backend.Backend = backend.New()
-			if tt.dotKeys {
-				be = dotSegmentBackend{}
+			if tt.verbatim {
+				be = verbatimKeyBackend{}
 			}
 			err := ValidateCopySource(tt.copysource, be)
 			assert.Equal(t, tt.err, err)

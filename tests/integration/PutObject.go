@@ -1815,6 +1815,78 @@ func PutObject_dot_segment_object_names(s *S3Conf) error {
 	})
 }
 
+func PutObject_empty_segment_object_names(s *S3Conf) error {
+	testName := "PutObject_empty_segment_object_names"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// S3 takes the empty segments of repeated and leading slashes as
+		// part of the key, so each of these is an object of its own
+		objs := []string{
+			"foo/bar",
+			"foo//bar",
+			"foo//////bar",
+			"/foo/bar",
+			"////////foo/bar",
+			"/foo//bar",
+			"foo/bar//",
+			"foo/",
+			"foo//",
+		}
+		sort.Strings(objs)
+
+		for _, obj := range objs {
+			_, err := putObjectWithData(0, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+				Body:   strings.NewReader(obj),
+			}, s3client)
+			if err != nil {
+				return fmt.Errorf("put %v: %w", obj, err)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(res.Contents) != len(objs) {
+			return fmt.Errorf("expected %v objects, instead got %v", len(objs), len(res.Contents))
+		}
+		for i, obj := range res.Contents {
+			if *obj.Key != objs[i] {
+				return fmt.Errorf("expected the %vth object name to be %s, instead got %s", i+1, objs[i], *obj.Key)
+			}
+		}
+
+		for _, obj := range objs {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			})
+			if err != nil {
+				cancel()
+				return fmt.Errorf("get %v: %w", obj, err)
+			}
+			body, err := io.ReadAll(out.Body)
+			out.Body.Close()
+			cancel()
+			if err != nil {
+				return err
+			}
+			if string(body) != obj {
+				return fmt.Errorf("expected the body of %v to be %q, instead got %q", obj, obj, body)
+			}
+		}
+
+		return nil
+	})
+}
+
 func PutObject_object_acl_not_supported(s *S3Conf) error {
 	testName := "PutObject_object_acl_not_supported"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
