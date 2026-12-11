@@ -32,6 +32,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/internal/novaluesclient"
 	"github.com/versity/versitygw/s3err"
@@ -104,7 +105,14 @@ func New(ctx context.Context, access, secret, endpoint, region, metaBucket strin
 }
 
 func (s *S3Proxy) validate(ctx context.Context) error {
-	if s.metaBucket != "" && !s.bucketExists(ctx, s.metaBucket) {
+	if s.metaBucket == "" {
+		return nil
+	}
+	exists, err := s.bucketExists(ctx, s.metaBucket)
+	if err != nil {
+		return fmt.Errorf("check the provided meta bucket: %w", err)
+	}
+	if !exists {
 		return fmt.Errorf("the provided meta bucket doesn't exist")
 	}
 	return nil
@@ -216,16 +224,83 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 
 	if s.metaBucket != "" {
 		data, err := s.getMetaBucketObjData(ctx, *input.Bucket, metaPrefixAcl, true)
-		if err == nil {
-			acl, err := auth.ParseACL(data)
-			if err != nil {
-				return err
+		hasAcl := err == nil
+		if !hasAcl && !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			// only a missing acl means the name may be free, any other
+			// error leaves it unknown
+			return handleError(err)
+		}
+
+		// When the upstream bucket exists, the name is taken, with or
+		// without an acl: a bucket without one (created directly on the
+		// upstream, or whose acl was removed by the race below) is root
+		// owned. Otherwise any meta objects outlived the bucket (the
+		// cleanup after DeleteBucket was missed, or the bucket was
+		// deleted upstream): remove them so the name can be reused.
+		//
+		// With several gateways sharing the meta bucket this is racy:
+		// nothing ties the HeadBucket 404 to the deletes that follow,
+		// so another gateway can create the same name in between, and
+		// this cleanup (or the one in DeleteBucket) removes the new
+		// bucket's acl. A live bucket without an acl is treated as
+		// root owned, so these acl deletes fail closed: its creator
+		// loses access rather than someone else gaining it. A config
+		// write authorized against the old acl that lands after the
+		// name is recreated is not covered by this. Closing the
+		// window fully needs a lock shared by the gateways.
+		exists, err := s.bucketExists(ctx, *input.Bucket)
+		// a bucket the backend's upstream account can use
+		reachable := exists
+		if err != nil {
+			// HEAD errors have no body. A 403 (the bucket is
+			// owned by another upstream account) or a 301 (it is
+			// in another region) means the bucket exists. Any
+			// other error (throttling, 5xx, transport) leaves it
+			// unknown: it is an upstream fault, so it is not
+			// passed through with a code derived from the status.
+			var re *awshttp.ResponseError
+			if !errors.As(err, &re) {
+				debuglogger.Logf("create bucket %q: head bucket: %v", *input.Bucket, err)
+				return s3err.GetAPIError(s3err.ErrInternalError)
+			}
+			switch re.HTTPStatusCode() {
+			case http.StatusForbidden, http.StatusMovedPermanently:
+				exists = true
+			case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+				debuglogger.Logf("create bucket %q: head bucket status %d: %v", *input.Bucket, re.HTTPStatusCode(), err)
+				return s3err.GetAPIError(s3err.ErrServiceUnavailable)
+			default:
+				debuglogger.Logf("create bucket %q: head bucket status %d: %v", *input.Bucket, re.HTTPStatusCode(), err)
+				return s3err.GetAPIError(s3err.ErrInternalError)
+			}
+		}
+		if exists {
+			var owner string
+			if hasAcl {
+				existing, err := auth.ParseACL(data)
+				if err != nil {
+					return err
+				}
+				owner = existing.Owner
+			}
+			// root owns an existing bucket without an acl only when
+			// its upstream account can use it: a 403 or 301 is a
+			// bucket of another upstream account or region
+			if owner == "" && (hasAcl || reachable) {
+				owner, _ = ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string)
 			}
 
-			if acl.Owner == acct.Access {
+			if owner != "" && owner == acct.Access {
 				return s3err.GetBucketErr(s3err.ErrBucketAlreadyOwnedByYou, *input.Bucket)
 			}
 			return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, *input.Bucket)
+		}
+
+		if hasAcl {
+			err = s.deleteBucketMeta(ctx, *input.Bucket)
+			if err != nil {
+				return handleError(err)
+			}
 		}
 	}
 
@@ -253,9 +328,15 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 		return handleError(err)
 	}
 
-	// Store bucket default acl
 	if s.metaBucket != "" {
-		err = s.putMetaBucketObj(ctx, *input.Bucket, acl, metaPrefixAcl)
+		// a policy, cors or website object can exist without an acl
+		// beside it (a partly failed cleanup, or a write racing a delete):
+		// clear them so the new bucket doesn't inherit them
+		err = s.deleteMetaObjs(ctx, *input.Bucket, metaPrefixPolicy, metaPrefixCors, metaPrefixWebsite)
+		if err == nil {
+			// Store bucket default acl
+			err = s.putMetaBucketObj(ctx, *input.Bucket, acl, metaPrefixAcl)
+		}
 		if err != nil {
 			// attempt to cleanup
 			_ = s.DeleteBucket(ctx, *input.Bucket)
@@ -273,7 +354,20 @@ func (s *S3Proxy) DeleteBucket(ctx context.Context, bucket string) error {
 	_, err := s.client.DeleteBucket(ctx, &s3.DeleteBucketInput{
 		Bucket: &bucket,
 	})
-	return handleError(err)
+	if err != nil {
+		return handleError(err)
+	}
+	// only after the upstream delete succeeded, so a failed delete
+	// (e.g. BucketNotEmpty) keeps the bucket's acl and configuration.
+	// The bucket is gone at this point, so a cleanup failure is only
+	// logged: returning it would tell the client the bucket still exists.
+	// The acl is deleted last, so whatever is left behind is removed by
+	// the next CreateBucket for the name.
+	err = s.deleteBucketMeta(ctx, bucket)
+	if err != nil {
+		debuglogger.Logf("delete bucket %q meta objects: %v", bucket, err)
+	}
+	return nil
 }
 
 func (s *S3Proxy) PutBucketOwnershipControls(ctx context.Context, bucket string, ownership types.ObjectOwnership) error {
@@ -1903,11 +1997,50 @@ func (s *S3Proxy) ListBucketsAndOwners(ctx context.Context) ([]s3response.Bucket
 	return buckets, nil
 }
 
-func (s *S3Proxy) bucketExists(ctx context.Context, bucket string) bool {
+// bucketExists reports whether the upstream bucket exists: HeadBucket
+// succeeding means it does, a 404 means it doesn't, and any other error is
+// returned.
+func (s *S3Proxy) bucketExists(ctx context.Context, bucket string) (bool, error) {
 	_, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: &bucket,
 	})
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	var re *awshttp.ResponseError
+	if errors.As(err, &re) && re.HTTPStatusCode() == http.StatusNotFound {
+		return false, nil
+	}
+	return false, err
+}
+
+// deleteBucketMeta removes all of the bucket's objects from the meta bucket,
+// ignoring the ones that don't exist. The acl goes last: CreateBucket only
+// looks for stale objects when the acl exists, so after a partial failure
+// the remaining objects are still found and removed.
+func (s *S3Proxy) deleteBucketMeta(ctx context.Context, bucket string) error {
+	return s.deleteMetaObjs(ctx, bucket, metaPrefixPolicy, metaPrefixCors, metaPrefixWebsite, metaPrefixAcl)
+}
+
+// deleteMetaObjs deletes the bucket's meta objects with the given prefixes,
+// in order, ignoring the ones that don't exist
+func (s *S3Proxy) deleteMetaObjs(ctx context.Context, bucket string, prefixes ...metaPrefix) error {
+	if s.metaBucket == "" {
+		return nil
+	}
+
+	for _, prefix := range prefixes {
+		key := getMetaKey(bucket, prefix)
+		_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: &s.metaBucket,
+			Key:    &key,
+		})
+		if err != nil && !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (s *S3Proxy) putMetaBucketObj(ctx context.Context, bucket string, data []byte, prefix metaPrefix) error {
