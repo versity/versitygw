@@ -118,7 +118,7 @@ func (b *plainBody) Close() error {
 }
 
 func TestStreamResponseBodyOverTLSWritesLargeChunks(t *testing.T) {
-	const size = 3*tlsBodyBufSize + 17
+	const size = 3*DefaultTLSBodyBufferSize + 17
 	f, data := streamBodyFile(t, size)
 
 	body, out, _ := streamBody(t, true, f, size)
@@ -131,9 +131,36 @@ func TestStreamResponseBodyOverTLSWritesLargeChunks(t *testing.T) {
 	}
 }
 
+func TestSetTLSBodyBufferSize(t *testing.T) {
+	t.Cleanup(func() { SetTLSBodyBufferSize(0) })
+
+	for _, size := range []int{2 * fiber.DefaultWriteBufferSize, 2 * DefaultTLSBodyBufferSize} {
+		SetTLSBodyBufferSize(size)
+		f, data := streamBodyFile(t, 3*size+17)
+
+		body, out, _ := streamBody(t, true, f, len(data))
+		if !bytes.Equal(body, data) {
+			t.Fatalf("buffer size %d: body differs: got %d bytes, want %d", size, len(body), len(data))
+		}
+		if out.largest != size {
+			t.Fatalf("buffer size %d: largest write to the connection was %d bytes, want %d",
+				size, out.largest, size)
+		}
+	}
+
+	for _, size := range []int{0, -1} {
+		SetTLSBodyBufferSize(12345)
+		SetTLSBodyBufferSize(size)
+		if got := tlsBodyBufs.Load().size; got != DefaultTLSBodyBufferSize {
+			t.Fatalf("SetTLSBodyBufferSize(%d) set a %d byte buffer, want the default %d",
+				size, got, DefaultTLSBodyBufferSize)
+		}
+	}
+}
+
 func TestStreamResponseBodyOverTLSStopsAtFileSize(t *testing.T) {
 	// the file grew after its size was measured
-	const size = tlsBodyBufSize + 5
+	const size = DefaultTLSBodyBufferSize + 5
 	f, data := streamBodyFile(t, size+100)
 
 	body, _, _ := streamBody(t, true, f, size)
@@ -164,7 +191,7 @@ func TestStreamResponseBodyWrapsOnlyOverTLS(t *testing.T) {
 }
 
 func TestStreamResponseBodyOverTLSUnknownSize(t *testing.T) {
-	data := make([]byte, 3*tlsBodyBufSize+17)
+	data := make([]byte, 3*DefaultTLSBodyBufferSize+17)
 	if _, err := rand.Read(data); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +229,7 @@ func TestStreamResponseBodyOverTLSRejectsLongStream(t *testing.T) {
 
 func TestStreamResponseBodyOverTLSUnknownSizeHidesWriteTo(t *testing.T) {
 	// fasthttp does not call a body's own WriteTo when the size is unknown
-	f, data := streamBodyFile(t, 3*tlsBodyBufSize+17)
+	f, data := streamBodyFile(t, 3*DefaultTLSBodyBufferSize+17)
 
 	body, out, _ := streamBody(t, true, f, -1)
 	if out.largest <= fiber.DefaultWriteBufferSize {

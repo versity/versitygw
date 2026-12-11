@@ -97,6 +97,12 @@ type Config struct {
 	// MaxRequests is the maximum number of concurrent in-flight S3 requests.
 	// Should not exceed MaxConnections; if it does, a warning is logged.
 	MaxRequests int
+	// TLSBodyBufferSize is the size in bytes of the buffer an object body
+	// sent over TLS is copied through: the size of each read from the backend
+	// and of each write to the TLS connection. Each download in progress over
+	// TLS holds one buffer. Plain HTTP does not use it. 0 selects
+	// utils.DefaultTLSBodyBufferSize.
+	TLSBodyBufferSize int
 
 	// IngressBandwidthLimit caps the aggregate bytes per second the S3 API
 	// server reads from all client connections on this gateway instance.
@@ -757,6 +763,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	if cfg.MultipartMaxParts < 1 {
 		return fmt.Errorf("mp-max-parts must be positive")
 	}
+	if cfg.TLSBodyBufferSize < 0 {
+		return fmt.Errorf("tls-body-buffer-size must not be negative")
+	}
 	listBucketsScope, err := auth.ParseListBucketsScope(cfg.ListBucketsScope)
 	if err != nil {
 		return err
@@ -858,6 +867,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 
 	utils.SetBucketNameValidationStrict(!cfg.DisableStrictBucketNames)
+	utils.SetTLSBodyBufferSize(cfg.TLSBodyBufferSize)
 
 	var parsedSocketPerm os.FileMode
 	if cfg.SocketPerm != "" {
