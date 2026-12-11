@@ -4908,6 +4908,101 @@ func Versioning_DeleteObjects_delete_deleteMarkers(s *S3Conf) error {
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
 
+func Versioning_DeleteObject_already_deleted_version(s *S3Conf) error {
+	testName := "Versioning_DeleteObject_already_deleted_version"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachKey([]string{"my-obj", "my-dir/"}, func(obj string) error {
+			versionIds, err := createDeletedVersions(s3client, bucket, obj, "other-"+obj)
+			if err != nil {
+				return err
+			}
+			before, err := listAllObjVersions(s3client, bucket)
+			if err != nil {
+				return err
+			}
+
+			for _, versionId := range versionIds {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				out, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    &bucket,
+					Key:       &obj,
+					VersionId: &versionId,
+				})
+				cancel()
+				if err != nil {
+					return fmt.Errorf("delete version %v: %w", versionId, err)
+				}
+				if getString(out.VersionId) != versionId {
+					return fmt.Errorf("expected the versionId to be %v, instead got %v",
+						versionId, getString(out.VersionId))
+				}
+				if out.DeleteMarker != nil {
+					return fmt.Errorf("expected no DeleteMarker for version %v", versionId)
+				}
+			}
+
+			return checkObjVersionsUnchanged(s3client, bucket, before)
+		})
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
+func Versioning_DeleteObjects_already_deleted_version(s *S3Conf) error {
+	testName := "Versioning_DeleteObjects_already_deleted_version"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachKey([]string{"my-obj", "my-dir/"}, func(obj string) error {
+			versionIds, err := createDeletedVersions(s3client, bucket, obj, "other-"+obj)
+			if err != nil {
+				return err
+			}
+			before, err := listAllObjVersions(s3client, bucket)
+			if err != nil {
+				return err
+			}
+
+			objects := []types.ObjectIdentifier{}
+			expected := []types.DeletedObject{}
+			for _, versionId := range versionIds {
+				objects = append(objects, types.ObjectIdentifier{
+					Key:       &obj,
+					VersionId: &versionId,
+				})
+				expected = append(expected, types.DeletedObject{
+					Key:       &obj,
+					VersionId: &versionId,
+				})
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				Bucket: &bucket,
+				Delete: &types.Delete{
+					Objects: objects,
+				},
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			if len(out.Errors) != 0 {
+				return fmt.Errorf("expected no errors, instead got %v for version %v",
+					getString(out.Errors[0].Code), getString(out.Errors[0].VersionId))
+			}
+			if !compareDelObjects(expected, out.Deleted) {
+				return fmt.Errorf("expected the deleted objects to be %v, instead got %v",
+					expected, out.Deleted)
+			}
+			for _, deleted := range out.Deleted {
+				if deleted.DeleteMarker != nil || deleted.DeleteMarkerVersionId != nil {
+					return fmt.Errorf("expected no delete marker for version %v",
+						getString(deleted.VersionId))
+				}
+			}
+
+			return checkObjVersionsUnchanged(s3client, bucket, before)
+		})
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
 func Versioning_DeleteObjects_never_versioned_bucket(s *S3Conf) error {
 	testName := "Versioning_DeleteObjects_never_versioned_bucket"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

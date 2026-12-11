@@ -2407,6 +2407,8 @@ func TestVersioning(ts *TestState) {
 	if !ts.conf.windowsTests {
 		ts.Run(Versioning_DeleteObject_delete_a_delete_marker)
 		ts.Run(Versioning_DeleteObject_dir_object_with_children)
+		ts.Run(Versioning_DeleteObject_already_deleted_version)
+		ts.Run(Versioning_DeleteObjects_already_deleted_version)
 	}
 	ts.Run(Versioning_Delete_null_versionId_object)
 	ts.Run(Versioning_DeleteObject_nested_dir_object)
@@ -4356,6 +4358,8 @@ func GetIntTests() IntTests {
 		"Versioning_DeleteObject_conditional_delete_marker":                                Versioning_DeleteObject_conditional_delete_marker,
 		"Versioning_DeleteObjects_success":                                                 Versioning_DeleteObjects_success,
 		"Versioning_DeleteObjects_delete_deleteMarkers":                                    Versioning_DeleteObjects_delete_deleteMarkers,
+		"Versioning_DeleteObject_already_deleted_version":                                  Versioning_DeleteObject_already_deleted_version,
+		"Versioning_DeleteObjects_already_deleted_version":                                 Versioning_DeleteObjects_already_deleted_version,
 		"Versioning_DeleteObjects_never_versioned_bucket":                                  Versioning_DeleteObjects_never_versioned_bucket,
 		"Versioning_DeleteObjects_conditional":                                             Versioning_DeleteObjects_conditional,
 		"ListObjectVersions_non_existing_bucket":                                           ListObjectVersions_non_existing_bucket,

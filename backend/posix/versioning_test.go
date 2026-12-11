@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/versity/versitygw/backend/meta"
@@ -178,6 +179,73 @@ func TestVersioningDeleteMarkerStaleSidecarClearedOnSameKeyReupload(t *testing.T
 	assert.Equal(t, "two", string(body))
 }
 
+// TestDeleteObjectVersionAlreadyDeleted verifies that deleting a version of
+// an existing object that was already deleted succeeds and echoes the
+// versionId, as AWS does, instead of returning InvalidArgument.
+func TestDeleteObjectVersionAlreadyDeleted(t *testing.T) {
+	// New() changes the working directory
+	t.Chdir(t.TempDir())
+
+	for name, mkMeta := range metaModes(t) {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
+				storer, opts := mkMeta(t)
+				opts.VersioningDir = t.TempDir()
+				return storer, opts
+			})
+
+			ctx := context.Background()
+			bucket, key := "bucket", "object"
+			createTestBucket(t, p, bucket)
+			if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
+				t.Fatalf("put bucket versioning: %v", err)
+			}
+
+			put := func(body string) string {
+				t.Helper()
+				out, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          strings.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				if err != nil {
+					t.Fatalf("put object %q: %v", body, err)
+				}
+				return out.VersionID
+			}
+
+			v1 := put("one")
+			put("two")
+
+			for i := range 2 {
+				out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    &bucket,
+					Key:       &key,
+					VersionId: &v1,
+				})
+				if err != nil {
+					t.Fatalf("delete #%d: %v", i+1, err)
+				}
+				assert.Equal(t, v1, aws.ToString(out.VersionId), "delete #%d", i+1)
+				assert.False(t, aws.ToBool(out.DeleteMarker), "delete #%d", i+1)
+			}
+
+			// the latest version is untouched
+			out, err := p.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+			if err != nil {
+				t.Fatalf("get object: %v", err)
+			}
+			defer out.Body.Close()
+			body, err := io.ReadAll(out.Body)
+			if err != nil {
+				t.Fatalf("read object body: %v", err)
+			}
+			assert.Equal(t, "two", string(body))
+		})
+	}
+}
+
 // TestLiveObjVersionIdObjectRemoved verifies that a version id lookup for an
 // object removed after the caller's stat reports NoSuchKey, not an internal
 // error: the object is missing, its parent directory is missing, or its
@@ -277,6 +345,29 @@ func TestVersionDirNotDir(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"delete non-current object version", "obj"},
+		{"delete non-current directory object version", "dir/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _ := setup(t, tc.key)
+
+			// the version directory is still on disk, so the version is
+			// not known to be gone
+			_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket:    aws.String("bucket"),
+				Key:       aws.String(tc.key),
+				VersionId: aws.String(ulid.Make().String()),
+			})
+			assert.ErrorIs(t, err, syscall.ENOTDIR)
+			_, err = os.Stat(p.ObjectPath("bucket", tc.key))
+			assert.NoError(t, err)
+		})
+	}
+
 	t.Run("newest object version id", func(t *testing.T) {
 		_, versionPath, _ := setup(t, "obj")
 
@@ -300,7 +391,7 @@ func TestVersionDirNotDir(t *testing.T) {
 			{"stale, still there", dir, syscall.ESTALE, false},
 			{"other error", missing, syscall.EIO, false},
 		} {
-			assert.Equal(t, tc.gone, versionDirGone(tc.path, tc.err), tc.name)
+			assert.Equal(t, tc.gone, versionPathGone(tc.path, tc.err), tc.name)
 		}
 	})
 }
@@ -691,4 +782,22 @@ func TestDeleteMarkerPublishFailure(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestRemoveVersionFile covers the removal of a version file: an existing one is
+// removed and a missing one is reported as gone.
+func TestRemoveVersionFile(t *testing.T) {
+	dir := t.TempDir()
+
+	file := filepath.Join(dir, "version")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	gone, err := removeVersionFile(file)
+	require.NoError(t, err)
+	assert.False(t, gone)
+	_, err = os.Lstat(file)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+
+	gone, err = removeVersionFile(file)
+	require.NoError(t, err)
+	assert.True(t, gone)
 }

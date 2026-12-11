@@ -6792,12 +6792,16 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 			isDelMarker, _ := p.isObjDeleteMarker(versionPath, *input.VersionId)
 
-			err = os.Remove(filepath.Join(versionPath, *input.VersionId))
+			gone, err := removeVersionFile(filepath.Join(versionPath, *input.VersionId))
 			if isErrNameTooLong(err) {
 				return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
 			}
-			if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-				return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, *input.VersionId)
+			if gone {
+				// the versionId is well formed (validated above), but no
+				// such version exists: AWS returns success and deletes nothing.
+				return &s3.DeleteObjectOutput{
+					VersionId: input.VersionId,
+				}, nil
 			}
 			if err != nil {
 				return nil, fmt.Errorf("delete object: %w", err)
@@ -7008,7 +7012,7 @@ func readVersionDir(versionPath string) ([]fs.DirEntry, error) {
 		if err == nil {
 			return ents, nil
 		}
-		if versionDirGone(versionPath, err) {
+		if versionPathGone(versionPath, err) {
 			// os.ReadDir can return the entries it read before the error
 			return nil, nil
 		}
@@ -7022,10 +7026,37 @@ func readVersionDir(versionPath string) ([]fs.DirEntry, error) {
 	}
 }
 
-// versionDirGone reports whether err from reading the version directory at
-// versionPath means that the directory was removed. ENOTDIR and ESTALE only
-// count once an Lstat no longer finds the directory.
-func versionDirGone(versionPath string, err error) bool {
+// removeVersionFile removes the version file at path. It reports gone when
+// the file does not exist, in which case there is nothing to delete. A shared
+// filesystem can return ENOTDIR or ESTALE while another node changes the
+// versioning directory, even for a version that is still there, so those
+// errors are retried like readVersionDir does, and only count as gone once an
+// Lstat no longer finds the file. Any other error, or one that persists after
+// the retries, is returned.
+func removeVersionFile(path string) (gone bool, err error) {
+	backoffMs := initialBackoffMs
+	for attempt := 0; ; attempt++ {
+		err = os.Remove(path)
+		if err == nil {
+			return false, nil
+		}
+		if versionPathGone(path, err) {
+			return true, nil
+		}
+		if !IsEntryGone(err) || attempt == maxVersionDirReadRetries {
+			return false, err
+		}
+		if attempt > 0 {
+			sleepWithJitter(backoffMs)
+			backoffMs = min(backoffMs*2, maxBackoffMs)
+		}
+	}
+}
+
+// versionPathGone reports whether err from reading or removing the version
+// directory or version file at path means that it does not exist anymore.
+// ENOTDIR and ESTALE only count once an Lstat no longer finds the path.
+func versionPathGone(versionPath string, err error) bool {
 	if errors.Is(err, fs.ErrNotExist) {
 		return true
 	}
