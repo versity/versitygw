@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,6 +54,10 @@ type tmpfile struct {
 	newFilePerm   fs.FileMode
 	fsync         bool
 	noRecreateDir bool
+	// tmpDir is where an overwrite links its temporary name, so a listing
+	// of the object's directory does not see it. The bucket's .sgwtmp is
+	// skipped by listings. Empty links that name in the object's directory.
+	tmpDir string
 	// modTime is the modification time the file is published with,
 	// the time it was last written if zero
 	modTime time.Time
@@ -165,6 +170,7 @@ func (p *Posix) openTmpFileIn(otmpDir, tmpDir, bucket, obj string, size int64, a
 		f:           f,
 		bucket:      bucket,
 		objname:     obj,
+		tmpDir:      tmpDir,
 		isOTmp:      true,
 		procFDName:  strconv.Itoa(fd),
 		useODirect:  useODirect,
@@ -445,27 +451,94 @@ const (
 	maxBackoffMs          = 1024 // ~1 second
 )
 
+// errReplaceInObjectDir means the temporary name of an overwrite could not
+// be linked in tmpDir, so the caller links it in the object's directory.
+var errReplaceInObjectDir = errors.New("link replace name in object directory")
+
 // linkatOTmpfile links the O_TMPFILE identified by procdir/fdName into dir/basename.
-// Handles EEXIST by linking to a temporary name and atomically renaming it into place.
-func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string) error {
+// When basename exists, Linkat cannot replace it: the file is linked under a
+// temporary name and renamed onto basename. That name is linked in tmpDir
+// (the bucket's .sgwtmp, which listings skip) when this inode can be named
+// there. Linking there only hides the name, so any failure to open tmpDir or
+// to Linkat into it keeps the temporary name in the object's directory. A
+// Renameat error from tmpDir is returned as-is: the name was linked and then
+// removed, and publishing again in the object's directory would not repair it.
+func linkatOTmpfile(procdirFd, dirFd int, fdName, basename, objname, tmpDir string) error {
 	err := unix.Linkat(procdirFd, fdName, dirFd, basename, unix.AT_SYMLINK_FOLLOW)
 	if !errors.Is(err, syscall.EEXIST) {
 		return err
 	}
-	// Linkat cannot overwrite an existing file; link to a temp name then rename atomically.
+	if tmpDir != "" {
+		err = linkReplaceName(procdirFd, dirFd, fdName, basename, objname, tmpDir)
+		if !errors.Is(err, errReplaceInObjectDir) {
+			return err
+		}
+	}
+	return linkReplaceNameIn(procdirFd, dirFd, dirFd, fdName, basename, objname)
+}
+
+// linkReplaceName links the temporary name in tmpDir and renames it onto
+// basename in dirFd. errReplaceInObjectDir means the caller should link the
+// name in the object's directory instead.
+func linkReplaceName(procdirFd, dirFd int, fdName, basename, objname, tmpDir string) error {
+	// O_PATH: linkat and renameat need write and search permission on the
+	// directory, not read permission.
+	tmpFd, err := unix.Open(tmpDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		// ENOTDIR, ELOOP, EACCES and the rest must not escape. publishInDir
+		// treats ENOTDIR and ESTALE as a missing parent of the object and
+		// would retry a directory that is fine.
+		return errReplaceInObjectDir
+	}
+	defer unix.Close(tmpFd)
+
+	err = linkReplaceNameIn(procdirFd, tmpFd, dirFd, fdName, basename, objname)
+	// Any Linkat failure, including running out of EEXIST retries, falls
+	// back. Renameat's error is already cleaned up and stays as-is: the
+	// name was linked, so this inode does live on tmpDir's filesystem.
+	var linkErr replaceLinkError
+	if errors.As(err, &linkErr) {
+		return errReplaceInObjectDir
+	}
+	return err
+}
+
+// overwriteTempName is one directory entry, unique across the bucket. The
+// hash is of the full object name, so concurrent overwrites of a/k and b/k
+// do not share a name in the bucket's .sgwtmp. The random suffix separates
+// concurrent overwrites of the same key. The name does not contain the
+// basename, so a basename near NAME_MAX still fits: embedding it made
+// .<basename>.sgwtmp.<unix nano> longer than NAME_MAX.
+func overwriteTempName(objname string) string {
+	return fmt.Sprintf(".%x.sgwtmp.%d", sha256.Sum256([]byte(objname)), rand.Uint64())
+}
+
+// replaceLinkError is a Linkat failure while linking an overwrite's
+// temporary name. Its text matches the error returned for that failure.
+type replaceLinkError struct{ err error }
+
+func (e replaceLinkError) Error() string {
+	return fmt.Sprintf("cannot find free temporary file: %v", e.err)
+}
+
+func (e replaceLinkError) Unwrap() error { return e.err }
+
+// linkReplaceNameIn links fdName in srcDirFd under a temporary name and
+// renames it onto basename in dstDirFd.
+func linkReplaceNameIn(procdirFd, srcDirFd, dstDirFd int, fdName, basename, objname string) error {
 	for retries := 1; ; retries++ {
-		tmpName := fmt.Sprintf(".%s.sgwtmp.%d", basename, time.Now().UnixNano())
-		err := unix.Linkat(procdirFd, fdName, dirFd, tmpName, unix.AT_SYMLINK_FOLLOW)
+		tmpName := overwriteTempName(objname)
+		err := unix.Linkat(procdirFd, fdName, srcDirFd, tmpName, unix.AT_SYMLINK_FOLLOW)
 		if errors.Is(err, syscall.EEXIST) && retries < maxTmpFileNameRetries {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("cannot find free temporary file: %w", err)
+			return replaceLinkError{err: err}
 		}
-		err = unix.Renameat(dirFd, tmpName, dirFd, basename)
+		err = unix.Renameat(srcDirFd, tmpName, dstDirFd, basename)
 		if err != nil {
 			// cleanup temp name previously linked into namespace
-			_ = unix.Unlinkat(dirFd, tmpName, 0)
+			_ = unix.Unlinkat(srcDirFd, tmpName, 0)
 			return fmt.Errorf("overwriting renameat failed: %w", err)
 		}
 		return nil
@@ -533,7 +606,7 @@ func (tmp *tmpfile) link() error {
 		}
 
 		err = linkatOTmpfile(int(procdir.Fd()), dirfd,
-			srcFDName, filepath.Base(objPath))
+			srcFDName, filepath.Base(objPath), tmp.objname, tmp.tmpDir)
 		if err != nil {
 			if d != nil {
 				d.Close()
