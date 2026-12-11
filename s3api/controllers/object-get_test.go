@@ -864,6 +864,122 @@ func TestS3ApiController_GetObjectAttributes_policy(t *testing.T) {
 	}
 }
 
+// TestS3ApiController_GetObjectAttributes_list_bucket checks that a missing
+// object or version, and a delete marker named by the versionId, are reported
+// as such only to a caller with s3:ListBucket, and as AccessDenied otherwise,
+// whether or not the read action is granted, that any other backend error is
+// AccessDenied too when the read action is denied, that s3:ListBucket doesn't
+// stand in for s3:GetObject on an existing object, that an explicit deny on
+// the read action is reported as such, and that the backend isn't asked at
+// all when the attributes action is denied, as AWS does.
+func TestS3ApiController_GetObjectAttributes_list_bucket(t *testing.T) {
+	versionId := ulid.Make().String()
+	etag := "ETag"
+	delMarker := true
+	noSuchKey := s3err.GetAPIError(s3err.ErrNoSuchKey)
+	noSuchVersion := s3err.GetNoSuchVersionErr("object", versionId)
+	methodNotAllowed := s3err.GetAPIError(s3err.ErrMethodNotAllowed)
+	accessDenied := s3err.GetAPIError(s3err.ErrAccessDenied)
+	internalError := s3err.GetAPIError(s3err.ErrInternalError)
+	keyTooLong := s3err.GetAPIError(s3err.ErrKeyTooLong)
+	readExplicitDeny := s3err.GetExplicitDenyAccessErr("user", "s3:GetObject", "arn:aws:s3:::bucket/object", "a resource-based policy")
+	versionHeaders := map[string]*string{
+		"x-amz-version-id": nil,
+	}
+	deleteMarkerHeaders := map[string]*string{
+		"x-amz-version-id":    &versionId,
+		"x-amz-delete-marker": utils.GetStringPtr("true"),
+	}
+	tests := []struct {
+		name             string
+		actions          string
+		deny             string
+		versionId        string
+		beErr            error
+		deleteMarker     bool
+		attributesDenied bool
+		wantErr          error
+		wantHeaders      map[string]*string
+	}{
+		{name: "missing object, s3:GetObjectAttributes alone", actions: `"s3:GetObjectAttributes"`, beErr: noSuchKey, wantErr: accessDenied},
+		{name: "missing object, s3:GetObjectAttributes and s3:GetObject", actions: `["s3:GetObjectAttributes","s3:GetObject"]`, beErr: noSuchKey, wantErr: accessDenied},
+		{name: "missing object, s3:GetObjectAttributes and s3:ListBucket", actions: `["s3:GetObjectAttributes","s3:ListBucket"]`, beErr: noSuchKey, wantErr: noSuchKey, wantHeaders: versionHeaders},
+		{name: "missing object with versionId, s3:GetObjectVersionAttributes and s3:GetObjectVersion", actions: `["s3:GetObjectVersionAttributes","s3:GetObjectVersion"]`, versionId: versionId, beErr: noSuchKey, wantErr: accessDenied},
+		{name: "missing object with versionId, s3:GetObjectVersionAttributes and s3:ListBucket", actions: `["s3:GetObjectVersionAttributes","s3:ListBucket"]`, versionId: versionId, beErr: noSuchKey, wantErr: noSuchKey, wantHeaders: versionHeaders},
+		{name: "missing version, s3:GetObjectVersionAttributes and s3:GetObjectVersion", actions: `["s3:GetObjectVersionAttributes","s3:GetObjectVersion"]`, versionId: versionId, beErr: noSuchVersion, wantErr: accessDenied},
+		{name: "missing version, s3:GetObjectVersionAttributes and s3:ListBucket", actions: `["s3:GetObjectVersionAttributes","s3:ListBucket"]`, versionId: versionId, beErr: noSuchVersion, wantErr: noSuchVersion, wantHeaders: versionHeaders},
+		{name: "delete marker version, s3:GetObjectVersionAttributes and s3:GetObjectVersion", actions: `["s3:GetObjectVersionAttributes","s3:GetObjectVersion"]`, versionId: versionId, beErr: methodNotAllowed, deleteMarker: true, wantErr: accessDenied},
+		{name: "delete marker version, s3:GetObjectVersionAttributes and s3:ListBucket", actions: `["s3:GetObjectVersionAttributes","s3:ListBucket"]`, versionId: versionId, beErr: methodNotAllowed, deleteMarker: true, wantErr: methodNotAllowed, wantHeaders: deleteMarkerHeaders},
+		{name: "backend error, s3:GetObjectAttributes alone", actions: `"s3:GetObjectAttributes"`, beErr: internalError, wantErr: accessDenied},
+		{name: "backend error, s3:GetObjectAttributes and s3:ListBucket", actions: `["s3:GetObjectAttributes","s3:ListBucket"]`, beErr: keyTooLong, wantErr: accessDenied},
+		{name: "existing object, s3:GetObjectAttributes and s3:ListBucket", actions: `["s3:GetObjectAttributes","s3:ListBucket"]`, wantErr: accessDenied},
+		{name: "existing object, s3:GetObject explicitly denied", actions: `["s3:GetObjectAttributes","s3:GetObject","s3:ListBucket"]`, deny: `"s3:GetObject"`, wantErr: readExplicitDeny},
+		{name: "s3:GetObject and s3:ListBucket", actions: `["s3:GetObject","s3:ListBucket"]`, attributesDenied: true, wantErr: accessDenied},
+		{name: "s3:GetObjectAttributes and s3:ListBucket, with versionId", actions: `["s3:GetObjectAttributes","s3:ListBucket"]`, versionId: versionId, attributesDenied: true, wantErr: accessDenied},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statements := fmt.Sprintf(`{"Effect":"Allow","Principal":{"AWS":"user"},"Action":%s,"Resource":["arn:aws:s3:::bucket","arn:aws:s3:::bucket/object"]}`, tt.actions)
+			if tt.deny != "" {
+				statements += fmt.Sprintf(`,{"Effect":"Deny","Principal":{"AWS":"user"},"Action":%s,"Resource":"arn:aws:s3:::bucket/object"}`, tt.deny)
+			}
+			policy := fmt.Sprintf(`{"Statement":[%s]}`, statements)
+			be := &BackendMock{
+				GetObjectAttributesFunc: func(contextMoqParam context.Context, getObjectAttributesInput *s3.GetObjectAttributesInput) (s3response.GetObjectAttributesResponse, error) {
+					if tt.attributesDenied {
+						t.Fatal("object looked up although the attributes action is denied")
+					}
+					if tt.deleteMarker {
+						return s3response.GetObjectAttributesResponse{
+							DeleteMarker: &delMarker,
+							VersionId:    &versionId,
+						}, tt.beErr
+					}
+					if tt.beErr != nil {
+						return s3response.GetObjectAttributesResponse{}, tt.beErr
+					}
+					return s3response.GetObjectAttributesResponse{ETag: &etag}, nil
+				},
+				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
+					return []byte(policy), nil
+				},
+				NormalizeObjectKeyFunc: func(bucket, object string) string {
+					return object
+				},
+			}
+
+			ctrl := S3ApiController{
+				be: be,
+			}
+
+			var queries map[string]string
+			if tt.versionId != "" {
+				queries = map[string]string{
+					"versionId": tt.versionId,
+				}
+			}
+
+			testController(
+				t,
+				ctrl.GetObjectAttributes,
+				&Response{
+					Headers: tt.wantHeaders,
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				tt.wantErr,
+				ctxInputs{
+					locals: accessDeniedLocals,
+					headers: map[string]string{
+						"X-Amz-Object-Attributes": "ETag",
+					},
+					queries: queries,
+				})
+		})
+	}
+}
+
 func TestS3ApiController_GetObject(t *testing.T) {
 	tm := time.Now()
 	cLength := int64(11)
