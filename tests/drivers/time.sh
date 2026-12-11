@@ -41,11 +41,12 @@ monotonic_sec() {
 }
 
 set_time_log_level() {
+  [ -n "${TIME_LOG:-}" ] || return 0
   if ! check_param_count_v2 "level" 1 $#; then
     return 1
   fi
   local time_log_level="$1"
-  if [[ "$time_log_level" =~ ^[1-5]$ ]]; then
+  if [[ ! "$time_log_level" =~ ^[1-5]$ ]]; then
     log 1 "time log level must be integer from '$TIME_LOG_TEST_IDX' to '$TIME_LOG_DEBUG_IDX', value given: '$time_log_level'"
     return 1
   fi
@@ -147,12 +148,12 @@ record_single_event_time_with_timestamp() {
     log 2 "event and/or timestamp cannot be empty"
     return 1
   fi
-  if [[ "$log_level" =~ ^[1-5]$ ]]; then
+  if [[ ! "$log_level" =~ ^[1-5]$ ]]; then
     log 1 "time log level must be integer from '$TIME_LOG_TEST_IDX' to '$TIME_LOG_DEBUG_IDX', value given: '$log_level'"
     return 1
   fi
   [ "$log_level" -le "$TIME_LOG_LEVEL_IDX" ] || return 0
-  if [[ "$event_type" =~ ^[1-3]$ ]]; then
+  if [[ ! "$event_type" =~ ^[1-3]$ ]]; then
     log 1 "event type must be integer from '$TIME_LOG_START_IDX' to '$TIME_LOG_WHOLE_IDX', value given: '$event_type'"
     return 1
   fi
@@ -172,7 +173,7 @@ record_single_event_time_with_timestamp() {
 
 record_multiple_event_times() {
   [ -n "${TIME_LOG:-}" ] || return 0
-  if ! check_param_count_gt "log level, event, event type" 3 $#; then
+  if ! check_param_count_ge "log level, event, event type" 3 $#; then
     return 1
   fi
   local timestamp
