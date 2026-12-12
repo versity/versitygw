@@ -591,6 +591,9 @@ func TestUploadPartCopy(ts *TestState) {
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
 		ts.Run(UploadPartCopy_should_copy_the_checksum)
+		ts.Run(UploadPartCopy_range_checksum_all_algorithms)
+		ts.Run(UploadPartCopy_ranges_crc64nvme_full_object_complete)
+		ts.Run(UploadPartCopy_whole_composite_source_complete)
 		ts.Run(UploadPartCopy_should_not_copy_the_checksum)
 		ts.Run(UploadPartCopy_should_calculate_the_checksum)
 		ts.Run(UploadPartCopy_conditional_reads)
@@ -3785,6 +3788,9 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_incorrect_source_bucket_expected_owner":                            UploadPartCopy_incorrect_source_bucket_expected_owner,
 		"UploadPartCopy_non_empty_body":                                                    UploadPartCopy_non_empty_body,
 		"UploadPartCopy_should_copy_the_checksum":                                          UploadPartCopy_should_copy_the_checksum,
+		"UploadPartCopy_range_checksum_all_algorithms":                                     UploadPartCopy_range_checksum_all_algorithms,
+		"UploadPartCopy_ranges_crc64nvme_full_object_complete":                             UploadPartCopy_ranges_crc64nvme_full_object_complete,
+		"UploadPartCopy_whole_composite_source_complete":                                   UploadPartCopy_whole_composite_source_complete,
 		"UploadPartCopy_should_not_copy_the_checksum":                                      UploadPartCopy_should_not_copy_the_checksum,
 		"UploadPartCopy_should_calculate_the_checksum":                                     UploadPartCopy_should_calculate_the_checksum,
 		"UploadPartCopy_data_integrity_etag":                                               UploadPartCopy_data_integrity_etag,
