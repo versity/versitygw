@@ -15,8 +15,11 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"strings"
 
@@ -1162,5 +1165,168 @@ func UploadPartCopy_non_empty_body(s *S3Conf) error {
 			headers: map[string]string{"X-Amz-Copy-Source": bucket + "/source-obj"},
 			err:     s3err.GetAPIError(s3err.ErrNonEmptyRequestBody),
 		})
+	})
+}
+
+func UploadPartCopy_range_checksum_all_algorithms(s *S3Conf) error {
+	testName := "UploadPartCopy_range_checksum_all_algorithms"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		for i, algo := range types.ChecksumAlgorithmCrc32.Values() {
+			obj := fmt.Sprintf("my-obj-%v", i+1)
+			srcObj := fmt.Sprintf("source-object-%v", i+1)
+
+			mp, err := createMp(s3client, bucket, obj, withChecksum(algo))
+			if err != nil {
+				return err
+			}
+
+			src := make([]byte, 300)
+			rand.Read(src)
+			_, err = putObjectWithData(0, &s3.PutObjectInput{
+				Bucket:            &bucket,
+				Key:               &srcObj,
+				Body:              bytes.NewReader(src),
+				ChecksumAlgorithm: algo,
+			}, s3client, withPutObjectChecksumAlgo(algo))
+			if err != nil {
+				return err
+			}
+
+			hasher, err := NewHasher(algo)
+			if err != nil {
+				return err
+			}
+			hasher.Write(src[100:201])
+			expected := base64.StdEncoding.EncodeToString(hasher.Sum(nil))
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			res, err := s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:          &bucket,
+				Key:             &obj,
+				UploadId:        mp.UploadId,
+				PartNumber:      getPtr(int32(1)),
+				CopySource:      getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
+				CopySourceRange: getPtr("bytes=100-200"),
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+
+			if got := getString(getUploadPartCopyChecksum(res.CopyPartResult, algo)); got != expected {
+				return fmt.Errorf("expected %s checksum to be %v, instead got %v", algo, expected, got)
+			}
+		}
+
+		return nil
+	})
+}
+
+func UploadPartCopy_ranges_crc64nvme_full_object_complete(s *S3Conf) error {
+	testName := "UploadPartCopy_ranges_crc64nvme_full_object_complete"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		algo := types.ChecksumAlgorithmCrc64nvme
+		obj, srcObj := "my-obj", "source-object"
+		const partSize = 5 * 1024 * 1024
+		src := make([]byte, partSize+1024)
+		rand.Read(src)
+
+		put, err := putObjectWithData(0, &s3.PutObjectInput{
+			Bucket:            &bucket,
+			Key:               &srcObj,
+			Body:              bytes.NewReader(src),
+			ChecksumAlgorithm: algo,
+		}, s3client, withPutObjectChecksumAlgo(algo))
+		if err != nil {
+			return err
+		}
+
+		mp, err := createMp(s3client, bucket, obj, withChecksum(algo), withChecksumType(types.ChecksumTypeFullObject))
+		if err != nil {
+			return err
+		}
+
+		ranges := []string{fmt.Sprintf("bytes=0-%d", partSize-1), fmt.Sprintf("bytes=%d-%d", partSize, len(src)-1)}
+		parts := make([]types.Part, 0, len(ranges))
+		for i, rg := range ranges {
+			ctx, cancel := context.WithTimeout(context.Background(), longTimeout)
+			res, err := s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:          &bucket,
+				Key:             &obj,
+				UploadId:        mp.UploadId,
+				PartNumber:      getPtr(int32(i + 1)),
+				CopySource:      getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
+				CopySourceRange: &rg,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			part := types.Part{ETag: res.CopyPartResult.ETag, PartNumber: getPtr(int32(i + 1))}
+			setPartChecksum(&part, algo, getUploadPartCopyChecksum(res.CopyPartResult, algo))
+			parts = append(parts, part)
+		}
+
+		if _, err := completeMp(s3client, bucket, obj, *mp.UploadId, parts); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), longTimeout)
+		out, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket:       &bucket,
+			Key:          &obj,
+			ChecksumMode: types.ChecksumModeEnabled,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		defer out.Body.Close()
+
+		if got, expected := getString(getGetObjectChecksum(out, algo)), getString(getPutObjectChecksum(put.res, algo)); got != expected {
+			return fmt.Errorf("expected object checksum to be %v, instead got %v", expected, got)
+		}
+
+		return nil
+	})
+}
+
+func UploadPartCopy_whole_composite_source_complete(s *S3Conf) error {
+	testName := "UploadPartCopy_whole_composite_source_complete"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		algo := types.ChecksumAlgorithmSha256
+		obj, srcObj := "my-obj", "source-object"
+
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, srcObj,
+			[]int64{5 * 1024 * 1024, 1024}, withChecksum(algo), withChecksumType(types.ChecksumTypeComposite))
+		if err != nil {
+			return err
+		}
+		if _, err := completeMp(s3client, bucket, srcObj, uploadId, parts); err != nil {
+			return err
+		}
+
+		mp, err := createMp(s3client, bucket, obj, withChecksum(algo), withChecksumType(types.ChecksumTypeComposite))
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), longTimeout)
+		res, err := s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			UploadId:   mp.UploadId,
+			PartNumber: getPtr(int32(1)),
+			CopySource: getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		part := types.Part{ETag: res.CopyPartResult.ETag, PartNumber: getPtr(int32(1))}
+		setPartChecksum(&part, algo, getUploadPartCopyChecksum(res.CopyPartResult, algo))
+		_, err = completeMp(s3client, bucket, obj, *mp.UploadId, []types.Part{part})
+		return err
 	})
 }

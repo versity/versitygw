@@ -5412,7 +5412,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 			fi = sfi
 		}
 	}
-	srcEtag, srcStale, _ := p.objectEtag(srcf, srcBucket, srcObject, fi)
+	srcEtag, _, _ := p.objectEtag(srcf, srcBucket, srcObject, fi)
 
 	err = backend.EvaluateCopySourcePreconditions(srcEtag, fi.ModTime(), backend.PreConditions{
 		IfMatch:       upi.CopySourceIfMatch,
@@ -5454,28 +5454,15 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, fmt.Errorf("retrieve mp checksums: %w", err)
 	}
 
-	// The checksums of a source changed outside of the gateway (stale) are
-	// those of its old content: compute the part checksum from the data.
 	var checksums s3response.Checksum
-	if !srcStale {
-		checksums, err = p.retrieveChecksums(srcf, srcBucket, srcObject)
-		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-			return s3response.CopyPartResult{}, fmt.Errorf("retrieve object part checksums: %w", err)
-		}
-	}
-
-	// TODO: Should the checksum be recalculated or just copied ?
 	var hashRdr *utils.HashReader
 	var crc64nvmeRdr *utils.HashReader
 	if mpChecksums.Algorithm != "" {
-		if checksums.Algorithm == "" || mpChecksums.Algorithm != checksums.Algorithm {
-			hashRdr, err = utils.NewHashReader(tr, "", utils.HashType(strings.ToLower(string(mpChecksums.Algorithm))))
-			if err != nil {
-				return s3response.CopyPartResult{}, fmt.Errorf("initialize hash reader: %w", err)
-			}
-
-			tr = hashRdr
+		hashRdr, err = utils.NewHashReader(tr, "", utils.HashType(strings.ToLower(string(mpChecksums.Algorithm))))
+		if err != nil {
+			return s3response.CopyPartResult{}, fmt.Errorf("initialize hash reader: %w", err)
 		}
+		tr = hashRdr
 	} else {
 		// if no checksum has been specified on multipart upload initiation
 		// create an internal crc64nvme reader to calculate and stored the internal crc64nvme
@@ -5486,7 +5473,8 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		tr = crc64nvmeRdr
 	}
 
-	if p.dataIntegrityEtag && crc64nvmeRdr == nil {
+	mpIsCrc64 := mpChecksums.Algorithm == types.ChecksumAlgorithmCrc64nvme
+	if p.dataIntegrityEtag && crc64nvmeRdr == nil && !mpIsCrc64 {
 		// still need a crc64nvme-derived ETag even though a different checksum is already being computed
 		crc64nvmeRdr, err = utils.NewHashReader(tr, "", utils.HashTypeCRC64NVME)
 		if err != nil {
@@ -5508,19 +5496,6 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 
 	if _, err := os.Stat(p.ObjectPath(*upi.Bucket, mpPath)); isParentDirGone(err) {
 		return s3response.CopyPartResult{}, s3err.GetNoSuchUploadErr(*upi.UploadId)
-	}
-
-	if checksums.Algorithm != "" {
-		if mpChecksums.Algorithm == "" {
-			checksums = s3response.Checksum{}
-		} else {
-			if hashRdr == nil {
-				err := p.storeChecksums(f.File(), *upi.Bucket, partPath, checksums)
-				if err != nil {
-					return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part checksum", err)
-				}
-			}
-		}
 	}
 
 	if hashRdr != nil {
@@ -5549,7 +5524,13 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 
 	var etag string
 	if p.dataIntegrityEtag {
-		etag = fmt.Sprintf("\"CRC64NVME-%s\"", crc64nvmeRdr.Sum())
+		crcSum := ""
+		if mpIsCrc64 {
+			crcSum = hashRdr.Sum()
+		} else {
+			crcSum = crc64nvmeRdr.Sum()
+		}
+		etag = fmt.Sprintf("\"CRC64NVME-%s\"", crcSum)
 	} else {
 		etag = backend.GenerateEtag(md5hash)
 	}
