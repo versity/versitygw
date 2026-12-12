@@ -1510,6 +1510,58 @@ func URLEncodeListObjectsV2Result(res s3response.ListObjectsV2Result, encodingTy
 	return res
 }
 
+// xmlContinuationTokenPrefix marks a ListObjectsV2 continuation token rewritten
+// because encoding/xml cannot carry the key. It is not the "vgw1." prefix
+// other backends already use, so a token of theirs is left unchanged.
+const xmlContinuationTokenPrefix = "vgwxml1."
+
+// XMLSafeContinuationToken returns token unchanged when every rune is an
+// XML 1.0 character and token does not already start with
+// xmlContinuationTokenPrefix. Otherwise it returns that prefix plus the raw
+// URL base64 of the token bytes. encoding/xml replaces the other characters
+// with U+FFFD, which is a different key, and a token that already has the
+// prefix has to be wrapped so decoding it once yields the same text.
+func XMLSafeContinuationToken(token string) string {
+	if xml10Text(token) && !strings.HasPrefix(token, xmlContinuationTokenPrefix) {
+		return token
+	}
+	return xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(token))
+}
+
+// ContinuationTokenFromXML reverses XMLSafeContinuationToken. A token without
+// the prefix, with nothing after it, or whose remainder is not raw URL base64
+// is returned unchanged, so a client that still sends the object key resumes
+// after that key.
+func ContinuationTokenFromXML(token string) string {
+	if !strings.HasPrefix(token, xmlContinuationTokenPrefix) {
+		return token
+	}
+	rest := strings.TrimPrefix(token, xmlContinuationTokenPrefix)
+	if rest == "" {
+		return token
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(rest)
+	if err != nil {
+		return token
+	}
+	return string(raw)
+}
+
+// xml10Text reports whether encoding/xml can emit s without substituting
+// U+FFFD. The ranges are the XML 1.0 Char production.
+func xml10Text(s string) bool {
+	for _, r := range s {
+		if r == 0x9 || r == 0xA || r == 0xD ||
+			(r >= 0x20 && r <= 0xD7FF) ||
+			(r >= 0xE000 && r <= 0xFFFD) ||
+			(r >= 0x10000 && r <= 0x10FFFF) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // URLEncodeListVersionsResult returns res as S3 answers a ListObjectVersions
 // request with encoding-type=url: EncodingType set to the value as sent and the
 // Delimiter, KeyMarker, NextKeyMarker, Prefix, Key (of versions and delete
