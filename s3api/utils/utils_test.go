@@ -17,8 +17,10 @@ package utils
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/xml"
 	"errors"
+	"io"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -2250,4 +2252,75 @@ func TestURLEncodeListMultipartUploadsResultKeepsBackendValues(t *testing.T) {
 	assert.Equal(t, "c+d", encoded.CommonPrefixes[0].Prefix)
 	assert.Equal(t, "a b", res.Uploads[0].Key)
 	assert.Equal(t, "c d", res.CommonPrefixes[0].Prefix)
+}
+
+func TestXMLSafeContinuationToken(t *testing.T) {
+	if xmlContinuationTokenPrefix != "vgwxml1." {
+		t.Fatalf("prefix = %q, want vgwxml1.", xmlContinuationTokenPrefix)
+	}
+
+	for _, token := range []string{
+		"b-",
+		"dir/a+ b.txt",
+		"vgw1." + base64.RawURLEncoding.EncodeToString([]byte("k")),
+		"",
+	} {
+		if got := XMLSafeContinuationToken(token); got != token {
+			t.Fatalf("XMLSafeContinuationToken(%q) = %q, want the same text", token, got)
+		}
+		if got := ContinuationTokenFromXML(token); got != token {
+			t.Fatalf("ContinuationTokenFromXML(%q) = %q, want the same text", token, got)
+		}
+	}
+
+	for _, token := range []string{"b\x01", "b\x1b", "b\uFFFF"} {
+		safe := XMLSafeContinuationToken(token)
+		raw, err := xml.Marshal(struct {
+			XMLName xml.Name `xml:"NextContinuationToken"`
+			Text    string   `xml:",chardata"`
+		}{Text: safe})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", token, err)
+		}
+		if strings.ContainsRune(string(raw), '\uFFFD') {
+			t.Fatalf("marshal of %q contains U+FFFD: %s", token, raw)
+		}
+		dec := xml.NewDecoder(bytes.NewReader(raw))
+		var text string
+		for {
+			tok, err := dec.Token()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("token %q: %v", token, err)
+			}
+			if data, ok := tok.(xml.CharData); ok {
+				text += string(data)
+			}
+		}
+		if strings.ContainsRune(text, '\uFFFD') {
+			t.Fatalf("text of %q contains U+FFFD: %q", token, text)
+		}
+		if got := ContinuationTokenFromXML(text); got != token {
+			t.Fatalf("round trip %q = %q", token, got)
+		}
+	}
+
+	already := xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("b-"))
+	wrapped := XMLSafeContinuationToken(already)
+	if wrapped == already {
+		t.Fatal("a token that already has the prefix was not wrapped")
+	}
+	if got := ContinuationTokenFromXML(wrapped); got != already {
+		t.Fatalf("one decode = %q, want %q", got, already)
+	}
+
+	if got := ContinuationTokenFromXML(xmlContinuationTokenPrefix); got != xmlContinuationTokenPrefix {
+		t.Fatalf("empty remainder = %q", got)
+	}
+	bad := xmlContinuationTokenPrefix + "not base64!!!"
+	if got := ContinuationTokenFromXML(bad); got != bad {
+		t.Fatalf("invalid base64 = %q, want the original token", got)
+	}
 }

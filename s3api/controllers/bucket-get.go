@@ -568,7 +568,9 @@ func (c S3ApiController) ListObjectsV2(ctx fiber.Ctx) (*Response, error) {
 	// url values
 	bucket := ctx.Params("bucket")
 	prefix := ctx.Query("prefix")
-	cToken := ctx.Query("continuation-token")
+	// The token may be the object key or the form written into the previous
+	// NextContinuationToken. The backend compares keys.
+	cToken := utils.ContinuationTokenFromXML(ctx.Query("continuation-token"))
 	sAfter := ctx.Query("start-after")
 	delimiter := ctx.Query("delimiter")
 	maxkeysStr := ctx.Query("max-keys")
@@ -636,6 +638,16 @@ func (c S3ApiController) ListObjectsV2(ctx fiber.Ctx) (*Response, error) {
 
 	if encodingType != "" {
 		res = utils.URLEncodeListObjectsV2Result(res, encodingType)
+	}
+	// encoding-type does not apply to continuation tokens. Rewrite a token
+	// encoding/xml cannot carry, so the client can resume at the same key.
+	if res.ContinuationToken != nil {
+		token := utils.XMLSafeContinuationToken(*res.ContinuationToken)
+		res.ContinuationToken = &token
+	}
+	if res.NextContinuationToken != nil {
+		next := utils.XMLSafeContinuationToken(*res.NextContinuationToken)
+		res.NextContinuationToken = &next
 	}
 
 	return &Response{
