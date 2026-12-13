@@ -23,7 +23,7 @@ source ./tests/env.sh
 source ./tests/setup_unit.sh
 
 # tags: unit
-@test "docker host log path - translates only a guest directory prefix" {
+@test "docker log path - properly translates guest log path to host log path" {
   TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER="/container/logs/"
   HOST_LOG_FOLDER="/host/logs/"
   TEST_LOG_FILE="/container/logs/nested/test.log"
@@ -67,24 +67,100 @@ source ./tests/setup_unit.sh
   assert_output -p "Failure log info written to '/host/logs/test.log'"
 }
 
-# tags: unit
-@test "teardown time log - elapsed time written" {
-  local duration log_line
+@test "fast teardown - deletes contents but preserves user/versioning/bucket root directories and symlink targets" {
+  local BACKEND=posix RUN_VERSITYGW=true VERSITYGW_PID_1= VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR="$BATS_TEST_TMPDIR/versions"
+  local USERS_FOLDER="$BATS_TEST_TMPDIR/users" folder
+  mkdir -p "$BATS_TEST_TMPDIR/outside"
+  touch "$BATS_TEST_TMPDIR/outside/keep"
+  for folder in "$LOCAL_FOLDER" "$VERSIONING_DIR" "$USERS_FOLDER"; do
+    mkdir -p "$folder/nested" "$folder/.hidden-dir"
+    touch "$folder/file" "$folder/.hidden" "$folder/nested/file" "$folder/.hidden-dir/file"
+    ln -s "$BATS_TEST_TMPDIR/outside" "$folder/link"
+  done
 
-  TIME_LOG="$TEST_FILE_FOLDER/time-$(uuidgen).log"
-  BATS_TEST_NAME="time log test"
+  run fast_teardown
+  assert_success
+
+  for folder in "$LOCAL_FOLDER" "$VERSIONING_DIR" "$USERS_FOLDER"; do
+    assert [ -d "$folder" ]
+    run find "$folder" -mindepth 1 -print
+    assert_success
+    assert_output ""
+  done
+  assert [ -f "$BATS_TEST_TMPDIR/outside/keep" ]
+}
+
+# tags: unit
+@test "fast teardown - validates all folders before deleting anything" {
+  local BACKEND=posix RUN_VERSITYGW=true VERSITYGW_PID_1= VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR USERS_FOLDER= unsafe
+  mkdir -p "$LOCAL_FOLDER"
+  touch "$LOCAL_FOLDER/keep"
+  mkdir -p "$LOCAL_FOLDER/versions"
+  ln -s "$LOCAL_FOLDER" "$BATS_TEST_TMPDIR/link"
+
+  for unsafe in / "$PWD" "$HOME" "$BATS_TEST_TMPDIR/missing" "$BATS_TEST_TMPDIR/link" "$LOCAL_FOLDER/versions"; do
+    VERSIONING_DIR="$unsafe"
+    run fast_teardown
+    assert_failure 1
+    assert [ -f "$LOCAL_FOLDER/keep" ]
+  done
+}
+
+@test "fast teardown - refuses a running gateway" {
+  local BACKEND=posix RUN_VERSITYGW=true VERSITYGW_PID_1="$$" VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR= USERS_FOLDER=
+  mkdir -p "$LOCAL_FOLDER"
+  touch "$LOCAL_FOLDER/keep"
+
+  run fast_teardown
+  assert_failure 1
+  assert_output -p "before fast teardown"
+  assert [ -f "$LOCAL_FOLDER/keep" ]
+}
+
+# tags: unit
+@test "fast teardown - rejects non-POSIX backends and reports deletion failure" {
+  local BACKEND=s3 RUN_VERSITYGW=true VERSITYGW_PID_1= VERSITYGW_PID_2=
+  local LOCAL_FOLDER="$BATS_TEST_TMPDIR/posix" VERSIONING_DIR= USERS_FOLDER=
+  mkdir -p "$LOCAL_FOLDER"
+  touch "$LOCAL_FOLDER/keep"
+
+  run fast_teardown
+  assert_failure 1
+  assert [ -f "$LOCAL_FOLDER/keep" ]
+
+  BACKEND=posix
+  find() { return 1; }
+  run fast_teardown
+  unset -f find
+  assert_failure 1
+  assert_output -p "error deleting contents"
+  assert [ -f "$LOCAL_FOLDER/keep" ]
+}
+
+# tags: unit
+@test "teardown time log - test-level start and end written" {
+  local TIME_LOG="$BATS_TEST_TMPDIR/time.tsv"
+  local TIME_LOG_LEVEL_IDX="$TIME_LOG_TEST_IDX" START_TIME
   START_TIME=$(date +%s)
+
+  run record_single_event_time "$TIME_LOG_TEST_IDX" "$TEST_ID" "$TIME_LOG_START_IDX"
+  assert_success
 
   run teardown_time_log
 
   assert_success
   assert [ -f "$TIME_LOG" ]
-  log_line=$(<"$TIME_LOG")
-  duration=${log_line#"time log test: "}
-  duration=${duration%"s"}
-  assert [ "$log_line" != "$duration" ]
-  assert [ "$duration" -ge 0 ]
-  assert [ "$duration" -le 2 ]
+  run awk -F '\t' '
+    $2 == "test" {
+      if (NF != 4 || $1 !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+      printf "%s\t%s\t%s\n", $2, $3, $4
+    }
+  ' "$TIME_LOG"
+  assert_success
+  assert_output "$(printf 'test\t%s\tstart\ntest\t%s\tend' "$TEST_ID" "$TEST_ID")"
 }
 
 # tags: unit
