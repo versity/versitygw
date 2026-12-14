@@ -37,125 +37,206 @@ import (
 // already exists. A listing of the bucket must keep returning only the key
 // the client wrote.
 func TestOverwriteTempNameHiddenFromList(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{name: "top-level", key: "k"},
+		{name: "nested", key: "a/b/k"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPosix(t, metaModes(t)["xattr"])
+			bucket := "bucket"
+			createTestBucket(t, p, bucket)
+			skipWithoutOTmpfile(t, p.BucketPath(bucket))
+
+			ctx := context.Background()
+			key := tc.key
+			put := func(body string) error {
+				_, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          strings.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				return err
+			}
+			if err := put("v0"); err != nil {
+				t.Fatalf("put object: %v", err)
+			}
+
+			objPath := p.ObjectPath(bucket, key)
+			dir := filepath.Dir(objPath)
+			var bad atomic.Value // string
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			note := func(s string) {
+				bad.CompareAndSwap(nil, s)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					entries, err := os.ReadDir(dir)
+					if err != nil {
+						continue
+					}
+					for _, e := range entries {
+						if strings.Contains(e.Name(), ".sgwtmp.") {
+							note("dir " + e.Name())
+							return
+						}
+					}
+				}
+			}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				in := &s3.ListObjectsV2Input{
+					Bucket:     &bucket,
+					MaxKeys:    aws.Int32(1000),
+					StartAfter: aws.String(""),
+				}
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					out, err := p.ListObjectsV2(ctx, in)
+					if err != nil {
+						continue
+					}
+					if len(out.Contents) != 1 {
+						var keys []string
+						for _, obj := range out.Contents {
+							keys = append(keys, aws.ToString(obj.Key))
+						}
+						note(fmt.Sprintf("list %d entries %v", len(out.Contents), keys))
+						return
+					}
+					if got := aws.ToString(out.Contents[0].Key); got != key {
+						note("list " + got)
+						return
+					}
+				}
+			}()
+
+			for i := 0; i < 200; i++ {
+				if bad.Load() != nil {
+					break
+				}
+				if err := put(fmt.Sprintf("v%d", i)); err != nil {
+					close(stop)
+					wg.Wait()
+					t.Fatalf("overwrite %d: %v", i, err)
+				}
+			}
+			close(stop)
+			wg.Wait()
+			if v := bad.Load(); v != nil {
+				t.Fatalf("List during writes returned %q", v)
+			}
+
+			out, err := p.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+				Bucket:     &bucket,
+				MaxKeys:    aws.Int32(1000),
+				StartAfter: aws.String(""),
+			})
+			if err != nil {
+				t.Fatalf("list objects: %v", err)
+			}
+			if len(out.Contents) != 1 || aws.ToString(out.Contents[0].Key) != key {
+				var keys []string
+				for _, obj := range out.Contents {
+					keys = append(keys, aws.ToString(obj.Key))
+				}
+				t.Fatalf("ListObjectsV2 = %v, want [%s]", keys, key)
+			}
+			// The last overwrite is the object that must be visible.
+			got, err := os.ReadFile(objPath)
+			if err != nil {
+				t.Fatalf("read object: %v", err)
+			}
+			if string(got) != "v199" {
+				t.Fatalf("object = %q, want %q", got, "v199")
+			}
+		})
+	}
+}
+
+// TestOverwriteNestedRaceWithDelete checks that overwriting a nested key
+// while another goroutine deletes it does not fail when removeParents removes
+// the parent directory between linking the temporary name in .sgwtmp and
+// renaming it onto the object.
+func TestOverwriteNestedRaceWithDelete(t *testing.T) {
 	p := newTestPosix(t, metaModes(t)["xattr"])
 	bucket := "bucket"
 	createTestBucket(t, p, bucket)
 	skipWithoutOTmpfile(t, p.BucketPath(bucket))
 
 	ctx := context.Background()
-	key := "k"
-	put := func(body string) error {
-		_, err := p.PutObject(ctx, s3response.PutObjectInput{
-			Bucket:        &bucket,
-			Key:           &key,
-			Body:          strings.NewReader(body),
-			ContentLength: aws.Int64(int64(len(body))),
-		})
-		return err
-	}
-	if err := put("v0"); err != nil {
-		t.Fatalf("put object: %v", err)
+	key := "a/b/k"
+	const (
+		writers    = 4
+		deleters   = 2
+		iterations = 200
+	)
+	var putErr atomic.Value
+	stop := make(chan struct{})
+	var delWG sync.WaitGroup
+	for range deleters {
+		delWG.Add(1)
+		go func() {
+			defer delWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, _ = p.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket: &bucket,
+					Key:    &key,
+				})
+			}
+		}()
 	}
 
-	dir := p.BucketPath(bucket)
-	var bad atomic.Value // string
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	note := func(s string) {
-		bad.CompareAndSwap(nil, s)
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if strings.Contains(e.Name(), ".sgwtmp.") {
-					note("dir " + e.Name())
+	var putWG sync.WaitGroup
+	for w := range writers {
+		putWG.Add(1)
+		go func(id int) {
+			defer putWG.Done()
+			for i := range iterations {
+				if putErr.Load() != nil {
+					return
+				}
+				body := fmt.Sprintf("w%d-%d", id, i)
+				_, err := p.PutObject(ctx, s3response.PutObjectInput{
+					Bucket:        &bucket,
+					Key:           &key,
+					Body:          strings.NewReader(body),
+					ContentLength: aws.Int64(int64(len(body))),
+				})
+				if err != nil {
+					putErr.CompareAndSwap(nil, fmt.Errorf("writer %d iter %d: %w", id, i, err))
 					return
 				}
 			}
-		}
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		in := &s3.ListObjectsV2Input{
-			Bucket:     &bucket,
-			MaxKeys:    aws.Int32(1000),
-			StartAfter: aws.String(""),
-		}
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			out, err := p.ListObjectsV2(ctx, in)
-			if err != nil {
-				continue
-			}
-			if len(out.Contents) != 1 {
-				var keys []string
-				for _, obj := range out.Contents {
-					keys = append(keys, aws.ToString(obj.Key))
-				}
-				note(fmt.Sprintf("list %d entries %v", len(out.Contents), keys))
-				return
-			}
-			if got := aws.ToString(out.Contents[0].Key); got != key {
-				note("list " + got)
-				return
-			}
-		}
-	}()
-
-	for i := 0; i < 200; i++ {
-		if bad.Load() != nil {
-			break
-		}
-		if err := put(fmt.Sprintf("v%d", i)); err != nil {
-			close(stop)
-			wg.Wait()
-			t.Fatalf("overwrite %d: %v", i, err)
-		}
+		}(w)
 	}
+	putWG.Wait()
 	close(stop)
-	wg.Wait()
-	if v := bad.Load(); v != nil {
-		t.Fatalf("List during writes returned %q", v)
-	}
+	delWG.Wait()
 
-	out, err := p.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:     &bucket,
-		MaxKeys:    aws.Int32(1000),
-		StartAfter: aws.String(""),
-	})
-	if err != nil {
-		t.Fatalf("list objects: %v", err)
-	}
-	if len(out.Contents) != 1 || aws.ToString(out.Contents[0].Key) != key {
-		var keys []string
-		for _, obj := range out.Contents {
-			keys = append(keys, aws.ToString(obj.Key))
-		}
-		t.Fatalf("ListObjectsV2 = %v, want [%s]", keys, key)
-	}
-	// The last overwrite is the object that must be visible.
-	got, err := os.ReadFile(filepath.Join(dir, key))
-	if err != nil {
-		t.Fatalf("read object: %v", err)
-	}
-	if string(got) != "v199" {
-		t.Fatalf("object = %q, want %q", got, "v199")
+	if err := putErr.Load(); err != nil {
+		t.Fatalf("PutObject failed during delete race: %v", err)
 	}
 }
 
@@ -190,6 +271,9 @@ func TestOverwriteWhenSgwtmpUnusable(t *testing.T) {
 		},
 		"readonly": func(t *testing.T, tmp string) {
 			t.Helper()
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores directory permissions")
+			}
 			if err := os.Chmod(tmp, 0o555); err != nil {
 				t.Fatalf("chmod .sgwtmp: %v", err)
 			}

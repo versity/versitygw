@@ -1241,7 +1241,9 @@ func TestPosix(ts *TestState) {
 		ts.Run(HeadObject_GetObject_race_with_delete)
 		if !ts.conf.sidecarTests {
 			ts.Run(GetObject_etag_race_with_put)
+			ts.Run(PutObject_race_with_delete_same_key)
 		}
+		ts.Run(ListObjectsV2_race_with_overwrite)
 		ts.Run(DeleteObject_race_with_delete)
 		if ts.conf.versioningEnabled {
 			ts.Run(PutObject_race_with_sibling_version_deletes)

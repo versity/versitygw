@@ -651,6 +651,134 @@ func PutObject_race_with_delete(s *S3Conf) error {
 	})
 }
 
+func ListObjectsV2_race_with_overwrite(s *S3Conf) error {
+	testName := "ListObjectsV2_race_with_overwrite"
+	const iterations = 100
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		key := "a/b/k"
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &key,
+			Body:   strings.NewReader("init"),
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("initial put: %w", err)
+		}
+
+		stop := make(chan struct{})
+		eg := errgroup.Group{}
+
+		eg.Go(func() error {
+			defer close(stop)
+			for i := range iterations {
+				body := fmt.Sprintf("v%d", i)
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket: &bucket,
+					Key:    &key,
+					Body:   strings.NewReader(body),
+				})
+				cancel()
+				if err != nil {
+					return fmt.Errorf("overwrite %d: %w", i, err)
+				}
+			}
+			return nil
+		})
+
+		eg.Go(func() error {
+			for {
+				select {
+				case <-stop:
+					return nil
+				default:
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				res, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+					Bucket: &bucket,
+				})
+				cancel()
+				if err != nil {
+					return fmt.Errorf("list: %w", err)
+				}
+				for _, obj := range res.Contents {
+					if got := aws.ToString(obj.Key); got != key {
+						return fmt.Errorf("unexpected key listed during overwrite: %q", got)
+					}
+				}
+			}
+		})
+
+		return eg.Wait()
+	})
+}
+
+func PutObject_race_with_delete_same_key(s *S3Conf) error {
+	testName := "PutObject_race_with_delete_same_key"
+	const (
+		writers    = 4
+		deleters   = 2
+		iterations = 100
+	)
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		key := "a/b/k"
+		stop := make(chan struct{})
+		eg := errgroup.Group{}
+
+		var putWG sync.WaitGroup
+		for w := range writers {
+			putWG.Add(1)
+			eg.Go(func() error {
+				defer putWG.Done()
+				for i := range iterations {
+					body := fmt.Sprintf("w%d-%d", w, i)
+					ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+					_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+						Bucket: &bucket,
+						Key:    &key,
+						Body:   strings.NewReader(body),
+					})
+					cancel()
+					if err != nil {
+						return fmt.Errorf("writer %d iter %d: %w", w, i, err)
+					}
+				}
+				return nil
+			})
+		}
+
+		go func() {
+			putWG.Wait()
+			close(stop)
+		}()
+
+		for range deleters {
+			eg.Go(func() error {
+				for {
+					select {
+					case <-stop:
+						return nil
+					default:
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+					_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+						Bucket: &bucket,
+						Key:    &key,
+					})
+					cancel()
+					if err != nil {
+						return fmt.Errorf("delete: %w", err)
+					}
+				}
+			})
+		}
+
+		return eg.Wait()
+	})
+}
+
 // PutObject_race_with_sibling_deletes uploads, reads back and deletes
 // distinct objects under the same nested prefix concurrently. The uploads
 // stage their data outside of the prefix, so a delete of a sibling object
