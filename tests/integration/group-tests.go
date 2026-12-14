@@ -393,6 +393,9 @@ func TestListObjectsV2(ts *TestState) {
 	ts.Run(ListObjectsV2_mp_masking_truncation)
 	ts.Run(ListObjectsV2_mp_masking_delimiter)
 	ts.Run(ListObjectsV2_ignores_request_body)
+	if !ts.conf.azureTests && !ts.conf.windowsTests {
+		ts.Run(ListObjectsV2_xml_unsafe_continuation_token)
+	}
 }
 
 // VD stands for Versioning Disabled

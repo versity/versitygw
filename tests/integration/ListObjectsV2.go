@@ -1198,3 +1198,52 @@ func ListObjectsV2_ignores_request_body(s *S3Conf) error {
 		return nil
 	})
 }
+
+func ListObjectsV2_xml_unsafe_continuation_token(s *S3Conf) error {
+	testName := "ListObjectsV2_xml_unsafe_continuation_token"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		keys := []string{"a", "b\x01", "b-", "c"}
+		_, err := putObjects(s3client, keys, bucket)
+		if err != nil {
+			return err
+		}
+
+		maxKeys := int32(2)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		page1, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:       &bucket,
+			MaxKeys:      &maxKeys,
+			EncodingType: types.EncodingTypeUrl,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if page1.IsTruncated == nil || !*page1.IsTruncated {
+			return fmt.Errorf("expected first page to be truncated")
+		}
+		if page1.NextContinuationToken == nil || *page1.NextContinuationToken == "" {
+			return fmt.Errorf("expected NextContinuationToken on first page")
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		page2, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            &bucket,
+			MaxKeys:           &maxKeys,
+			EncodingType:      types.EncodingTypeUrl,
+			ContinuationToken: page1.NextContinuationToken,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if page2.IsTruncated != nil && *page2.IsTruncated {
+			return fmt.Errorf("expected second page IsTruncated to be false")
+		}
+		if len(page2.Contents) != 2 || getString(page2.Contents[0].Key) != "b-" || getString(page2.Contents[1].Key) != "c" {
+			return fmt.Errorf("expected second page keys [b-, c], got %v", page2.Contents)
+		}
+
+		return nil
+	})
+}
