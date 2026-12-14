@@ -25,6 +25,12 @@
 {{- $metaContainer := .Values.gateway.backend.metaContainer | default "" | toString -}}
 {{- $adminPathPrefix := .Values.admin.pathPrefix | default "" -}}
 {{- $webuiS3Prefix := .Values.webui.s3Prefix | default "" -}}
+{{- /* toJson: a number of 1000000 or more from a values file prints as 1.048576e+06 otherwise */}}
+{{- $tlsBodyBufferSize := .Values.tls.bodyBufferSize | default 0 | toJson | trimAll "\"" -}}
+{{- /* The gateway refuses to start on anything but an integer, which would leave the pod crash looping */}}
+{{- if not (regexMatch "^-?[0-9]+$" $tlsBodyBufferSize) }}
+  {{- fail "tls.bodyBufferSize must be a whole number of bytes (e.g. 1048576 for 1 MiB), not a quantity such as 1Mi" }}
+{{- end }}
 {{- if and .Values.gateway.clientIPHeader (not .Values.gateway.trustedProxies) }}
   {{- fail "gateway.trustedProxies is required when gateway.clientIPHeader is set" }}
 {{- end }}
@@ -468,6 +474,10 @@ spec:
               value: /certs/tls.crt
             - name: VGW_KEY
               value: /certs/tls.key
+            {{- if gt (int64 $tlsBodyBufferSize) 0 }}
+            - name: VGW_TLS_BODY_BUFFER_SIZE
+              value: {{ $tlsBodyBufferSize | quote }}
+            {{- end }}
             {{- end }}
             # Extra user-provided environment variables
             {{- with .Values.extraEnv }}

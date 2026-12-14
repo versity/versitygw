@@ -126,7 +126,7 @@ gateway:
 
 | Feature | Key values |
 |---------|------------|
-| **TLS** | `tls.enabled=true` — serve HTTPS; supply a TLS Secret via `certificate.secretName`, let cert-manager provision one, or mount certificates from a volume in `extraVolumes` via `certificate.volumeName` |
+| **TLS** | `tls.enabled=true` — serve HTTPS; supply a TLS Secret via `certificate.secretName`, let cert-manager provision one, or mount certificates from a volume in `extraVolumes` via `certificate.volumeName`. `tls.bodyBufferSize` sets the size in bytes of the buffer each object download over TLS is copied through (default 1 MiB); every download in progress holds one, so lower it when the pod memory limit is tight |
 | **cert-manager** | `certificate.create=true`, `certificate.issuerRef`, `certificate.dnsNames` |
 | **Ingress** | `ingress.enabled=true`, `ingress.className`, `ingress.hosts`, `ingress.tls` |
 | **HTTPRoute** | `httpRoute.enabled=true` — Gateway API successor to Ingress for S3 API; also `admin.httpRoute.enabled=true` and `webui.httpRoute.enabled=true` to expose the admin API and/or WebUI |

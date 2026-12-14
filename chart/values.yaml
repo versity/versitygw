@@ -809,6 +809,18 @@ tls:
   # Set to true to enable TLS. Requires certificate.secretName,
   # certificate.create, or certificate.volumeName.
   enabled: false
+  # Size in bytes of the buffer an object download over TLS is copied through:
+  # the size of each read from the backend and of each write to the TLS
+  # connection. Every download in progress holds one buffer, so allow this
+  # size times the number of concurrent downloads in the memory limit under
+  # `resources`. 0 uses the gateway default of 1048576 (1 MiB). Must be a
+  # plain number of bytes, not a quantity such as 1Mi. Any size is accepted,
+  # but the gateway logs a warning for one below 4096 (4 KiB), which slows
+  # downloads, or above 67108864 (64 MiB).
+  # - Only used with tls.enabled. Downloads through an ingress or gateway
+  #   that terminates TLS reach the pod over plain HTTP and do not use it.
+  # - Needs a versitygw image newer than v1.12.0. Older images ignore it.
+  bodyBufferSize: 0
 
 # --- cert-manager Certificate ---
 certificate:
