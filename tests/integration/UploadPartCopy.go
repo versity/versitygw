@@ -15,11 +15,9 @@
 package integration
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
-	"math/rand"
 	"net/http"
 	"strings"
 
@@ -1180,12 +1178,9 @@ func UploadPartCopy_range_checksum_all_algorithms(s *S3Conf) error {
 				return err
 			}
 
-			src := make([]byte, 300)
-			rand.Read(src)
-			_, err = putObjectWithData(0, &s3.PutObjectInput{
+			out, err := putObjectWithData(300, &s3.PutObjectInput{
 				Bucket:            &bucket,
 				Key:               &srcObj,
-				Body:              bytes.NewReader(src),
 				ChecksumAlgorithm: algo,
 			}, s3client, withPutObjectChecksumAlgo(algo))
 			if err != nil {
@@ -1196,7 +1191,7 @@ func UploadPartCopy_range_checksum_all_algorithms(s *S3Conf) error {
 			if err != nil {
 				return err
 			}
-			hasher.Write(src[100:201])
+			hasher.Write(out.data[100:201])
 			expected := base64.StdEncoding.EncodeToString(hasher.Sum(nil))
 
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -1228,13 +1223,9 @@ func UploadPartCopy_ranges_crc64nvme_full_object_complete(s *S3Conf) error {
 		algo := types.ChecksumAlgorithmCrc64nvme
 		obj, srcObj := "my-obj", "source-object"
 		const partSize = 5 * 1024 * 1024
-		src := make([]byte, partSize+1024)
-		rand.Read(src)
-
-		put, err := putObjectWithData(0, &s3.PutObjectInput{
+		put, err := putObjectWithData(partSize+1024, &s3.PutObjectInput{
 			Bucket:            &bucket,
 			Key:               &srcObj,
-			Body:              bytes.NewReader(src),
 			ChecksumAlgorithm: algo,
 		}, s3client, withPutObjectChecksumAlgo(algo))
 		if err != nil {
@@ -1246,7 +1237,7 @@ func UploadPartCopy_ranges_crc64nvme_full_object_complete(s *S3Conf) error {
 			return err
 		}
 
-		ranges := []string{fmt.Sprintf("bytes=0-%d", partSize-1), fmt.Sprintf("bytes=%d-%d", partSize, len(src)-1)}
+		ranges := []string{fmt.Sprintf("bytes=0-%d", partSize-1), fmt.Sprintf("bytes=%d-%d", partSize, len(put.data)-1)}
 		parts := make([]types.Part, 0, len(ranges))
 		for i, rg := range ranges {
 			ctx, cancel := context.WithTimeout(context.Background(), longTimeout)

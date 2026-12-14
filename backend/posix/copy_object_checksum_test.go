@@ -590,7 +590,7 @@ func TestUploadPartCopyRangeChecksum(t *testing.T) {
 				t.Fatalf("retrieve object checksums: %v", err)
 			}
 			if srcSum.CRC64NVME == nil || dstSum.CRC64NVME == nil || *srcSum.CRC64NVME != *dstSum.CRC64NVME {
-				t.Fatalf("object checksum = %v, want source checksum %v", dstSum.CRC64NVME, srcSum.CRC64NVME)
+				t.Fatalf("object checksum = %v, want source checksum %q", aws.ToString(dstSum.CRC64NVME), aws.ToString(srcSum.CRC64NVME))
 			}
 		})
 	}
@@ -652,24 +652,24 @@ func TestUploadPartCopyComposite(t *testing.T) {
 				t.Fatalf("create multipart upload: %v", err)
 			}
 			cases := []struct {
-				rng  *string
+				rng  string
 				body []byte
 			}{
-				{aws.String("bytes=0-" + strconv.Itoa(len(data)-1)), data},
-				{aws.String("bytes=100-200"), data[100:201]},
+				{"bytes=0-" + strconv.Itoa(len(data)-1), data},
+				{"bytes=100-200", data[100:201]},
 			}
 			var completed []types.CompletedPart
 			for i, c := range cases {
 				res, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
 					Bucket: &bucket, Key: &key, UploadId: &mp.UploadId,
 					PartNumber: aws.Int32(int32(i + 1)), CopySource: aws.String(bucket + "/src"),
-					CopySourceRange: c.rng,
+					CopySourceRange: aws.String(c.rng),
 				})
 				if err != nil {
 					t.Fatalf("upload part copy %d: %v", i+1, err)
 				}
 				if res.ChecksumSHA256 == nil || *res.ChecksumSHA256 != sha(c.body) {
-					t.Fatalf("part %d checksum = %v, want %q", i+1, res.ChecksumSHA256, sha(c.body))
+					t.Fatalf("part %d checksum = %q, want %q", i+1, aws.ToString(res.ChecksumSHA256), sha(c.body))
 				}
 				completed = append(completed, types.CompletedPart{ETag: res.ETag, PartNumber: aws.Int32(int32(i + 1)), ChecksumSHA256: res.ChecksumSHA256})
 			}
