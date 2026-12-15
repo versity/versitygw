@@ -33,6 +33,7 @@ var (
 	chownuid, chowngid   bool
 	bucketlinks          bool
 	allowOutsideSymlinks bool
+	noSymlinks           bool
 	versioningDir        string
 	dirPerms             uint
 	filePerms            uint
@@ -93,6 +94,12 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 				Usage:       "follow symlinks in a bucket that lead outside of the bucket directory, instead of rejecting the object keys through them (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
 				EnvVars:     []string{"VGW_ALLOW_OUTSIDE_SYMLINKS"},
 				Destination: &allowOutsideSymlinks,
+			},
+			&cli.BoolFlag{
+				Name:        "no-symlinks",
+				Usage:       "reject all symlinks inside a bucket (including links that stay within the same bucket), omit them from listings, and open object data without following symlinks (prevents symlink escapes across IAM prefix boundaries)",
+				EnvVars:     []string{"VGW_NO_SYMLINKS"},
+				Destination: &noSymlinks,
 			},
 			&cli.StringFlag{
 				Name:        "versioning-dir",
@@ -231,6 +238,10 @@ func runPosix(ctx *cli.Context) error {
 		return fmt.Errorf("cannot use both nometa and sidecar metadata")
 	}
 
+	if noSymlinks && allowOutsideSymlinks {
+		return fmt.Errorf("cannot use both --no-symlinks and --allow-outside-symlinks")
+	}
+
 	if actionsConcurrency <= 0 {
 		return fmt.Errorf("concurrency must be positive, got %d", actionsConcurrency)
 	}
@@ -240,6 +251,7 @@ func runPosix(ctx *cli.Context) error {
 		ChownGID:             chowngid,
 		BucketLinks:          bucketlinks,
 		AllowOutsideSymlinks: allowOutsideSymlinks,
+		NoSymlinks:           noSymlinks,
 		VersioningDir:        versioningDir,
 		ForceNoTmpFile:       forceNoTmpFile,
 		InheritDefaultACL:    inheritDefaultACL,

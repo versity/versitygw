@@ -32,10 +32,15 @@ import (
 // only followed while it stays in its bucket: an object key that resolves
 // through a link leading outside of the bucket directory is rejected, and
 // the listings leave such links out. PosixOpts.AllowOutsideSymlinks follows
-// the links wherever they lead instead.
+// the links wherever they lead instead. PosixOpts.NoSymlinks rejects every
+// symbolic link inside a bucket (including links whose target stays within
+// the same bucket), leaves them out of listings, and opens object data
+// without following symlinks (openat2 RESOLVE_NO_SYMLINKS on Linux,
+// O_NOFOLLOW walk on other Unix systems).
 //
-// The path is checked before it is used, not while the kernel resolves it:
-// an entry replaced with a link between the check and the use is followed.
+// Without PosixOpts.NoSymlinks, the path is checked before it is used, not
+// while the kernel resolves it: an entry replaced with a link between the
+// check and the use is followed.
 
 // maxLinks is the number of symbolic links followed in one path. No supported
 // kernel follows fewer (Linux 40, macOS and FreeBSD 32), so a path that
@@ -104,6 +109,46 @@ func resolvesInside(root, rel string) bool {
 	return true
 }
 
+// hasNoSymlinks reports whether rel, a path relative to the directory root,
+// stays within root and does not pass through or name any symbolic link.
+//
+// A path through an entry that can't be looked up is accepted so that the
+// operation it is checked for reports missing entries (or creates them on
+// write) the same way as without NoSymlinks.
+func hasNoSymlinks(root, rel string) bool {
+	dir, depth := root, 0
+	for _, name := range splitPath(rel) {
+		switch name {
+		case ".":
+			continue
+		case "..":
+			if depth == 0 {
+				return false
+			}
+			dir, depth = filepath.Dir(dir), depth-1
+			continue
+		}
+
+		entry := filepath.Join(dir, name)
+		fi, err := os.Lstat(entry)
+		if err != nil {
+			return true
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return false
+		}
+		// Windows reports a junction, which is followed like a symbolic
+		// link, as an irregular file.
+		if fi.Mode()&fs.ModeIrregular != 0 {
+			if _, err := os.Readlink(entry); err == nil {
+				return false
+			}
+		}
+		dir, depth = entry, depth+1
+	}
+	return true
+}
+
 // splitPath returns the elements of a path.
 func splitPath(name string) []string {
 	return strings.FieldsFunc(name, func(r rune) bool {
@@ -118,36 +163,45 @@ func (p *Posix) resolvesInBucket(bucket, object string) bool {
 	return p.outsideLinks || resolvesInside(p.BucketPath(bucket), object)
 }
 
-// insideLinksFS is the file system of the directory root without what the
-// symbolic links leading outside of root add to it: such a link is not a
+// insideLinksFS is the file system of the directory root without disallowed
+// symbolic links: by default, symlinks leading outside of root are hidden;
+// with noSymlinks, every symlink inside root is hidden. Such a link is not a
 // directory entry, and nothing is found at a path through one.
 type insideLinksFS struct {
-	fsys fs.FS
-	root string
+	fsys       fs.FS
+	root       string
+	noSymlinks bool
+}
+
+func (l insideLinksFS) allowed(name string) bool {
+	if l.noSymlinks {
+		return hasNoSymlinks(l.root, name)
+	}
+	return resolvesInside(l.root, name)
 }
 
 func (l insideLinksFS) Open(name string) (fs.File, error) {
-	if !resolvesInside(l.root, name) {
+	if !l.allowed(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	return l.fsys.Open(name)
 }
 
 func (l insideLinksFS) Stat(name string) (fs.FileInfo, error) {
-	if !resolvesInside(l.root, name) {
+	if !l.allowed(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
 	}
 	return fs.Stat(l.fsys, name)
 }
 
 func (l insideLinksFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if !resolvesInside(l.root, name) {
+	if !l.allowed(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 	ents, err := fs.ReadDir(l.fsys, name)
 	ents = slices.DeleteFunc(ents, func(ent fs.DirEntry) bool {
 		return ent.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 &&
-			!resolvesInside(l.root, path.Join(name, ent.Name()))
+			!l.allowed(path.Join(name, ent.Name()))
 	})
 	return ents, err
 }

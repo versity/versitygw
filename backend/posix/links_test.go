@@ -289,6 +289,10 @@ type linkTest struct {
 }
 
 func newLinkTest(t *testing.T, mkMeta func(t *testing.T) (meta.MetadataStorer, PosixOpts), versioning, allowOutside bool) *linkTest {
+	return newLinkTestWithOpts(t, mkMeta, versioning, allowOutside, false)
+}
+
+func newLinkTestWithOpts(t *testing.T, mkMeta func(t *testing.T) (meta.MetadataStorer, PosixOpts), versioning, allowOutside, noSymlinks bool) *linkTest {
 	t.Helper()
 	root := t.TempDir()
 	t.Chdir(root)
@@ -296,6 +300,7 @@ func newLinkTest(t *testing.T, mkMeta func(t *testing.T) (meta.MetadataStorer, P
 
 	storer, opts := mkMeta(t)
 	opts.AllowOutsideSymlinks = allowOutside
+	opts.NoSymlinks = noSymlinks
 	if versioning {
 		opts.VersioningDir = t.TempDir()
 	}
@@ -491,9 +496,11 @@ func objectCalls(ctx context.Context, p *Posix, bucket, uploadID string) []objec
 			if len(res.Error) != 1 {
 				return nil
 			}
-			denied := s3err.GetAPIError(s3err.ErrOutsideSymlinkObjectKey)
-			if *res.Error[0].Code == denied.Code && *res.Error[0].Message == denied.Description {
-				return denied
+			for _, code := range []s3err.ErrorCode{s3err.ErrOutsideSymlinkObjectKey, s3err.ErrSymlinkObjectKey} {
+				denied := s3err.GetAPIError(code)
+				if *res.Error[0].Code == denied.Code && *res.Error[0].Message == denied.Description {
+					return denied
+				}
 			}
 			return fmt.Errorf("%v: %v", *res.Error[0].Code, *res.Error[0].Message)
 		}},
@@ -569,6 +576,269 @@ func mkTestLinks(t *testing.T, dir string, links map[string]string) {
 	for name, target := range links {
 		if err := os.Symlink(target, filepath.Join(dir, filepath.FromSlash(name))); err != nil {
 			t.Skip(err)
+		}
+	}
+}
+
+// TestHasNoSymlinks checks that hasNoSymlinks accepts regular paths and
+// missing entries, and rejects every symbolic link (including links whose
+// target stays within the same bucket).
+func TestHasNoSymlinks(t *testing.T) {
+	top := t.TempDir()
+	bucket := filepath.Join(top, "bucket")
+	mkTestDirs(t, filepath.Join(bucket, "prefixA"), filepath.Join(bucket, "prefixB"), filepath.Join(top, "outside"))
+	mkTestFiles(t, map[string]string{
+		filepath.Join(bucket, "file"):                "root",
+		filepath.Join(bucket, "prefixA", "ok.txt"):   "allowed",
+		filepath.Join(bucket, "prefixB", "sec.txt"):  "sibling",
+		filepath.Join(top, "outside", "outside.txt"): "outside",
+	})
+	mkTestLinks(t, bucket, map[string]string{
+		"tofile":         "file",
+		"todir":          "prefixA",
+		"prefixA/escape": "../prefixB/sec.txt",
+		"prefixA/sibdir": "../prefixB",
+		"dangling":       "missing/file",
+		"abs":            filepath.Join(top, "outside", "outside.txt"),
+		"loop":           "loop",
+	})
+
+	for _, tc := range []struct {
+		rel  string
+		want bool
+	}{
+		{".", true},
+		{"file", true},
+		{"prefixA/ok.txt", true},
+		{"prefixA/missing.txt", true},
+		{"missing/sub/file", true},
+
+		{"..", false},
+		{"../outside/outside.txt", false},
+		{"prefixA/../../outside/outside.txt", false},
+		{"tofile", false},
+		{"todir", false},
+		{"todir/ok.txt", false},
+		{"prefixA/escape", false},
+		{"prefixA/sibdir", false},
+		{"prefixA/sibdir/sec.txt", false},
+		{"dangling", false},
+		{"dangling/below", false},
+		{"abs", false},
+		{"loop", false},
+	} {
+		if got := hasNoSymlinks(bucket, tc.rel); got != tc.want {
+			t.Errorf("hasNoSymlinks(%q) = %v, want %v", tc.rel, got, tc.want)
+		}
+	}
+}
+
+// TestNoSymlinksObjectKeys checks that with NoSymlinks, every object action
+// rejects both outside symlinks and in-bucket symlinks (including links
+// crossing sibling prefixes inside the same bucket) with AccessDenied, while
+// regular objects remain accessible.
+func TestNoSymlinksObjectKeys(t *testing.T) {
+	for mode, mkMeta := range metaModes(t) {
+		for _, versioning := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v/versioning=%v", mode, versioning), func(t *testing.T) {
+				ctx := context.Background()
+				lt := newLinkTestWithOpts(t, mkMeta, versioning, false, true)
+				p, bucket := lt.p, lt.bucket
+
+				if _, err := testPut(p, bucket, "prefixA/ok.txt", []byte("allowed"), nil, nil); err != nil {
+					t.Fatalf("put prefixA/ok.txt: %v", err)
+				}
+				if _, err := testPut(p, bucket, "prefixB/secret.txt", []byte("secret"), nil, nil); err != nil {
+					t.Fatalf("put prefixB/secret.txt: %v", err)
+				}
+				mkTestLinks(t, lt.bucketDir, map[string]string{
+					"prefixA/escape": "../prefixB/secret.txt",
+					"prefixA/sibdir": "../prefixB",
+				})
+
+				mp, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{Bucket: &bucket, Key: aws.String("upload")})
+				if err != nil {
+					t.Fatalf("create multipart upload: %v", err)
+				}
+				before := lt.snapshot(t)
+
+				inBucketSymlinkKeys := []string{
+					"dir/inlink", "indir", "indir/", "indir/safe.txt", "indir/new.txt",
+					"prefixA/escape", "prefixA/sibdir", "prefixA/sibdir/secret.txt",
+				}
+				denied := s3err.GetAPIError(s3err.ErrSymlinkObjectKey)
+				for _, key := range append(slices.Clone(lt.outsideKeys), inBucketSymlinkKeys...) {
+					for _, call := range objectCalls(ctx, p, bucket, mp.UploadId) {
+						if err := call.run(key); !errors.Is(err, denied) {
+							t.Errorf("%v on %q: got %v, want AccessDenied (ErrSymlinkObjectKey)", call.name, key, err)
+						}
+					}
+				}
+				if after := lt.snapshot(t); !maps.Equal(before, after) {
+					t.Errorf("files changed:\nbefore: %v\nafter:  %v", before, after)
+				}
+
+				// Regular objects still work
+				for key, want := range map[string]string{
+					"dir/safe.txt":   "safe",
+					"prefixA/ok.txt": "allowed",
+				} {
+					data, _ := getTestObject(t, p, bucket, key)
+					if string(data) != want {
+						t.Errorf("get %q = %q, want %q", key, data, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestNoSymlinksListings checks that with NoSymlinks, all symlinks (including
+// links staying inside the same bucket) are hidden from object listings and
+// common prefixes.
+func TestNoSymlinksListings(t *testing.T) {
+	for mode, mkMeta := range metaModes(t) {
+		t.Run(mode, func(t *testing.T) {
+			lt := newLinkTestWithOpts(t, mkMeta, true, false, true)
+
+			for _, tc := range []struct {
+				prefix string
+				want   []string
+			}{
+				{"", []string{"dir/safe.txt"}},
+				{"dir/", []string{"dir/safe.txt"}},
+				{"indir/", nil},
+				{"outdir/", nil},
+				{"reldir/", nil},
+			} {
+				for name, keys := range lt.listings(t, tc.prefix, "") {
+					if !slices.Equal(keys, tc.want) {
+						t.Errorf("%v with prefix %q = %v, want %v", name, tc.prefix, keys, tc.want)
+					}
+				}
+			}
+
+			for name, keys := range lt.listings(t, "", "/") {
+				if want := []string{"dir/"}; !slices.Equal(keys, want) {
+					t.Errorf("%v with delimiter = %v, want %v", name, keys, want)
+				}
+			}
+		})
+	}
+}
+
+// TestNoSymlinksConflictsWithAllowOutsideSymlinks checks that NoSymlinks and
+// AllowOutsideSymlinks cannot be enabled together.
+func TestNoSymlinksConflictsWithAllowOutsideSymlinks(t *testing.T) {
+	root := t.TempDir()
+	_, err := New(root, meta.NoMeta{}, PosixOpts{
+		AbsolutePaths:        true,
+		NoSymlinks:           true,
+		AllowOutsideSymlinks: true,
+	})
+	if err == nil {
+		t.Fatal("expected error when both NoSymlinks and AllowOutsideSymlinks are set")
+	}
+}
+
+// TestNoSymlinksWithBucketLinks checks that a symlinked bucket root allowed by
+// BucketLinks still serves regular objects while rejecting symlinks inside it.
+func TestNoSymlinksWithBucketLinks(t *testing.T) {
+	top := t.TempDir()
+	root := filepath.Join(top, "root")
+	targetBucket := filepath.Join(top, "real-bucket")
+	mkTestDirs(t, root, filepath.Join(targetBucket, "prefixA"), filepath.Join(targetBucket, "prefixB"))
+	mkTestFiles(t, map[string]string{
+		filepath.Join(targetBucket, "prefixA", "ok.txt"):     "ok",
+		filepath.Join(targetBucket, "prefixB", "secret.txt"): "secret",
+	})
+	if err := os.Symlink(targetBucket, filepath.Join(root, "linked")); err != nil {
+		t.Skip(err)
+	}
+	mkTestLinks(t, targetBucket, map[string]string{
+		"prefixA/escape": "../prefixB/secret.txt",
+	})
+
+	p, err := New(root, meta.NoMeta{}, PosixOpts{
+		AbsolutePaths: true,
+		BucketLinks:   true,
+		NoSymlinks:    true,
+	})
+	if err != nil {
+		t.Fatalf("new posix: %v", err)
+	}
+	t.Cleanup(p.Shutdown)
+
+	data, _ := getTestObject(t, p, "linked", "prefixA/ok.txt")
+	if string(data) != "ok" {
+		t.Fatalf("get regular object in linked bucket = %q, want %q", data, "ok")
+	}
+
+	ctx := context.Background()
+	_, err = p.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("linked"), Key: aws.String("prefixA/escape")})
+	if !errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+		t.Fatalf("get symlink inside linked bucket: got %v, want ErrSymlinkObjectKey", err)
+	}
+}
+
+// TestOpenNoSymlinks checks kernel-level no-symlink opening directly (without
+// going through validateObjectName) to verify TOCTOU protection.
+func TestOpenNoSymlinks(t *testing.T) {
+	top := t.TempDir()
+	bucket := filepath.Join(top, "bucket")
+	mkTestDirs(t, filepath.Join(bucket, "prefixA"), filepath.Join(bucket, "prefixB"))
+	mkTestFiles(t, map[string]string{
+		filepath.Join(bucket, "prefixA", "ok.txt"):     "allowed",
+		filepath.Join(bucket, "prefixB", "secret.txt"): "secret",
+	})
+	mkTestLinks(t, bucket, map[string]string{
+		"prefixA/escape": "../prefixB/secret.txt",
+		"prefixA/sibdir": "../prefixB",
+		"linkdir":        "prefixA",
+	})
+
+	f, err := openNoSymlinks(bucket, "prefixA/ok.txt", false)
+	if err != nil {
+		t.Fatalf("openNoSymlinks regular file: %v", err)
+	}
+	f.Close()
+
+	d, err := openNoSymlinks(bucket, "prefixA/", false)
+	if err != nil {
+		t.Fatalf("openNoSymlinks regular dir: %v", err)
+	}
+	d.Close()
+
+	if _, err := openNoSymlinks(bucket, "prefixA/missing.txt", false); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("openNoSymlinks missing file: got %v, want fs.ErrNotExist", err)
+	}
+	for _, rel := range []string{"", ".", "./"} {
+		f, err := openNoSymlinks(bucket, rel, false)
+		if f != nil {
+			f.Close()
+		}
+		if err == nil {
+			t.Errorf("openNoSymlinks(%q): expected error, got nil", rel)
+		}
+	}
+
+	denied := s3err.GetAPIError(s3err.ErrSymlinkObjectKey)
+	for _, rel := range []string{
+		"prefixA/escape",
+		"prefixA/sibdir",
+		"prefixA/sibdir/",
+		"prefixA/sibdir/secret.txt",
+		"linkdir",
+		"linkdir/",
+		"linkdir/ok.txt",
+		"../bucket/prefixA/ok.txt",
+	} {
+		f, err := openNoSymlinks(bucket, rel, false)
+		if f != nil {
+			f.Close()
+		}
+		if !errors.Is(err, denied) {
+			t.Errorf("openNoSymlinks(%q): got %v, want ErrSymlinkObjectKey", rel, err)
 		}
 	}
 }

@@ -89,6 +89,12 @@ move interfaces as well as support for tiered filesystems.`,
 				EnvVars:     []string{"VGW_ALLOW_OUTSIDE_SYMLINKS"},
 				Destination: &allowOutsideSymlinks,
 			},
+			&cli.BoolFlag{
+				Name:        "no-symlinks",
+				Usage:       "reject all symlinks inside a bucket (including links that stay within the same bucket), omit them from listings, and open object data without following symlinks (prevents symlink escapes across IAM prefix boundaries)",
+				EnvVars:     []string{"VGW_NO_SYMLINKS"},
+				Destination: &noSymlinks,
+			},
 			&cli.StringFlag{
 				Name:        "versioning-dir",
 				Usage:       "the directory path to enable bucket versioning",
@@ -184,6 +190,10 @@ func runScoutfs(ctx *cli.Context) error {
 		return fmt.Errorf("concurrency must be positive, got %d", actionsConcurrency)
 	}
 
+	if noSymlinks && allowOutsideSymlinks {
+		return fmt.Errorf("cannot use both --no-symlinks and --allow-outside-symlinks")
+	}
+
 	if scoutfsLockMode != string(posix.ObjectLockModeLocal) && scoutfsLockMode != string(posix.ObjectLockModeNone) {
 		return fmt.Errorf("invalid scoutfs object lock mode %q (want local or none)", scoutfsLockMode)
 	}
@@ -194,6 +204,7 @@ func runScoutfs(ctx *cli.Context) error {
 	opts.ChownGID = chowngid
 	opts.BucketLinks = bucketlinks
 	opts.AllowOutsideSymlinks = allowOutsideSymlinks
+	opts.NoSymlinks = noSymlinks
 	opts.DisableNoArchive = disableNoArchive
 	opts.VersioningDir = versioningDir
 	opts.ValidateBucketNames = DisableStrictBucketNames
