@@ -32,9 +32,13 @@ type ScoutfsOpts struct {
 	// BucketLinks enables symlinks to directories to be treated as buckets
 	BucketLinks bool
 	// AllowOutsideSymlinks follows the symlinks in a bucket that lead outside
-	// of the bucket directory, instead of rejecting the object keys through
-	// them
+	// of the bucket directory.
+	//
+	// Deprecated: use Symlinks: posix.SymlinkModeAll instead.
 	AllowOutsideSymlinks bool
+	// Symlinks selects how symbolic links inside a bucket are handled: inside
+	// (default), none, or all. See posix.PosixOpts.Symlinks.
+	Symlinks posix.SymlinkMode
 	//VersioningDir sets the version directory to enable object versioning
 	VersioningDir string
 	// NewDirPerm specifies the permission to set on newly created directories.
