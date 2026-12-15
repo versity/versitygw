@@ -13,7 +13,7 @@ name: vgw-webui-e2e
 
 services:
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406
     # The fixed hostname makes the issuer the same for the browser and the
     # gateway, whichever address they reach Keycloak at.
     command: start-dev --import-realm --hostname http://127.0.0.1:26180
@@ -38,7 +38,7 @@ services:
       retries: 90
 
   authentik-db:
-    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
     environment:
       POSTGRES_DB: authentik
       POSTGRES_USER: authentik
