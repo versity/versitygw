@@ -1442,10 +1442,11 @@ func PresignedAuth_absolute_form_non_http_scheme(s *S3Conf) error {
 }
 
 // An origin-form request-target starting with "//" and another bucket's host
-// can't point a presigned url at that bucket, even with a "://" in its
-// fragment: the whole target is the path, whose first segment, the bucket,
-// is empty, so no route matches it. S3 also keeps the whole target as the
-// path, and rejects the signature.
+// can't point a presigned url at that bucket. As on S3, the whole target is
+// the path, and the extra leading slash of a path-style path is dropped, so
+// the host is the bucket: the signature, checked for the path as it came,
+// doesn't match, and a host with a port isn't a valid bucket name, which is
+// checked first.
 func PresignedAuth_origin_form_another_bucket_host(s *S3Conf) error {
 	testName := "PresignedAuth_origin_form_another_bucket_host"
 	return requestTargetHandler(s, testName, func(bucket, otherBucket, obj string) error {
@@ -1454,12 +1455,32 @@ func PresignedAuth_origin_form_another_bucket_host(s *S3Conf) error {
 			return err
 		}
 
-		target := "//" + otherBucket + "." + u.Host + u.RequestURI() + "#://"
-		resp, err := sendRawRequest(s, http.MethodGet, target, u.Host, nil)
-		if err != nil {
-			return err
+		type check struct {
+			target string
+			err    s3err.S3Error
+		}
+		checks := []check{
+			{"//" + otherBucket + "." + u.Hostname() + u.RequestURI(), s3err.GetAPIError(s3err.ErrSignatureDoesNotMatch)},
+			// S3 takes a raw '#' as part of the path, but the gateway's
+			// http server rejects it in a request-target
+			{"//" + otherBucket + "." + u.Host + u.RequestURI() + "#://", s3err.GetAPIError(s3err.ErrCannotParseHTTPRequest)},
+		}
+		if u.Port() != "" {
+			// a bucket name has no port, which is checked before the
+			// signature
+			checks = append(checks, check{"//" + otherBucket + "." + u.Host + u.RequestURI(), s3err.GetBucketErr(s3err.ErrInvalidBucketName, otherBucket+"."+u.Host)})
 		}
 
-		return checkHTTPResponseApiErr(resp, s3err.GetMethodNotAllowedErr(http.MethodGet, s3err.ResourceTypeService, nil))
+		for _, c := range checks {
+			resp, err := sendRawRequest(s, http.MethodGet, c.target, u.Host, nil)
+			if err != nil {
+				return err
+			}
+			if err := checkHTTPResponseApiErr(resp, c.err); err != nil {
+				return fmt.Errorf("%s: %w", c.target, err)
+			}
+		}
+
+		return nil
 	})
 }

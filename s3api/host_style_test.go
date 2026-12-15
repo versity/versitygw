@@ -185,12 +185,13 @@ func captureStdout(t *testing.T, fn func()) string {
 // request can't be pointed at another bucket than the one signed for: not by
 // an absolute-form request-target ("GET http://host/path HTTP/1.1") naming
 // another host than the Host header, nor by an origin-form one starting with
-// another host ("//host/path#://"). The requests are served on a connection
-// to the gateway's http server, which rejects some request-targets before
-// any handler runs.
+// another host ("//host/path"). The requests are served on a connection to
+// the gateway's http server, which rejects some request-targets before any
+// handler runs.
 func TestHostStyleRoutesSignedHost(t *testing.T) {
 	const (
-		domain = "s3.example.test:7070"
+		host   = "s3.example.test"
+		domain = host + ":7070"
 		region = "us-east-1"
 	)
 	root := testAdminRoot
@@ -200,7 +201,7 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 		nil, nil, nil, nil,
 		WithConcurrencyLimiter(10, 10),
 		WithQuiet(),
-		WithHostStyle("s3.example.test"),
+		WithHostStyle(host),
 	)
 	if err != nil {
 		t.Fatalf("new s3 server: %v", err)
@@ -231,17 +232,25 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 	pathQuery := presign(true)
 	vhostQuery := presign(false)
 
-	// header-sign GetObject bucketa/key, path-style
+	// header-sign a GetObject of the url u, returning the signature headers
 	emptySum := sha256.Sum256(nil)
 	payloadHash := hex.EncodeToString(emptySum[:])
-	signed, _ := http.NewRequest(http.MethodGet, "http://"+domain+"/bucketa/key", nil)
-	signed.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if err := v4.NewSigner().SignHTTP(context.Background(), creds, signed, payloadHash, "s3", region, time.Now()); err != nil {
-		t.Fatalf("sign request: %v", err)
+	sign := func(u string) string {
+		t.Helper()
+		signed, _ := http.NewRequest(http.MethodGet, u, nil)
+		signed.Header.Set("X-Amz-Content-Sha256", payloadHash)
+		if err := v4.NewSigner().SignHTTP(context.Background(), creds, signed, payloadHash, "s3", region, time.Now()); err != nil {
+			t.Fatalf("sign request: %v", err)
+		}
+		return "Authorization: " + signed.Header.Get("Authorization") + "\r\n" +
+			"X-Amz-Date: " + signed.Header.Get("X-Amz-Date") + "\r\n" +
+			"X-Amz-Content-Sha256: " + payloadHash + "\r\n"
 	}
-	signedHeaders := "Authorization: " + signed.Header.Get("Authorization") + "\r\n" +
-		"X-Amz-Date: " + signed.Header.Get("X-Amz-Date") + "\r\n" +
-		"X-Amz-Content-Sha256: " + payloadHash + "\r\n"
+	// GetObject bucketa/key, path-style
+	signedHeaders := sign("http://" + domain + "/bucketa/key")
+	// the same, with an extra leading slash, which S3 drops from a
+	// path-style path, but signs
+	slashSignedHeaders := sign("http://" + domain + "//bucketa/key")
 
 	tests := []struct {
 		name       string
@@ -313,13 +322,32 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 			want:       "InvalidURI",
 		},
 		{
-			// the whole target is the path, whose first segment, the
-			// bucket, is empty, so no route matches it
+			// the whole target is the path, the extra leading slash
+			// dropped: its first segment, the host, is the bucket, and
+			// the signature is checked for the path as it came
 			name:       "path-style presigned, origin-form starting with another bucket's host",
+			target:     "//bucketb." + host + "/bucketa/key?" + pathQuery,
+			host:       domain,
+			wantStatus: http.StatusForbidden,
+			want:       "SignatureDoesNotMatch",
+		},
+		{
+			// a bucket name has no port: S3 checks it before the
+			// signature
+			name:       "path-style presigned, origin-form starting with another bucket's host and port",
+			target:     "//bucketb." + domain + "/bucketa/key?" + pathQuery,
+			host:       domain,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
+		},
+		{
+			// S3 takes a raw '#' as a character of the path, but the
+			// http server rejects it in a request-target
+			name:       "path-style presigned, origin-form starting with another bucket's host, with a raw '#'",
 			target:     "//bucketb." + domain + "/bucketa/key?" + pathQuery + "#://",
 			host:       domain,
-			wantStatus: http.StatusMethodNotAllowed,
-			want:       "MethodNotAllowed",
+			wantStatus: http.StatusBadRequest,
+			want:       "BadRequest",
 		},
 		{
 			name:       "virtual-hosted-style presigned",
@@ -360,11 +388,51 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 		},
 		{
 			name:       "header-signed, origin-form starting with another bucket's host",
+			target:     "//bucketb." + host + "/bucketa/key",
+			host:       domain,
+			headers:    signedHeaders,
+			wantStatus: http.StatusForbidden,
+			want:       "SignatureDoesNotMatch",
+		},
+		{
+			name:       "header-signed, origin-form starting with another bucket's host, with a raw '#'",
 			target:     "//bucketb." + domain + "/bucketa/key#://",
 			host:       domain,
 			headers:    signedHeaders,
-			wantStatus: http.StatusMethodNotAllowed,
-			want:       "MethodNotAllowed",
+			wantStatus: http.StatusBadRequest,
+			want:       "BadRequest",
+		},
+		{
+			name:       "header-signed, path-style with an extra leading slash",
+			target:     "//bucketa/key",
+			host:       domain,
+			headers:    slashSignedHeaders,
+			wantStatus: http.StatusOK,
+			want:       "bucketa/key",
+		},
+		{
+			// the signature is checked for the path as it came
+			name:       "header-signed, path-style with an extra leading slash signed without it",
+			target:     "//bucketa/key",
+			host:       domain,
+			headers:    signedHeaders,
+			wantStatus: http.StatusForbidden,
+			want:       "SignatureDoesNotMatch",
+		},
+		{
+			name:       "path-style with two extra leading slashes",
+			target:     "///bucketa/key",
+			host:       domain,
+			headers:    slashSignedHeaders,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
+		},
+		{
+			name:       "path-style with only slashes",
+			target:     "//",
+			host:       domain,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
 		},
 	}
 
