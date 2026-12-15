@@ -45,6 +45,7 @@ func TestAuthentication(ts *TestState) {
 	ts.Run(Authentication_absolute_form_request_target)
 	ts.Run(Authentication_absolute_form_another_bucket_host)
 	ts.Run(Authentication_origin_form_another_bucket_host)
+	ts.Run(Authentication_path_style_extra_leading_slash)
 }
 
 func TestPresignedAuthentication(ts *TestState) {
@@ -2821,6 +2822,7 @@ func GetIntTests() IntTests {
 		"Authentication_absolute_form_request_target":                                      Authentication_absolute_form_request_target,
 		"Authentication_absolute_form_another_bucket_host":                                 Authentication_absolute_form_another_bucket_host,
 		"Authentication_origin_form_another_bucket_host":                                   Authentication_origin_form_another_bucket_host,
+		"Authentication_path_style_extra_leading_slash":                                    Authentication_path_style_extra_leading_slash,
 		"IAMAuth_invalid_auth_header":                                                      IAMAuth_invalid_auth_header,
 		"IAMAuth_unsupported_signature_version":                                            IAMAuth_unsupported_signature_version,
 		"IAMAuth_malformed_component":                                                      IAMAuth_malformed_component,

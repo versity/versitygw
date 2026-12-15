@@ -67,8 +67,8 @@ func printError(prefix prefix, er error) {
 func LogFiberRequestDetails(ctx fiber.Ctx) {
 	// Log the full request url, with sensitive query parameter values
 	// redacted (ctx.OriginalURL() would print them in the clear). For a
-	// virtual-hosted-style request, log the path the client sent, not the
-	// bucket-prefixed one the host-style parser routes by.
+	// virtual-hosted-style request, or a path-style one with an extra leading
+	// slash, log the path the client sent, not the one the gateway routes by.
 	path := ctx.Path()
 	if orig, ok := httpctx.ContextKeyOriginalURIPath.Get(ctx).(string); ok {
 		path = orig

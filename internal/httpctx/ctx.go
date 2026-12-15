@@ -16,6 +16,7 @@ package httpctx
 
 import (
 	"strings"
+	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
@@ -28,7 +29,8 @@ import (
 // returns that normalized path, an override included. An S3 path names a
 // bucket and an object key, and S3 takes the key as it is: "a/../b",
 // "x/." and "a%41" are keys of their own. Ctx keeps a path set by Path as
-// it is and has fiber route routePath of it instead.
+// it is and has fiber route routePath of it instead, and Params maps the
+// route parameters fiber cuts from routePath back to it.
 type Ctx struct {
 	*fiber.DefaultCtx
 	path    string
@@ -63,11 +65,30 @@ func (c *Ctx) Path(override ...string) string {
 	return c.DefaultCtx.Path()
 }
 
+// Params returns the route parameter key out of the path set by Path. Fiber
+// cuts the parameters out of the path it routed, routePath of it, which has
+// the same length: a parameter at an offset of the routed path is the same
+// bytes of path, unmasked.
+func (c *Ctx) Params(key string, defaultValue ...string) string {
+	val := c.DefaultCtx.Params(key, defaultValue...)
+	if !c.hasPath {
+		return val
+	}
+	routed := c.DefaultCtx.Path()
+	if len(routed) != len(c.path) {
+		return val
+	}
+	if off, ok := offsetIn(routed, val); ok {
+		return c.path[off : off+len(val)]
+	}
+	return val
+}
+
 // routePath returns path with the bytes fiber's normalization changes
 // replaced: every '%' and the dots of a "." or ".." segment are '_'. Fiber
-// matches a route on the routed path but takes the route parameters from
-// Path at the offsets of the match, so the two have the same length and
-// the parameters hold the bytes of path.
+// matches a route on the routed path and cuts the route parameters out of
+// it, so the two have the same length and Params finds a parameter of path
+// at the offset of the routed one.
 func routePath(path string) string {
 	if !strings.Contains(path, "%") && !strings.Contains(path, "/.") {
 		return path
@@ -90,4 +111,20 @@ func routePath(path string) string {
 		i = j + 1
 	}
 	return string(b)
+}
+
+// offsetIn returns the offset of sub in s when sub shares s's bytes, as a
+// route parameter shares those of the path fiber cut it from. A copy, such
+// as a default value or a parameter under fiber's Immutable setting, is
+// not found.
+func offsetIn(s, sub string) (int, bool) {
+	if sub == "" || len(sub) > len(s) {
+		return 0, false
+	}
+	base := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	p := uintptr(unsafe.Pointer(unsafe.StringData(sub)))
+	if p < base || p-base > uintptr(len(s)-len(sub)) {
+		return 0, false
+	}
+	return int(p - base), true
 }
