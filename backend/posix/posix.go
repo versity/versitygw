@@ -5520,6 +5520,12 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		if err != nil {
 			return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part internal crc64nvme", err)
 		}
+	} else if mpIsCrc64 && mpChecksums.Type == "" {
+		// completion reads the internal crc64nvme when the checksum type is omitted
+		err := p.meta.StoreAttribute(f.File(), *upi.Bucket, partPath, partCrc64nvme, []byte(hashRdr.Sum()))
+		if err != nil {
+			return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part internal crc64nvme", err)
+		}
 	}
 
 	var etag string
