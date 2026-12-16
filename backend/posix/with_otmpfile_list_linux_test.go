@@ -29,7 +29,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/versity/versitygw/s3response"
+	"golang.org/x/sys/unix"
 )
 
 // TestOverwriteTempNameHiddenFromList checks that replacing an object does
@@ -170,73 +173,77 @@ func TestOverwriteTempNameHiddenFromList(t *testing.T) {
 	}
 }
 
-// TestOverwriteNestedRaceWithDelete checks that overwriting a nested key
-// while another goroutine deletes it does not fail when removeParents removes
-// the parent directory between linking the temporary name in .sgwtmp and
-// renaming it onto the object.
+// TestOverwriteNestedRaceWithDelete deletes a nested key between linking the
+// overwrite's temporary name in .sgwtmp and renaming it onto the object, when
+// removeParents removes the object's directory. The overwrite must still
+// succeed. It also fails the rename, which must fail the PUT and leave no
+// temporary name behind.
 func TestOverwriteNestedRaceWithDelete(t *testing.T) {
-	p := newTestPosix(t, metaModes(t)["xattr"])
-	bucket := "bucket"
-	createTestBucket(t, p, bucket)
-	skipWithoutOTmpfile(t, p.BucketPath(bucket))
+	for _, tc := range []struct {
+		name      string
+		renameErr error
+	}{
+		{name: "delete before rename"},
+		{name: "rename fails", renameErr: unix.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPosix(t, metaModes(t)["xattr"])
+			bucket := "bucket"
+			createTestBucket(t, p, bucket)
+			skipWithoutOTmpfile(t, p.BucketPath(bucket))
 
-	ctx := context.Background()
-	key := "a/b/k"
-	const (
-		writers    = 4
-		deleters   = 2
-		iterations = 200
-	)
-	var putErr atomic.Value
-	stop := make(chan struct{})
-	var delWG sync.WaitGroup
-	for range deleters {
-		delWG.Add(1)
-		go func() {
-			defer delWG.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				_, _ = p.DeleteObject(ctx, &s3.DeleteObjectInput{
-					Bucket: &bucket,
-					Key:    &key,
-				})
-			}
-		}()
-	}
-
-	var putWG sync.WaitGroup
-	for w := range writers {
-		putWG.Add(1)
-		go func(id int) {
-			defer putWG.Done()
-			for i := range iterations {
-				if putErr.Load() != nil {
-					return
-				}
-				body := fmt.Sprintf("w%d-%d", id, i)
+			ctx := context.Background()
+			key := "a/b/k"
+			put := func(body string) error {
 				_, err := p.PutObject(ctx, s3response.PutObjectInput{
 					Bucket:        &bucket,
 					Key:           &key,
 					Body:          strings.NewReader(body),
 					ContentLength: aws.Int64(int64(len(body))),
 				})
-				if err != nil {
-					putErr.CompareAndSwap(nil, fmt.Errorf("writer %d iter %d: %w", id, i, err))
-					return
-				}
+				return err
 			}
-		}(w)
-	}
-	putWG.Wait()
-	close(stop)
-	delWG.Wait()
+			require.NoError(t, put("old"))
 
-	if err := putErr.Load(); err != nil {
-		t.Fatalf("PutObject failed during delete race: %v", err)
+			orig := renameat
+			t.Cleanup(func() { renameat = orig })
+			calls := 0
+			renameat = func(olddirfd int, oldpath string, newdirfd int, newpath string) error {
+				calls++
+				if tc.renameErr != nil {
+					return tc.renameErr
+				}
+				if calls == 1 {
+					_, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+						Bucket: &bucket,
+						Key:    &key,
+					})
+					assert.NoError(t, err)
+					assert.NoDirExists(t, filepath.Dir(p.ObjectPath(bucket, key)))
+				}
+				return orig(olddirfd, oldpath, newdirfd, newpath)
+			}
+
+			err := put("new")
+			require.NotZero(t, calls, "the overwrite did not go through renameat")
+			want := "new"
+			if tc.renameErr != nil {
+				assert.ErrorIs(t, err, tc.renameErr)
+				want = "old"
+			} else {
+				assert.NoError(t, err)
+			}
+
+			got, readErr := os.ReadFile(p.ObjectPath(bucket, key))
+			assert.NoError(t, readErr)
+			assert.Equal(t, want, string(got))
+
+			entries, readErr := os.ReadDir(filepath.Join(p.BucketPath(bucket), MetaTmpDir))
+			require.NoError(t, readErr)
+			for _, e := range entries {
+				assert.NotContains(t, e.Name(), ".sgwtmp.")
+			}
+		})
 	}
 }
 

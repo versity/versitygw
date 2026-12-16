@@ -77,6 +77,10 @@ const maxTmpDirRetries = 3
 // openat opens the O_TMPFILE, a variable so that tests can make it fail
 var openat = unix.Openat
 
+// renameat renames an overwrite's linked temporary name onto the object, a
+// variable so that tests can run code before it or make it fail
+var renameat = unix.Renameat
+
 // openTmpFileIn opens an O_TMPFILE in otmpDir, or a named temporary file in
 // tmpDir when O_TMPFILE is disabled or not supported by the filesystem. A
 // named file is never made in otmpDir, where it could be listed before it is
@@ -466,7 +470,7 @@ const (
 // O_TMPFILE.
 func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename string) error {
 	if tmp.linkedPath != "" {
-		if err := unix.Renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
+		if err := renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
 			return fmt.Errorf("overwriting renameat failed: %w", err)
 		}
 		tmp.linkedPath = ""
@@ -478,20 +482,7 @@ func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename s
 		return err
 	}
 
-	var linkedPath string
-	if tmp.tmpDir != "" {
-		// O_PATH: linkat needs write and search permission on the
-		// directory, not read permission. Any error opening tmpDir or
-		// linking into it falls back to the object's directory so that
-		// errors like ENOTDIR/ESTALE from .sgwtmp do not reach publishInDir.
-		if tmpFd, err := unix.Open(tmp.tmpDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
-			tmpName, err := linkTempName(procdirFd, tmpFd, fdName, tmp.objname)
-			unix.Close(tmpFd)
-			if err == nil {
-				linkedPath = filepath.Join(tmp.tmpDir, tmpName)
-			}
-		}
-	}
+	linkedPath := tmp.linkInTmpDir(procdirFd, fdName)
 	if linkedPath == "" {
 		tmpName, err := linkTempName(procdirFd, dirFd, fdName, tmp.objname)
 		if err != nil {
@@ -501,11 +492,35 @@ func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename s
 	}
 	tmp.linkedPath = linkedPath
 
-	if err := unix.Renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
+	if err := renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
 		return fmt.Errorf("overwriting renameat failed: %w", err)
 	}
 	tmp.linkedPath = ""
 	return nil
+}
+
+// linkInTmpDir links the O_TMPFILE under a temporary name in tmp.tmpDir and
+// returns the linked path, or "" when tmpDir is unset or can't be used. Any
+// error opening tmpDir or linking into it means the caller links in the
+// object's directory, so errors like ENOTDIR/ESTALE from .sgwtmp do not reach
+// publishInDir.
+func (tmp *tmpfile) linkInTmpDir(procdirFd int, fdName string) string {
+	if tmp.tmpDir == "" {
+		return ""
+	}
+	// O_PATH: linkat needs write and search permission on the directory,
+	// not read permission
+	tmpFd, err := unix.Open(tmp.tmpDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ""
+	}
+	defer unix.Close(tmpFd)
+
+	tmpName, err := linkTempName(procdirFd, tmpFd, fdName, tmp.objname)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(tmp.tmpDir, tmpName)
 }
 
 // overwriteTempName is one directory entry, unique across the bucket. The

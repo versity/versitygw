@@ -4142,6 +4142,8 @@ func GetIntTests() IntTests {
 		"ListObjects_race_with_prefix_removal":                                             ListObjects_race_with_prefix_removal,
 		"HeadObject_GetObject_race_with_delete":                                            HeadObject_GetObject_race_with_delete,
 		"GetObject_etag_race_with_put":                                                     GetObject_etag_race_with_put,
+		"ListObjectsV2_race_with_overwrite":                                                ListObjectsV2_race_with_overwrite,
+		"PutObject_race_with_delete_same_key":                                              PutObject_race_with_delete_same_key,
 		"DeleteObject_race_with_delete":                                                    DeleteObject_race_with_delete,
 		"PutObject_reserved_key":                                                           PutObject_reserved_key,
 		"CreateMultipartUpload_reserved_key":                                               CreateMultipartUpload_reserved_key,
