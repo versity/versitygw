@@ -14,8 +14,26 @@
 # It brings up two processes: a standalone IAM service holding every user,
 # role, policy and secret, and an s3 gateway that reaches its private
 # endpoints over mTLS for signing keys and policy decisions.
+#
+# Usage: runoidctests.sh [--stateless-sessions]
+#
+# By default the IAM service stores every session it issues. With
+# --stateless-sessions it is started with a session token key and
+# --stateless-sessions instead, so that a session lives only in its sealed
+# session token.
 
 set -Eeuo pipefail
+
+STATELESS_SESSIONS=false
+for arg in "$@"; do
+	case "$arg" in
+	--stateless-sessions) STATELESS_SESSIONS=true ;;
+	*)
+		echo "usage: $0 [--stateless-sessions]" >&2
+		exit 1
+		;;
+	esac
+done
 
 readonly IAM_PORT=7078
 readonly IAM_PRIVATE_PORT=7079
@@ -75,13 +93,27 @@ mkdir -p "$IAM_DIR" "$GW_DIR"
 # address --iam-standalone-endpoint names.
 ./genmtlscerts.sh "$CERT_DIR" 127.0.0.1
 
+# Extra flags for the IAM service and for the test command, both empty unless
+# the sessions are stateless. They are expanded as ${array[@]+"${array[@]}"}
+# because bash before 4.4 treats an empty array as unset under "set -u".
+IAM_SESSION_FLAGS=()
+TEST_SESSION_FLAGS=()
+if $STATELESS_SESSIONS; then
+	echo "Generating a session token key: the IAM service issues stateless sessions"
+	SESSION_TOKEN_KEYS="$CERT_DIR/session-token.keys"
+	(umask 077 && openssl rand -base64 32 >"$SESSION_TOKEN_KEYS")
+	IAM_SESSION_FLAGS=(--session-token-keys "$SESSION_TOKEN_KEYS" --stateless-sessions)
+	TEST_SESSION_FLAGS=(--iam-session-token-keys "$SESSION_TOKEN_KEYS")
+fi
+
 echo "Starting the standalone IAM service"
 ./versitygw --health /healthz -p ":$IAM_PORT" -a user -s pass iam \
 	--dir "$IAM_DIR" \
 	--private-ports "127.0.0.1:$IAM_PRIVATE_PORT" \
 	--private-cert "$CERT_DIR/iam-server.pem" \
 	--private-cert-key "$CERT_DIR/iam-server.key" \
-	--private-client-ca "$CERT_DIR/ca.pem" &
+	--private-client-ca "$CERT_DIR/ca.pem" \
+	${IAM_SESSION_FLAGS[@]+"${IAM_SESSION_FLAGS[@]}"} &
 IAM_PID=$!
 wait_for_server "IAM API server" "http://127.0.0.1:$IAM_PORT/healthz" "$IAM_PID"
 
@@ -102,4 +134,5 @@ echo "Running the tests that need a real OIDC identity provider"
 ./versitygw test -a user -s pass \
 	-e "http://127.0.0.1:$GW_PORT" \
 	--iam-endpoint "http://127.0.0.1:$IAM_PORT" \
+	${TEST_SESSION_FLAGS[@]+"${TEST_SESSION_FLAGS[@]}"} \
 	s3-iam-session

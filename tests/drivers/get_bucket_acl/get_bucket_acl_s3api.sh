@@ -42,23 +42,12 @@ get_check_acl_after_policy() {
     log 2 "incorrect permission: $permission"
     return 1
   fi
-  if [[ $DIRECT == "true" ]]; then
-    if ! uri=$(echo "$second_grantee" | jq -r ".URI" 2>&1); then
-      log 2 "error getting uri: $uri"
-      return 1
-    fi
-    if [[ $uri != "http://acs.amazonaws.com/groups/global/AllUsers" ]]; then
-      log 2 "unexpected URI: $uri"
-      return 1
-    fi
-  else
-    if ! id=$(echo "$second_grantee" | jq -r ".ID" 2>&1); then
-      log 2 "error getting ID: $id"
-      return 1
-    fi
-    if [[ $id != "all-users" ]]; then
-      log 2 "unexpected ID: $id"
-      return 1
-    fi
+  if ! uri=$(echo "$second_grantee" | jq -r ".URI" 2>&1); then
+    log 2 "error getting uri: $uri"
+    return 1
+  fi
+  if [[ $uri != "http://acs.amazonaws.com/groups/global/AllUsers" ]]; then
+    log 2 "unexpected URI: $uri"
+    return 1
   fi
 }

@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,7 +61,17 @@ const (
 	policyErrInvalidConditionKey     = policyErr("Policy has an invalid condition key")
 	policyErrConditionActionMismatch = policyErr("Conditions do not apply to combination of actions and resources in statement")
 	policyErrInvalidIPCondition      = policyErr("Invalid IP address in Conditions")
+	policyErrTooLarge                = policyErr("Normalized policy document exceeds the maximum allowed size of 20480 bytes")
 )
+
+// maxNormalizedPolicyBytes is the largest bucket policy S3 stores, measured
+// as normalized JSON: the whitespace between its tokens does not count.
+const maxNormalizedPolicyBytes = 20480
+
+// ErrPolicyTooLarge refuses a bucket policy over maxNormalizedPolicyBytes.
+// S3 refuses a PutBucketPolicy body too large to be normalized with it as
+// well, whatever the policy in it would normalize to.
+var ErrPolicyTooLarge = getMalformedPolicyError(policyErrTooLarge)
 
 type BucketPolicy struct {
 	Version   PolicyVersion      `json:"Version"`
@@ -122,9 +133,10 @@ func (bp *BucketPolicy) Validate(bucket string, iam IAMService) error {
 // stored before that validation existed, or naming a future operator the
 // gateway doesn't yet recognize.
 func (bp *BucketPolicy) decisionFor(acc Account, action Action, resource string, condCtx map[string][]string, normalizeObjectKey objectKeyNormalizer) policyDecision {
+	condCtx, unknownKeys := accountConditionContext(acc, condCtx)
 	var isAllowed bool
 	for _, statement := range bp.Statement {
-		matched, evaluable := statement.findMatch(acc, action, resource, condCtx, bp.Version, normalizeObjectKey)
+		matched, evaluable := statement.findMatch(acc, action, resource, condCtx, unknownKeys, bp.Version, normalizeObjectKey)
 		if !evaluable {
 			return policyDecisionDeny
 		}
@@ -236,9 +248,17 @@ func (bpi *BucketPolicyItem) Validate(bucket string, iam IAMService) error {
 // this request, and — only when they do — whether its Condition block holds
 // against condCtx. matched is only meaningful when evaluable is true; see
 // condition.Evaluate and decisionFor's fail-closed handling of evaluable =false.
-func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource string, condCtx map[string][]string, version PolicyVersion, normalizeObjectKey objectKeyNormalizer) (matched bool, evaluable bool) {
+//
+// unknownKeys are keys describing acc whose values the gateway does not know
+// (see accountConditionContext). A clause testing one is taken to hold in a
+// Deny and to fail in an Allow, so not knowing them can only refuse a
+// request that knowing them might have let through, never the reverse.
+func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource string, condCtx map[string][]string, unknownKeys []string, version PolicyVersion, normalizeObjectKey objectKeyNormalizer) (matched bool, evaluable bool) {
 	if !(bpi.matchesPrincipal(acc) && bpi.Actions.FindMatch(action) && bpi.Resources.FindMatch(resource, normalizeObjectKey)) {
 		return false, true
+	}
+	if len(unknownKeys) > 0 {
+		return condition.EvaluateAssuming(bpi.Condition, condCtx, string(version), unknownKeys, bpi.Effect == BucketPolicyAccessTypeDeny)
 	}
 	return condition.Evaluate(bpi.Condition, condCtx, string(version))
 }
@@ -312,6 +332,12 @@ func ParsePolicyDocument(data []byte) (*BucketPolicy, error) {
 func ValidatePolicyDocument(policyBin []byte, bucket string, iam IAMService) error {
 	if len(policyBin) == 0 || policyBin[0] != '{' {
 		return getMalformedPolicyError(policyErrInvalidFirstChar)
+	}
+	// a document that is not valid JSON has no normalized form, and is
+	// refused as such by the parser below
+	var normalized bytes.Buffer
+	if json.Compact(&normalized, policyBin) == nil && normalized.Len() > maxNormalizedPolicyBytes {
+		return ErrPolicyTooLarge
 	}
 	policy, err := ParsePolicyDocument(policyBin)
 	if err != nil {

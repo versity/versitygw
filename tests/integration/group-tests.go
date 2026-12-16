@@ -45,6 +45,7 @@ func TestAuthentication(ts *TestState) {
 	ts.Run(Authentication_absolute_form_request_target)
 	ts.Run(Authentication_absolute_form_another_bucket_host)
 	ts.Run(Authentication_origin_form_another_bucket_host)
+	ts.Run(Authentication_path_style_extra_leading_slash)
 }
 
 func TestPresignedAuthentication(ts *TestState) {
@@ -69,6 +70,7 @@ func TestPresignedAuthentication(ts *TestState) {
 	ts.Run(PresignedAuth_negative_expiration_query_param)
 	ts.Run(PresignedAuth_exceeding_expiration_query_param)
 	ts.Run(PresignedAuth_expired_request)
+	ts.Run(PresignedAuth_not_yet_valid_request)
 	ts.Run(PresignedAuth_incorrect_secret_key)
 	ts.Run(PresignedAuth_sigv2_not_supported)
 	ts.Run(PresignedAuth_PutObject_success)
@@ -80,10 +82,12 @@ func TestPresignedAuthentication(ts *TestState) {
 		ts.Run(PresignedAuth_Put_GetObject_with_UTF8_chars)
 	}
 	ts.Run(PresignedAuth_UploadPart)
+	ts.Run(PresignedAuth_PutObject_multipart_form_data_body)
 	ts.Run(PresignedAuth_absolute_form_request_target)
 	ts.Run(PresignedAuth_absolute_form_another_bucket_host)
 	ts.Run(PresignedAuth_absolute_form_another_host)
 	ts.Run(PresignedAuth_absolute_form_userinfo_host)
+	ts.Run(PresignedAuth_userinfo_host_header)
 	ts.Run(PresignedAuth_absolute_form_empty_host)
 	ts.Run(PresignedAuth_absolute_form_non_http_scheme)
 	ts.Run(PresignedAuth_origin_form_another_bucket_host)
@@ -108,6 +112,7 @@ func TestCreateBucket(ts *TestState) {
 	ts.Run(CreateBucket_duplicate_keys)
 	ts.Run(CreateBucket_tag_count_limit)
 	ts.Run(CreateBucket_invalid_canned_acl)
+	ts.Run(CreateBucket_body_size_limit)
 }
 
 func TestHeadBucket(ts *TestState) {
@@ -140,6 +145,7 @@ func TestPutBucketOwnershipControls(ts *TestState) {
 	ts.Run(PutBucketOwnershipControls_invalid_ownership)
 	ts.Run(PutBucketOwnershipControls_empty_rules)
 	ts.Run(PutBucketOwnershipControls_success)
+	ts.Run(PutBucketOwnershipControls_body_size_limit)
 }
 
 func TestGetBucketOwnershipControls(ts *TestState) {
@@ -163,6 +169,7 @@ func TestPutBucketTagging(ts *TestState) {
 	ts.Run(PutBucketTagging_multibyte_tags)
 	ts.Run(PutBucketTagging_success)
 	ts.Run(PutBucketTagging_success_status)
+	ts.Run(PutBucketTagging_body_size_limit)
 }
 
 func TestGetBucketTagging(ts *TestState) {
@@ -233,9 +240,11 @@ func TestPutObject(ts *TestState) {
 	}
 	ts.Run(PutObject_invalid_credentials)
 	ts.Run(PutObject_invalid_object_names)
-	// posix can't store keys holding dot segments, see PutObject_dot_segment_key
+	// posix can't store keys holding dot segments or empty segments, see
+	// PutObject_dot_segment_key and PutObject_empty_segment_key
 	if ts.conf.azureTests {
 		ts.Run(PutObject_dot_segment_object_names)
+		ts.Run(PutObject_empty_segment_object_names)
 	}
 	ts.Run(PutObject_object_acl_not_supported)
 	ts.Run(PutObject_long_metadata)
@@ -254,6 +263,7 @@ func TestHeadObject(ts *TestState) {
 	ts.Run(HeadObject_zero_len_with_range)
 	ts.Run(HeadObject_dir_with_range)
 	ts.Run(HeadObject_conditional_reads)
+	ts.Run(HeadObject_conditional_reads_date_formats)
 	ts.Run(HeadObject_not_modified_headers)
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
@@ -301,6 +311,8 @@ func TestGetObject(ts *TestState) {
 	ts.Run(GetObject_invalid_parent)
 	ts.Sync(GetObject_large_object)
 	ts.Run(GetObject_conditional_reads)
+	ts.Run(GetObject_conditional_reads_repeated_header_lines)
+	ts.Run(GetObject_conditional_reads_date_formats)
 	ts.Run(GetObject_not_modified_headers)
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
@@ -368,6 +380,7 @@ func TestListObjectsV2(ts *TestState) {
 	ts.Run(ListObjectsV2_single_dir_object_with_delim_and_prefix)
 	ts.Run(ListObjectsV2_truncated_common_prefixes)
 	ts.Run(ListObjectsV2_all_objs_max_keys)
+	ts.Run(ListObjectsV2_max_keys_0)
 	ts.Run(ListObjectsV2_exceeding_max_keys)
 	ts.Run(ListObjectsV2_list_all_objs)
 	ts.Run(ListObjectsV2_full_pagination)
@@ -384,12 +397,14 @@ func TestListObjectsV2(ts *TestState) {
 	ts.Run(ListObjectsV2_mp_masking_start_after)
 	ts.Run(ListObjectsV2_mp_masking_truncation)
 	ts.Run(ListObjectsV2_mp_masking_delimiter)
+	ts.Run(ListObjectsV2_ignores_request_body)
 }
 
 // VD stands for Versioning Disabled
 func TestListObjectVersions_VD(ts *TestState) {
 	ts.Run(ListObjectVersions_VD_success)
 	ts.Run(ListObjectVersions_VD_key_marker)
+	ts.Run(ListObjectVersions_VD_max_keys_0)
 }
 
 func TestDeleteObject(ts *TestState) {
@@ -402,6 +417,9 @@ func TestDeleteObject(ts *TestState) {
 	ts.Run(DeleteObject_conditional_wildcard)
 	ts.Run(DeleteObject_conditional_non_existing_object)
 	ts.Run(DeleteObject_conditional_with_version_id)
+	ts.Run(DeleteObject_conditional_date_formats)
+	ts.Run(DeleteObject_conditional_size_formats)
+	ts.Run(DeleteObject_conditional_invalid_values)
 	ts.Run(DeleteObject_success)
 	ts.Run(DeleteObject_success_status_code)
 	ts.Run(DeleteObject_incorrect_expected_bucket_owner)
@@ -421,20 +439,25 @@ func TestDeleteObjects(ts *TestState) {
 	ts.Run(DeleteObjects_invalid_last_modified_time)
 	ts.Run(DeleteObjects_key_limit)
 	ts.Run(DeleteObjects_invalid_object_keys)
+	ts.Run(DeleteObjects_body_size_limit)
 }
 
 func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_non_existing_dst_bucket)
 	ts.Run(CopyObject_not_owned_source_bucket)
+	ts.Run(CopyObject_incorrect_expected_bucket_owner)
+	ts.Run(CopyObject_expected_bucket_owner)
 	ts.Run(CopyObject_copy_to_itself)
 	ts.Run(CopyObject_copy_to_itself_invalid_directive)
 	ts.Run(CopyObject_should_replace_tagging)
 	ts.Run(CopyObject_should_copy_tagging)
 	ts.Run(CopyObject_invalid_tagging_directive)
+	ts.Run(CopyObject_range_headers)
 	ts.Run(CopyObject_to_itself_with_new_metadata)
 	ts.Run(CopyObject_long_metadata)
 	ts.Run(CopyObject_copy_source_starting_with_slash)
 	ts.Run(CopyObject_invalid_copy_source)
+	ts.Run(CopyObject_copy_source_encoded_version_id_separator)
 	ts.Run(CopyObject_non_existing_dir_object)
 	ts.Run(CopyObject_should_copy_meta_props)
 	ts.Run(CopyObject_should_not_copy_website_redirect_without_user_metadata)
@@ -448,6 +471,7 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_with_legal_hold)
 	ts.Run(CopyObject_with_retention_lock)
 	ts.Run(CopyObject_conditional_reads)
+	ts.Run(CopyObject_conditional_reads_date_formats)
 	ts.Run(CopyObject_conditional_writes)
 	ts.Run(CopyObject_conditional_writes_precedence)
 	ts.Run(CopyObject_object_acl_not_supported)
@@ -465,7 +489,9 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_success)
 	ts.Run(CopyObject_sse_c_invalid_copy_source_headers)
 	ts.Run(CopyObject_cross_bucket_server_side_copy)
+	ts.Run(CopyObject_source_bucket_expected_owner)
 	ts.Run(CopyObject_incorrect_source_bucket_expected_owner)
+	ts.Run(CopyObject_non_empty_body)
 }
 
 func TestPutObjectTagging(ts *TestState) {
@@ -477,6 +503,7 @@ func TestPutObjectTagging(ts *TestState) {
 	ts.Run(PutObjectTagging_invalid_tag_error_fields)
 	ts.Run(PutObjectTagging_success)
 	ts.Run(PutObjectTagging_empty_version_id)
+	ts.Run(PutObjectTagging_body_size_limit)
 }
 
 func TestGetObjectTagging(ts *TestState) {
@@ -517,6 +544,7 @@ func TestCreateMultipartUpload(ts *TestState) {
 		ts.Run(CreateMultipartUpload_valid_algo_type)
 	}
 	ts.Run(CreateMultipartUpload_success)
+	ts.Run(CreateMultipartUpload_non_empty_body)
 }
 
 func TestUploadPart(ts *TestState) {
@@ -537,8 +565,11 @@ func TestUploadPart(ts *TestState) {
 		ts.Run(UploadPart_no_checksum_with_full_object_checksum_type)
 		ts.Run(UploadPart_no_checksum_with_composite_checksum_type)
 		ts.Run(UploadPart_with_checksums_success)
+		ts.Run(UploadPart_concurrent_abort)
+		ts.Run(UploadPart_concurrent_complete)
 	}
 	ts.Run(UploadPart_success)
+	ts.Run(UploadPart_multipart_form_data_body)
 	ts.Run(UploadPart_plain_body_with_decoded_length)
 	ts.Run(UploadPart_etag_quoting_consistency)
 	ts.Run(UploadPart_object_lock_checksum_required)
@@ -553,9 +584,11 @@ func TestUploadPartCopy(ts *TestState) {
 	ts.Run(UploadPartCopy_incorrect_object_key)
 	ts.Run(UploadPartCopy_invalid_part_number)
 	ts.Run(UploadPartCopy_invalid_copy_source)
+	ts.Run(UploadPartCopy_copy_source_encoded_version_id_separator)
 	ts.Run(UploadPartCopy_non_existing_source_bucket)
 	ts.Run(UploadPartCopy_non_existing_source_object_key)
 	ts.Run(UploadPartCopy_success)
+	ts.Run(UploadPartCopy_ignores_range_header)
 	ts.Run(UploadPartCopy_by_range_invalid_ranges)
 	ts.Run(UploadPartCopy_exceeding_copy_source_range)
 	ts.Run(UploadPartCopy_greater_range_than_obj_size)
@@ -566,8 +599,11 @@ func TestUploadPartCopy(ts *TestState) {
 		ts.Run(UploadPartCopy_should_not_copy_the_checksum)
 		ts.Run(UploadPartCopy_should_calculate_the_checksum)
 		ts.Run(UploadPartCopy_conditional_reads)
+		ts.Run(UploadPartCopy_conditional_reads_date_formats)
 	}
+	ts.Run(UploadPartCopy_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_incorrect_source_bucket_expected_owner)
+	ts.Run(UploadPartCopy_non_empty_body)
 }
 
 func TestListParts(ts *TestState) {
@@ -579,6 +615,7 @@ func TestListParts(ts *TestState) {
 	ts.Run(ListParts_invalid_part_number_marker)
 	ts.Run(ListParts_default_max_parts)
 	ts.Run(ListParts_exceeding_max_parts)
+	ts.Run(ListParts_zero_max_parts)
 	ts.Run(ListParts_truncated)
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
@@ -586,6 +623,60 @@ func TestListParts(ts *TestState) {
 		ts.Run(ListParts_null_checksums)
 	}
 	ts.Run(ListParts_success)
+}
+
+func TestGetPart(ts *TestState) {
+	ts.Run(GetPart_missing_upload_id)
+	ts.Run(GetPart_missing_part_number)
+	ts.Run(GetPart_invalid_part_number)
+	ts.Run(GetPart_unsupported_headers)
+	ts.Run(GetPart_unsupported_query_params)
+	ts.Run(GetPart_invalid_range)
+	ts.Run(GetPart_invalid_checksum_mode)
+	ts.Run(GetPart_validation_order)
+	ts.Run(GetPart_non_existing_bucket)
+	ts.Run(GetPart_non_existing_upload)
+	ts.Run(GetPart_incorrect_object_key)
+	ts.Run(GetPart_aborted_upload)
+	ts.Run(GetPart_non_existing_upload_access)
+	// The parts of an azure upload in progress are blocks that aren't
+	// committed yet, which can't be read: only a completed upload is.
+	if !ts.conf.azureTests {
+		ts.Run(GetPart_part_number_formats)
+		ts.Run(GetPart_non_existing_part)
+		ts.Run(GetPart_success)
+		ts.Run(GetPart_overwritten_part)
+		ts.Run(GetPart_empty_part)
+		ts.Run(GetPart_range)
+		ts.Run(GetPart_unsatisfiable_range)
+		ts.Run(GetPart_checksum_mode)
+		ts.Run(GetPart_with_checksums)
+		ts.Run(GetPart_presigned_url)
+		ts.Run(GetPart_completed_part_left_out)
+		ts.Run(GetPart_completed_with_upload_in_progress)
+		ts.Run(GetPart_access_denied)
+		ts.Run(GetPart_policy_actions)
+		ts.Run(GetPart_policy_explicit_deny)
+		ts.Run(GetPart_acl_read_grant)
+		ts.Run(GetPart_anonymous_access)
+		// On Windows a part that is open for reading can't be replaced by
+		// UploadPart, and its upload can't be renamed by
+		// CompleteMultipartUpload.
+		if !ts.conf.windowsTests {
+			ts.Run(GetPart_race_upload_part)
+			ts.Run(GetPart_race_complete)
+		}
+	}
+	ts.Run(GetPart_completed_success)
+	ts.Run(GetPart_completed_range)
+	ts.Run(GetPart_completed_non_consecutive_parts)
+	ts.Run(GetPart_completed_replaced_object)
+	ts.Run(GetPart_completed_copied_object)
+	if ts.conf.versioningEnabled {
+		ts.Run(GetPart_versioning_version_id)
+		ts.Run(GetPart_versioning_null_version)
+		ts.Run(GetPart_policy_versioning_actions)
+	}
 }
 
 func TestListMultipartUploads(ts *TestState) {
@@ -620,6 +711,8 @@ func TestAbortMultipartUpload(ts *TestState) {
 	ts.Run(AbortMultipartUpload_success)
 	ts.Run(AbortMultipartUpload_success_status_code)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time)
+	ts.Run(AbortMultipartUpload_if_match_initiated_time_date_formats)
+	ts.Run(AbortMultipartUpload_if_match_initiated_time_invalid_date_first)
 }
 
 func TestCompleteMultipartUpload(ts *TestState) {
@@ -674,6 +767,7 @@ func TestCompleteMultipartUpload(ts *TestState) {
 		ts.Run(CompleteMultipartUpload_racey_success)
 		ts.Run(CompleteMultipartUpload_racey_data_integrity)
 	}
+	ts.Run(CompleteMultipartUpload_body_size_limit)
 }
 
 func TestPutBucketAcl(ts *TestState) {
@@ -690,10 +784,19 @@ func TestPutBucketAcl(ts *TestState) {
 	ts.Run(PutBucketAcl_invalid_permission_in_body)
 	ts.Run(PutBucketAcl_invalid_grantee_type_in_body)
 	ts.Run(PutBucketAcl_empty_grantee_ID_in_body)
+	ts.Run(PutBucketAcl_missing_grantee_in_body)
+	ts.Run(PutBucketAcl_malformed_group_grantee_in_body)
+	ts.Run(PutBucketAcl_invalid_group_uri_in_body)
+	ts.Run(PutBucketAcl_unsupported_group_in_body)
 	ts.Run(PutBucketAcl_success_access_denied)
 	ts.Run(PutBucketAcl_success_grants)
 	ts.Run(PutBucketAcl_success_canned_acl)
 	ts.Run(PutBucketAcl_success_acp)
+	ts.Run(PutBucketAcl_success_grant_headers_round_trip)
+	ts.Run(PutBucketAcl_success_group_grantee)
+	ts.Run(PutBucketAcl_success_canned_acl_round_trip)
+	ts.Run(PutBucketAcl_success_all_users_full_control)
+	ts.Run(PutBucketAcl_body_size_limit)
 }
 
 func TestGetBucketAcl(ts *TestState) {
@@ -735,7 +838,10 @@ func TestPutBucketPolicy(ts *TestState) {
 	ts.Run(PutBucketPolicy_condition_invalid_key)
 	ts.Run(PutBucketPolicy_condition_action_mismatch)
 	ts.Run(PutBucketPolicy_condition_conditional_write_keys)
+	ts.Run(PutBucketPolicy_condition_signature_keys)
 	ts.Run(PutBucketPolicy_condition_invalid_ip)
+	ts.Run(PutBucketPolicy_normalized_size_limit)
+	ts.Run(PutBucketPolicy_body_size_limit)
 }
 
 func TestGetBucketPolicy(ts *TestState) {
@@ -767,6 +873,7 @@ func TestPutBucketCors(ts *TestState) {
 	ts.Run(PutBucketCors_rules_limit)
 	ts.Run(PutBucketCors_md5)
 	ts.Run(PutBucketCors_success)
+	ts.Run(PutBucketCors_body_size_limit)
 }
 
 func TestGetBucketCors(ts *TestState) {
@@ -798,6 +905,7 @@ func TestPutBucketWebsite(ts *TestState) {
 	ts.Run(PutBucketWebsite_request_too_large)
 	ts.Run(PutBucketWebsite_success)
 	ts.Run(PutBucketWebsite_success_redirect_all)
+	ts.Run(PutBucketWebsite_body_size_limit)
 }
 
 func TestGetBucketWebsite(ts *TestState) {
@@ -865,6 +973,7 @@ func TestPutObjectLockConfiguration(ts *TestState) {
 	ts.Run(PutObjectLockConfiguration_default_retention_missing_period)
 	ts.Run(PutObjectLockConfiguration_rule_without_default_retention)
 	ts.Run(PutObjectLockConfiguration_success)
+	ts.Run(PutObjectLockConfiguration_body_size_limit)
 }
 
 func TestGetObjectLockConfiguration(ts *TestState) {
@@ -891,6 +1000,7 @@ func TestPutObjectRetention(ts *TestState) {
 	ts.Run(PutObjectRetention_rewrite_same_date)
 	ts.Run(PutObjectRetention_success)
 	ts.Run(PutObjectRetention_empty_version_id)
+	ts.Run(PutObjectRetention_body_size_limit)
 }
 
 func TestGetObjectRetention(ts *TestState) {
@@ -911,6 +1021,7 @@ func TestPutObjectLegalHold(ts *TestState) {
 	ts.Run(PutObjectLegalHold_unset_bucket_object_lock_config)
 	ts.Run(PutObjectLegalHold_success)
 	ts.Run(PutObjectLegalHold_empty_version_id)
+	ts.Run(PutObjectLegalHold_body_size_limit)
 }
 
 func TestGetObjectLegalHold(ts *TestState) {
@@ -1064,6 +1175,7 @@ func TestFullFlow(ts *TestState) {
 		TestUploadPartCopy(ts)
 	}
 	TestListParts(ts)
+	TestGetPart(ts)
 	TestListMultipartUploads(ts)
 	TestAbortMultipartUpload(ts)
 	TestCompleteMultipartUpload(ts)
@@ -1114,7 +1226,6 @@ func TestPosix(ts *TestState) {
 	ts.Run(PutObject_overwrite_file_obj)
 	ts.Run(PutObject_overwrite_file_obj_with_nested_obj)
 	ts.Run(PutObject_dir_obj_with_data)
-	ts.Run(PutObject_with_slashes)
 	ts.Run(PutObject_windows_reserved_names)
 	ts.Run(CreateMultipartUpload_dir_obj)
 	ts.Run(PutObject_name_too_long)
@@ -1140,6 +1251,13 @@ func TestPosix(ts *TestState) {
 	ts.Run(DeleteObjects_dot_segment_key)
 	ts.Run(CopyObject_dot_segment_copy_source)
 	ts.Run(UploadPartCopy_dot_segment_copy_source)
+	ts.Run(PutObject_empty_segment_key)
+	ts.Run(GetObject_empty_segment_key)
+	ts.Run(DeleteObject_empty_segment_key)
+	ts.Run(PostObject_empty_segment_key)
+	ts.Run(DeleteObjects_empty_segment_key)
+	ts.Run(CopyObject_empty_segment_copy_source)
+	ts.Run(UploadPartCopy_empty_segment_copy_source)
 	if !ts.conf.windowsTests {
 		ts.Run(PutObject_race_with_delete)
 		ts.Run(PutObject_race_with_sibling_deletes)
@@ -1194,6 +1312,7 @@ func TestScoutfs(ts *TestState) {
 	TestUploadPart(ts)
 	TestUploadPartCopy(ts)
 	TestListParts(ts)
+	TestGetPart(ts)
 	TestListMultipartUploads(ts)
 	TestAbortMultipartUpload(ts)
 	TestPutBucketAcl(ts)
@@ -1254,7 +1373,7 @@ func TestScoutfs(ts *TestState) {
 	ts.Run(PutObject_overwrite_file_obj)
 	ts.Run(PutObject_overwrite_file_obj_with_nested_obj)
 	ts.Run(PutObject_dir_obj_with_data)
-	ts.Run(PutObject_with_slashes)
+	ts.Run(PutObject_empty_segment_key)
 	ts.Run(PutObject_windows_reserved_names)
 	ts.Run(CreateMultipartUpload_dir_obj)
 	ts.Run(PutObject_name_too_long)
@@ -1282,6 +1401,7 @@ func TestGatewayIAM(ts *TestState) {
 	ts.Run(IAM_admin_ChangeBucketOwner)
 	ts.Run(IAM_ChangeBucketOwner_back_to_root)
 	ts.Sync(IAM_ListBuckets)
+	ts.Run(IAM_ListUsers)
 	ts.Run(IAM_CreateBucket_empty_owner_header)
 	ts.Run(IAM_CreateBucket_non_existing_user)
 	ts.Run(IAM_CreateBucket_success)
@@ -1815,6 +1935,9 @@ func TestIAMAssumeRole(ts *TestState) {
 	ts.Run(IAMAssumeRole_mfa_not_supported)
 	ts.Run(IAMAssumeRole_success)
 	ts.Run(IAMAssumeRole_response_wire_shape)
+	ts.Run(IAMAssumeRole_session_token_size_fields)
+	ts.Run(IAMAssumeRole_minimum_session_token_size)
+	ts.Run(IAMAssumeRole_minimum_session_token_size_invalid)
 	ts.Run(IAMAssumeRole_presigned_url)
 	ts.Run(IAMAssumeRole_unresolved_role_arn)
 	ts.Run(IAMAssumeRole_account_trust_requires_identity_policy)
@@ -1835,6 +1958,19 @@ func TestIAMAssumeRole(ts *TestState) {
 	ts.Run(IAMAssumeRole_role_chaining_duration_limit)
 	ts.Run(IAMAssumeRole_session_of_deleted_role)
 	ts.Run(IAMAssumeRole_trust_policy_update_takes_effect)
+	ts.Run(IAMAssumeRole_revoke_older_sessions_control_plane)
+	ts.Run(IAMAssumeRole_revoke_older_sessions_chaining_refused)
+	ts.Run(IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff)
+}
+
+// TestIAMStatelessSessions covers what is particular to stateless sessions.
+// Every test here skips itself unless the IAM service issues them and the
+// tests were given its session token keys (--iam-session-token-keys).
+func TestIAMStatelessSessions(ts *TestState) {
+	ts.Run(IAMStatelessSession_token_carries_the_session)
+	ts.Run(IAMStatelessSession_not_capped)
+	ts.Run(IAMStatelessSession_expired_token)
+	ts.Run(IAMStatelessSession_token_must_be_sealed_by_the_service)
 }
 
 func TestIAMAssumeRoleWithWebIdentity(ts *TestState) {
@@ -1857,6 +1993,7 @@ func TestIAMAssumeRoleWithWebIdentity(ts *TestState) {
 	ts.Run(IAMAssumeRoleWithWebIdentity_provider_id_rejected)
 	ts.Run(IAMAssumeRoleWithWebIdentity_session_policy_too_large)
 	ts.Run(IAMAssumeRoleWithWebIdentity_session_policy_invalid)
+	ts.Run(IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid)
 	ts.Run(IAMAssumeRoleWithWebIdentity_oaud_condition_matches)
 	ts.Run(IAMAssumeRoleWithWebIdentity_oaud_condition_mismatch)
 	ts.Run(IAMAssumeRoleWithWebIdentity_issuer_trailing_slash_mismatch)
@@ -1867,6 +2004,7 @@ func TestIAMGetCallerIdentity(ts *TestState) {
 	ts.Run(IAMGetCallerIdentity_root_success)
 	ts.Run(IAMGetCallerIdentity_user_success)
 	ts.Run(IAMGetCallerIdentity_unknown_access_key)
+	ts.Run(IAMGetCallerIdentity_session_of_deleted_role)
 	ts.Run(IAMGetCallerIdentity_no_auth)
 	ts.Run(IAMGetCallerIdentity_wrong_version_is_invalid_action)
 	ts.Run(IAMGetCallerIdentity_incorrect_service_scope)
@@ -1963,6 +2101,7 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMAccessControl_post_object_tagging_split_sources)
 	ts.Run(S3IAMAccessControl_put_object_lock_split_sources)
 	ts.Run(S3IAMAccessControl_get_object_attributes_split_sources)
+	ts.Run(S3IAMAccessControl_get_object_attributes_missing_object)
 	ts.Run(S3IAMAccessControl_create_bucket)
 	ts.Run(S3IAMAccessControl_list_buckets)
 	ts.Run(S3IAMAccessControl_governance_bypass_sources)
@@ -1994,6 +2133,7 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMAccessControl_condition_conditional_write_keys_cover_copies)
 	ts.Run(S3IAMAccessControl_condition_if_match_bucket_level_write)
 	ts.Run(S3IAMAccessControl_condition_if_match_ignores_delete_objects)
+	ts.Run(S3IAMAccessControl_condition_signature_keys)
 	ts.Run(S3IAMAccessControl_inactive_and_deleted_credentials)
 	ts.Run(S3IAMAccessControl_access_key_last_used_records_s3)
 	ts.Run(S3IAMPrincipal_accepted_forms)
@@ -2024,7 +2164,12 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_bucket_policy_deny_overrides_role_allow)
 	ts.Run(S3IAMSession_missing_and_wrong_security_token)
 	ts.Run(S3IAMSession_presigned_url_with_session_credentials)
-	ts.Run(S3IAMSession_deleted_role_denies)
+	ts.Run(S3IAMSession_padded_session_token)
+	ts.Run(S3IAMSession_deleted_role_invalidates_session)
+	ts.Run(S3IAMSession_chained_session_outlives_source_role)
+	ts.Run(S3IAMSession_revoke_older_sessions_role_policy)
+	ts.Run(S3IAMSession_revoke_older_sessions_long_term_user_unaffected)
+	ts.Run(S3IAMSession_revoke_older_sessions_bucket_policy)
 	ts.Run(S3IAMSession_create_bucket_via_role_policy)
 	ts.Run(S3IAMSession_governance_bypass_via_role_policy)
 	ts.Run(S3IAMSession_delete_objects_authorizes_each_key)
@@ -2032,6 +2177,9 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_get_caller_identity_matches_s3_principal)
 	ts.Run(S3IAMSession_GetRole_role_last_used_recorded)
 	ts.Run(S3IAMSession_role_last_used_records_s3)
+	ts.Run(S3IAMStatelessSession_header_presigned_and_post)
+	ts.Run(S3IAMStatelessSession_expired_token)
+	ts.Run(S3IAMStatelessSession_token_must_be_sealed_by_the_service)
 }
 
 // TestS3IAMSessionAccessControl is the one group the OIDC workflow runs, so
@@ -2087,6 +2235,7 @@ func TestIAM(ts *TestState) {
 	TestIAMUntagOpenIDConnectProvider(ts)
 	TestIAMListOpenIDConnectProviderTags(ts)
 	TestIAMAssumeRole(ts)
+	TestIAMStatelessSessions(ts)
 	TestIAMAssumeRoleWithWebIdentity(ts)
 	TestIAMGetCallerIdentity(ts)
 	TestIAMAccessControl(ts)
@@ -2105,6 +2254,14 @@ func TestAccessControl(ts *TestState) {
 	ts.Run(AccessControl_user_PutBucketAcl_with_policy_access)
 	ts.Run(AccessControl_copy_object_with_starting_slash_for_user)
 	ts.Run(AccessControl_UploadPartCopy_malformed_upload_id_without_source_access)
+	// UploadPartCopy maps to Azure StageBlockFromURL, which Azurite does
+	// not implement.
+	if !ts.conf.azureTests {
+		ts.Run(AccessControl_copy_source_version_id_explicit_deny)
+	}
+	if ts.conf.versioningEnabled {
+		ts.Run(AccessControl_copy_source_version_needs_get_object_version)
+	}
 	ts.Run(AccessControl_multipart_malformed_upload_id_without_access)
 	ts.Run(AccessControl_PutObject_with_tagging_policy)
 	ts.Run(AccessControl_PutObject_with_legal_hold_policy)
@@ -2116,6 +2273,7 @@ func TestAccessControl(ts *TestState) {
 	ts.Run(AccessControl_CopyObject_with_legal_hold_policy)
 	ts.Run(AccessControl_CopyObject_with_retention_policy)
 	ts.Run(AccessControl_GetObjectAttributes_policy)
+	ts.Run(AccessControl_GetObjectAttributes_missing_object)
 	if !ts.conf.azureTests {
 		ts.Run(AccessControl_dot_segment_key_rejected_before_policy)
 	}
@@ -2137,6 +2295,9 @@ func TestAccessControl(ts *TestState) {
 	ts.Run(AccessControl_bucket_policy_condition_if_match_value)
 	ts.Run(AccessControl_bucket_policy_condition_if_match_delete_object)
 	ts.Run(AccessControl_bucket_policy_condition_if_match_versioned_delete)
+	ts.Run(AccessControl_bucket_policy_condition_s3_authType_deny)
+	ts.Run(AccessControl_bucket_policy_condition_s3_authType_values)
+	ts.Run(AccessControl_bucket_policy_condition_s3_signatureAge)
 	ts.Run(AccessControl_owner_deny_only_policy_keeps_access)
 	ts.Run(AccessControl_owner_policy_lockout_protection)
 	ts.Run(AccessControl_acl_grant_with_bucket_policy)
@@ -2158,6 +2319,7 @@ func TestPublicBuckets(ts *TestState) {
 	ts.Run(PublicBucket_policy_deny_overrides_public_acl)
 	ts.Run(PublicBucket_post_object_policy)
 	ts.Run(PublicBucket_post_object_policy_deny_overrides_public_acl)
+	ts.Run(PublicBucket_bucket_policy_condition_signature_keys)
 	ts.Run(PublicBucket_signed_streaming_payload)
 	ts.Run(PublicBucket_incorrect_sha256_hash)
 	ts.Run(PublicBucket_put_object_tagging)
@@ -2181,6 +2343,7 @@ func TestVersioning(ts *TestState) {
 	ts.Run(PutBucketVersioning_invalid_status)
 	ts.Run(PutBucketVersioning_success_enabled)
 	ts.Run(PutBucketVersioning_success_suspended)
+	ts.Run(PutBucketVersioning_body_size_limit)
 	// GetBucketVersioning action
 	ts.Run(GetBucketVersioning_non_existing_bucket)
 	ts.Run(GetBucketVersioning_empty_response)
@@ -2202,7 +2365,7 @@ func TestVersioning(ts *TestState) {
 	ts.Run(Versioning_PutObject_conditional_writes_over_delete_marker)
 	// CopyObject action
 	ts.Run(Versioning_CopyObject_invalid_versionId)
-	ts.Run(Versioning_CopyObject_encoded_versionid_separator_invalid_versionId)
+	ts.Run(Versioning_CopyObject_encoded_versionid_separator_stays_in_key)
 	ts.Run(Versioning_CopyObject_success)
 	ts.Run(Versioning_CopyObject_non_existing_version_id)
 	ts.Run(Versioning_CopyObject_from_an_object_version)
@@ -2230,6 +2393,8 @@ func TestVersioning(ts *TestState) {
 	ts.Run(Versioning_GetObject_success)
 	ts.Run(Versioning_GetObject_delete_marker_without_versionId)
 	ts.Run(Versioning_GetObject_delete_marker)
+	ts.Run(Versioning_GetHeadObject_delete_marker_request_options)
+	ts.Run(Versioning_GetHeadObject_null_delete_marker)
 	ts.Run(Versioning_GetObject_null_versionId_obj)
 	ts.Run(Versioning_GetObject_null_version_without_versionId)
 	ts.Run(Versioning_unversioned_bucket_omits_versionId)
@@ -2256,12 +2421,16 @@ func TestVersioning(ts *TestState) {
 	ts.Run(Versioning_DeleteObject_promoted_version_attributes)
 	ts.Run(Versioning_DeleteObject_promoted_version_last_modified)
 	ts.Run(Versioning_DeleteObject_delete_marker_last_modified)
+	ts.Run(Versioning_DeleteObject_delete_marker_hidden_version)
+	ts.Run(Versioning_DeleteObject_delete_marker_in_flight_read)
 	ts.Run(Versioning_DeleteObject_non_existing_object)
 	ts.Run(Versioning_DeleteObject_implicit_dir)
 	ts.Run(Versioning_DeleteObject_trailing_slash_counterpart)
 	if !ts.conf.windowsTests {
 		ts.Run(Versioning_DeleteObject_delete_a_delete_marker)
 		ts.Run(Versioning_DeleteObject_dir_object_with_children)
+		ts.Run(Versioning_DeleteObject_already_deleted_version)
+		ts.Run(Versioning_DeleteObjects_already_deleted_version)
 	}
 	ts.Run(Versioning_Delete_null_versionId_object)
 	ts.Run(Versioning_DeleteObject_nested_dir_object)
@@ -2276,6 +2445,7 @@ func TestVersioning(ts *TestState) {
 	// ListObjectVersions
 	ts.Run(ListObjectVersions_non_existing_bucket)
 	ts.Run(ListObjectVersions_negative_max_keys)
+	ts.Run(ListObjectVersions_max_keys_0)
 	ts.Run(ListObjectVersions_list_single_object_versions)
 	ts.Run(ListObjectVersions_list_multiple_object_versions)
 	ts.Run(ListObjectVersions_dir_object_with_children)
@@ -2296,7 +2466,7 @@ func TestVersioning(ts *TestState) {
 	ts.Run(Versioning_Multipart_Upload_conditional_writes_over_delete_marker)
 	ts.Run(Versioning_Multipart_Upload_already_completed)
 	ts.Run(Versioning_UploadPartCopy_invalid_versionId)
-	ts.Run(Versioning_UploadPartCopy_encoded_versionid_separator_invalid_versionId)
+	ts.Run(Versioning_UploadPartCopy_encoded_versionid_separator_stays_in_key)
 	ts.Run(Versioning_UploadPartCopy_non_existing_versionId)
 	ts.Run(Versioning_UploadPartCopy_from_an_object_version)
 	ts.Run(Versioning_UploadPartCopy_from_a_delete_marker)
@@ -2367,6 +2537,7 @@ func TestRouter(ts *TestState) {
 	ts.Run(RouterObjectAnnotationNotImplemented)
 	ts.Run(RouterRenameObjectNotImplemented)
 	ts.Run(RouterObjectTorrentMethodNotAllowed)
+	ts.Run(RouterPartMethodNotAllowed)
 	ts.Run(RouterInvalidURLEscape)
 }
 
@@ -2446,6 +2617,7 @@ func TestUnsignedStreaminPayloadTrailer(ts *TestState) {
 		ts.Run(UnsignedStreamingPayloadTrailer_multiple_checksum_headers)
 		ts.Run(UnsignedStreamingPayloadTrailer_sdk_algo_and_trailer_mismatch)
 		ts.Run(UnsignedStreamingPayloadTrailer_incomplete_body)
+		ts.Run(UnsignedStreamingPayloadTrailer_trailer_line_too_long)
 		ts.Run(UnsignedStreamingPayloadTrailer_aborted_connection)
 		ts.Run(UnsignedStreamingPayloadTrailer_invalid_chunk_size)
 		ts.Run(UnsignedStreamingPayloadTrailer_content_length_payload_size_mismatch)
@@ -2497,6 +2669,7 @@ func TestListBucketsAccessible(ts *TestState) {
 	ts.Run(ListBucketsAccessible_public_bucket_hidden)
 	ts.Run(ListBucketsAccessible_deny_hides_bucket)
 	ts.Run(ListBucketsAccessible_prefix_scoped_grant)
+	ts.Run(ListBucketsAccessible_signature_scoped_grant)
 	ts.Run(ListBucketsAccessible_pagination)
 	ts.Run(ListBucketsAccessible_root_and_admin_unchanged)
 }
@@ -2515,6 +2688,7 @@ func TestDataIntegrityETag(ts *TestState) {
 	ts.Run(UploadPart_data_integrity_etag)
 	ts.Run(UploadPartCopy_data_integrity_etag)
 	ts.Run(CompleteMultipartUpload_data_integrity_etag)
+	ts.Run(GetPart_data_integrity_etag)
 }
 
 type IntTest func(s3 *S3Conf) error
@@ -2529,8 +2703,13 @@ func GetIntTests() IntTests {
 		"S3IAMSession_delete_objects_authorizes_each_key":                                  S3IAMSession_delete_objects_authorizes_each_key,
 		"S3IAMSession_governance_bypass_via_role_policy":                                   S3IAMSession_governance_bypass_via_role_policy,
 		"S3IAMSession_create_bucket_via_role_policy":                                       S3IAMSession_create_bucket_via_role_policy,
-		"S3IAMSession_deleted_role_denies":                                                 S3IAMSession_deleted_role_denies,
+		"S3IAMSession_deleted_role_invalidates_session":                                    S3IAMSession_deleted_role_invalidates_session,
+		"S3IAMSession_chained_session_outlives_source_role":                                S3IAMSession_chained_session_outlives_source_role,
+		"S3IAMSession_revoke_older_sessions_role_policy":                                   S3IAMSession_revoke_older_sessions_role_policy,
+		"S3IAMSession_revoke_older_sessions_long_term_user_unaffected":                     S3IAMSession_revoke_older_sessions_long_term_user_unaffected,
+		"S3IAMSession_revoke_older_sessions_bucket_policy":                                 S3IAMSession_revoke_older_sessions_bucket_policy,
 		"S3IAMSession_presigned_url_with_session_credentials":                              S3IAMSession_presigned_url_with_session_credentials,
+		"S3IAMSession_padded_session_token":                                                S3IAMSession_padded_session_token,
 		"S3IAMSession_missing_and_wrong_security_token":                                    S3IAMSession_missing_and_wrong_security_token,
 		"S3IAMSession_bucket_policy_deny_overrides_role_allow":                             S3IAMSession_bucket_policy_deny_overrides_role_allow,
 		"S3IAMSession_session_policy_filters_bucket_policy_grant":                          S3IAMSession_session_policy_filters_bucket_policy_grant,
@@ -2549,6 +2728,9 @@ func GetIntTests() IntTests {
 		"S3IAMSession_web_identity_session_on_s3":                                          S3IAMSession_web_identity_session_on_s3,
 		"S3IAMSession_GetRole_role_last_used_recorded":                                     S3IAMSession_GetRole_role_last_used_recorded,
 		"S3IAMSession_role_last_used_records_s3":                                           S3IAMSession_role_last_used_records_s3,
+		"S3IAMStatelessSession_header_presigned_and_post":                                  S3IAMStatelessSession_header_presigned_and_post,
+		"S3IAMStatelessSession_expired_token":                                              S3IAMStatelessSession_expired_token,
+		"S3IAMStatelessSession_token_must_be_sealed_by_the_service":                        S3IAMStatelessSession_token_must_be_sealed_by_the_service,
 		"S3IAMAccessControl_retention_extension_needs_no_bypass":                           S3IAMAccessControl_retention_extension_needs_no_bypass,
 		"S3IAMAccessControl_delete_objects_authorizes_each_key":                            S3IAMAccessControl_delete_objects_authorizes_each_key,
 		"S3IAMAccessControl_delete_objects_version_needs_separate_permission":              S3IAMAccessControl_delete_objects_version_needs_separate_permission,
@@ -2576,6 +2758,7 @@ func GetIntTests() IntTests {
 		"S3IAMAccessControl_post_object_tagging_split_sources":                             S3IAMAccessControl_post_object_tagging_split_sources,
 		"S3IAMAccessControl_put_object_lock_split_sources":                                 S3IAMAccessControl_put_object_lock_split_sources,
 		"S3IAMAccessControl_get_object_attributes_split_sources":                           S3IAMAccessControl_get_object_attributes_split_sources,
+		"S3IAMAccessControl_get_object_attributes_missing_object":                          S3IAMAccessControl_get_object_attributes_missing_object,
 		"S3IAMAccessControl_create_bucket":                                                 S3IAMAccessControl_create_bucket,
 		"S3IAMAccessControl_list_buckets":                                                  S3IAMAccessControl_list_buckets,
 		"S3IAMAccessControl_governance_bypass_sources":                                     S3IAMAccessControl_governance_bypass_sources,
@@ -2598,6 +2781,7 @@ func GetIntTests() IntTests {
 		"S3IAMAccessControl_condition_conditional_write_keys_cover_copies":                 S3IAMAccessControl_condition_conditional_write_keys_cover_copies,
 		"S3IAMAccessControl_condition_if_match_bucket_level_write":                         S3IAMAccessControl_condition_if_match_bucket_level_write,
 		"S3IAMAccessControl_condition_if_match_ignores_delete_objects":                     S3IAMAccessControl_condition_if_match_ignores_delete_objects,
+		"S3IAMAccessControl_condition_signature_keys":                                      S3IAMAccessControl_condition_signature_keys,
 		"S3IAMAccessControl_inactive_and_deleted_credentials":                              S3IAMAccessControl_inactive_and_deleted_credentials,
 		"S3IAMSession_bucket_policy_role_arn_covers_every_session":                         S3IAMSession_bucket_policy_role_arn_covers_every_session,
 		"S3IAMSession_bucket_policy_names_one_session":                                     S3IAMSession_bucket_policy_names_one_session,
@@ -2642,6 +2826,7 @@ func GetIntTests() IntTests {
 		"Authentication_absolute_form_request_target":                                      Authentication_absolute_form_request_target,
 		"Authentication_absolute_form_another_bucket_host":                                 Authentication_absolute_form_another_bucket_host,
 		"Authentication_origin_form_another_bucket_host":                                   Authentication_origin_form_another_bucket_host,
+		"Authentication_path_style_extra_leading_slash":                                    Authentication_path_style_extra_leading_slash,
 		"IAMAuth_invalid_auth_header":                                                      IAMAuth_invalid_auth_header,
 		"IAMAuth_unsupported_signature_version":                                            IAMAuth_unsupported_signature_version,
 		"IAMAuth_malformed_component":                                                      IAMAuth_malformed_component,
@@ -3045,6 +3230,9 @@ func GetIntTests() IntTests {
 		"IAMAssumeRole_mfa_not_supported":                                                  IAMAssumeRole_mfa_not_supported,
 		"IAMAssumeRole_success":                                                            IAMAssumeRole_success,
 		"IAMAssumeRole_response_wire_shape":                                                IAMAssumeRole_response_wire_shape,
+		"IAMAssumeRole_session_token_size_fields":                                          IAMAssumeRole_session_token_size_fields,
+		"IAMAssumeRole_minimum_session_token_size":                                         IAMAssumeRole_minimum_session_token_size,
+		"IAMAssumeRole_minimum_session_token_size_invalid":                                 IAMAssumeRole_minimum_session_token_size_invalid,
 		"IAMAssumeRole_presigned_url":                                                      IAMAssumeRole_presigned_url,
 		"IAMAssumeRole_unresolved_role_arn":                                                IAMAssumeRole_unresolved_role_arn,
 		"IAMAssumeRole_account_trust_requires_identity_policy":                             IAMAssumeRole_account_trust_requires_identity_policy,
@@ -3065,6 +3253,13 @@ func GetIntTests() IntTests {
 		"IAMAssumeRole_role_chaining_duration_limit":                                       IAMAssumeRole_role_chaining_duration_limit,
 		"IAMAssumeRole_session_of_deleted_role":                                            IAMAssumeRole_session_of_deleted_role,
 		"IAMAssumeRole_trust_policy_update_takes_effect":                                   IAMAssumeRole_trust_policy_update_takes_effect,
+		"IAMAssumeRole_revoke_older_sessions_control_plane":                                IAMAssumeRole_revoke_older_sessions_control_plane,
+		"IAMAssumeRole_revoke_older_sessions_chaining_refused":                             IAMAssumeRole_revoke_older_sessions_chaining_refused,
+		"IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff":          IAMAssumeRole_revoke_older_sessions_chained_session_issued_after_cutoff,
+		"IAMStatelessSession_token_carries_the_session":                                    IAMStatelessSession_token_carries_the_session,
+		"IAMStatelessSession_not_capped":                                                   IAMStatelessSession_not_capped,
+		"IAMStatelessSession_expired_token":                                                IAMStatelessSession_expired_token,
+		"IAMStatelessSession_token_must_be_sealed_by_the_service":                          IAMStatelessSession_token_must_be_sealed_by_the_service,
 		"IAMAssumeRoleWithWebIdentity_missing_role_arn":                                    IAMAssumeRoleWithWebIdentity_missing_role_arn,
 		"IAMAssumeRoleWithWebIdentity_role_arn_too_short":                                  IAMAssumeRoleWithWebIdentity_role_arn_too_short,
 		"IAMAssumeRoleWithWebIdentity_malformed_duration":                                  IAMAssumeRoleWithWebIdentity_malformed_duration,
@@ -3084,6 +3279,7 @@ func GetIntTests() IntTests {
 		"IAMAssumeRoleWithWebIdentity_provider_id_rejected":                                IAMAssumeRoleWithWebIdentity_provider_id_rejected,
 		"IAMAssumeRoleWithWebIdentity_session_policy_too_large":                            IAMAssumeRoleWithWebIdentity_session_policy_too_large,
 		"IAMAssumeRoleWithWebIdentity_session_policy_invalid":                              IAMAssumeRoleWithWebIdentity_session_policy_invalid,
+		"IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid":                  IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid,
 		"IAMAssumeRoleWithWebIdentity_oaud_condition_matches":                              IAMAssumeRoleWithWebIdentity_oaud_condition_matches,
 		"IAMAssumeRoleWithWebIdentity_oaud_condition_mismatch":                             IAMAssumeRoleWithWebIdentity_oaud_condition_mismatch,
 		"IAMAssumeRoleWithWebIdentity_issuer_trailing_slash_mismatch":                      IAMAssumeRoleWithWebIdentity_issuer_trailing_slash_mismatch,
@@ -3091,6 +3287,7 @@ func GetIntTests() IntTests {
 		"IAMGetCallerIdentity_root_success":                                                IAMGetCallerIdentity_root_success,
 		"IAMGetCallerIdentity_user_success":                                                IAMGetCallerIdentity_user_success,
 		"IAMGetCallerIdentity_unknown_access_key":                                          IAMGetCallerIdentity_unknown_access_key,
+		"IAMGetCallerIdentity_session_of_deleted_role":                                     IAMGetCallerIdentity_session_of_deleted_role,
 		"IAMGetCallerIdentity_no_auth":                                                     IAMGetCallerIdentity_no_auth,
 		"IAMGetCallerIdentity_wrong_version_is_invalid_action":                             IAMGetCallerIdentity_wrong_version_is_invalid_action,
 		"IAMGetCallerIdentity_incorrect_service_scope":                                     IAMGetCallerIdentity_incorrect_service_scope,
@@ -3180,6 +3377,7 @@ func GetIntTests() IntTests {
 		"PresignedAuth_negative_expiration_query_param":                                    PresignedAuth_negative_expiration_query_param,
 		"PresignedAuth_exceeding_expiration_query_param":                                   PresignedAuth_exceeding_expiration_query_param,
 		"PresignedAuth_expired_request":                                                    PresignedAuth_expired_request,
+		"PresignedAuth_not_yet_valid_request":                                              PresignedAuth_not_yet_valid_request,
 		"PresignedAuth_incorrect_secret_key":                                               PresignedAuth_incorrect_secret_key,
 		"PresignedAuth_sigv2_not_supported":                                                PresignedAuth_sigv2_not_supported,
 		"PresignedAuth_PutObject_success":                                                  PresignedAuth_PutObject_success,
@@ -3217,10 +3415,12 @@ func GetIntTests() IntTests {
 		"PresignedAuth_Put_GetObject_with_data":                                            PresignedAuth_Put_GetObject_with_data,
 		"PresignedAuth_Put_GetObject_with_UTF8_chars":                                      PresignedAuth_Put_GetObject_with_UTF8_chars,
 		"PresignedAuth_UploadPart":                                                         PresignedAuth_UploadPart,
+		"PresignedAuth_PutObject_multipart_form_data_body":                                 PresignedAuth_PutObject_multipart_form_data_body,
 		"PresignedAuth_absolute_form_request_target":                                       PresignedAuth_absolute_form_request_target,
 		"PresignedAuth_absolute_form_another_bucket_host":                                  PresignedAuth_absolute_form_another_bucket_host,
 		"PresignedAuth_absolute_form_another_host":                                         PresignedAuth_absolute_form_another_host,
 		"PresignedAuth_absolute_form_userinfo_host":                                        PresignedAuth_absolute_form_userinfo_host,
+		"PresignedAuth_userinfo_host_header":                                               PresignedAuth_userinfo_host_header,
 		"PresignedAuth_absolute_form_empty_host":                                           PresignedAuth_absolute_form_empty_host,
 		"PresignedAuth_absolute_form_non_http_scheme":                                      PresignedAuth_absolute_form_non_http_scheme,
 		"PresignedAuth_origin_form_another_bucket_host":                                    PresignedAuth_origin_form_another_bucket_host,
@@ -3242,6 +3442,7 @@ func GetIntTests() IntTests {
 		"CreateBucket_duplicate_keys":                                                      CreateBucket_duplicate_keys,
 		"CreateBucket_tag_count_limit":                                                     CreateBucket_tag_count_limit,
 		"CreateBucket_invalid_canned_acl":                                                  CreateBucket_invalid_canned_acl,
+		"CreateBucket_body_size_limit":                                                     CreateBucket_body_size_limit,
 		"HeadBucket_non_existing_bucket":                                                   HeadBucket_non_existing_bucket,
 		"HeadBucket_success":                                                               HeadBucket_success,
 		"ListBuckets_as_user":                                                              ListBuckets_as_user,
@@ -3262,6 +3463,7 @@ func GetIntTests() IntTests {
 		"PutBucketOwnershipControls_invalid_ownership":                                     PutBucketOwnershipControls_invalid_ownership,
 		"PutBucketOwnershipControls_empty_rules":                                           PutBucketOwnershipControls_empty_rules,
 		"PutBucketOwnershipControls_success":                                               PutBucketOwnershipControls_success,
+		"PutBucketOwnershipControls_body_size_limit":                                       PutBucketOwnershipControls_body_size_limit,
 		"GetBucketOwnershipControls_non_existing_bucket":                                   GetBucketOwnershipControls_non_existing_bucket,
 		"GetBucketOwnershipControls_default_ownership":                                     GetBucketOwnershipControls_default_ownership,
 		"GetBucketOwnershipControls_success":                                               GetBucketOwnershipControls_success,
@@ -3276,6 +3478,7 @@ func GetIntTests() IntTests {
 		"PutBucketTagging_multibyte_tags":                                                  PutBucketTagging_multibyte_tags,
 		"PutBucketTagging_success":                                                         PutBucketTagging_success,
 		"PutBucketTagging_success_status":                                                  PutBucketTagging_success_status,
+		"PutBucketTagging_body_size_limit":                                                 PutBucketTagging_body_size_limit,
 		"GetBucketTagging_non_existing_bucket":                                             GetBucketTagging_non_existing_bucket,
 		"GetBucketTagging_unset_tags":                                                      GetBucketTagging_unset_tags,
 		"GetBucketTagging_success":                                                         GetBucketTagging_success,
@@ -3290,6 +3493,8 @@ func GetIntTests() IntTests {
 		"PutObject_aborted_plain_body":                                                     PutObject_aborted_plain_body,
 		"PutObject_plain_body_with_decoded_length":                                         PutObject_plain_body_with_decoded_length,
 		"UploadPart_plain_body_with_decoded_length":                                        UploadPart_plain_body_with_decoded_length,
+		"UploadPart_concurrent_abort":                                                      UploadPart_concurrent_abort,
+		"UploadPart_concurrent_complete":                                                   UploadPart_concurrent_complete,
 		"PutObject_plain_stores_aws_chunked_content_encoding":                              PutObject_plain_stores_aws_chunked_content_encoding,
 		"PutObject_unsigned_payload_with_aws_chunked_content_encoding":                     PutObject_unsigned_payload_with_aws_chunked_content_encoding,
 		"PutObject_tagging":                                                                PutObject_tagging,
@@ -3302,6 +3507,7 @@ func GetIntTests() IntTests {
 		"PutObject_dir_object_overwrite_resets_attributes":                                 PutObject_dir_object_overwrite_resets_attributes,
 		"PutObject_invalid_object_names":                                                   PutObject_invalid_object_names,
 		"PutObject_dot_segment_object_names":                                               PutObject_dot_segment_object_names,
+		"PutObject_empty_segment_object_names":                                             PutObject_empty_segment_object_names,
 		"PutObject_object_acl_not_supported":                                               PutObject_object_acl_not_supported,
 		"PutObject_false_negative_object_names":                                            PutObject_false_negative_object_names,
 		"PutObject_racey_success":                                                          PutObject_racey_success,
@@ -3317,6 +3523,7 @@ func GetIntTests() IntTests {
 		"HeadObject_zero_len_with_range":                                                   HeadObject_zero_len_with_range,
 		"HeadObject_dir_with_range":                                                        HeadObject_dir_with_range,
 		"HeadObject_conditional_reads":                                                     HeadObject_conditional_reads,
+		"HeadObject_conditional_reads_date_formats":                                        HeadObject_conditional_reads_date_formats,
 		"HeadObject_not_modified_headers":                                                  HeadObject_not_modified_headers,
 		"HeadObject_not_enabled_checksum_mode":                                             HeadObject_not_enabled_checksum_mode,
 		"HeadObject_checksums":                                                             HeadObject_checksums,
@@ -3351,6 +3558,8 @@ func GetIntTests() IntTests {
 		"GetObject_invalid_parent":                                                         GetObject_invalid_parent,
 		"GetObject_large_object":                                                           GetObject_large_object,
 		"GetObject_conditional_reads":                                                      GetObject_conditional_reads,
+		"GetObject_conditional_reads_date_formats":                                         GetObject_conditional_reads_date_formats,
+		"GetObject_conditional_reads_repeated_header_lines":                                GetObject_conditional_reads_repeated_header_lines,
 		"GetObject_not_modified_headers":                                                   GetObject_not_modified_headers,
 		"GetObject_not_enabled_checksum_mode":                                              GetObject_not_enabled_checksum_mode,
 		"GetObject_checksums":                                                              GetObject_checksums,
@@ -3401,6 +3610,7 @@ func GetIntTests() IntTests {
 		"ListObjectsV2_mp_masking_start_after":                                             ListObjectsV2_mp_masking_start_after,
 		"ListObjectsV2_mp_masking_truncation":                                              ListObjectsV2_mp_masking_truncation,
 		"ListObjectsV2_mp_masking_delimiter":                                               ListObjectsV2_mp_masking_delimiter,
+		"ListObjectsV2_ignores_request_body":                                               ListObjectsV2_ignores_request_body,
 		"ListObjects_with_checksum":                                                        ListObjects_with_checksum,
 		"ListObjectsV2_start_after":                                                        ListObjectsV2_start_after,
 		"ListObjectsV2_both_start_after_and_continuation_token":                            ListObjectsV2_both_start_after_and_continuation_token,
@@ -3411,6 +3621,7 @@ func GetIntTests() IntTests {
 		"ListObjectsV2_single_dir_object_with_delim_and_prefix":                            ListObjectsV2_single_dir_object_with_delim_and_prefix,
 		"ListObjectsV2_truncated_common_prefixes":                                          ListObjectsV2_truncated_common_prefixes,
 		"ListObjectsV2_all_objs_max_keys":                                                  ListObjectsV2_all_objs_max_keys,
+		"ListObjectsV2_max_keys_0":                                                         ListObjectsV2_max_keys_0,
 		"ListObjectsV2_list_all_objs":                                                      ListObjectsV2_list_all_objs,
 		"ListObjectsV2_full_pagination":                                                    ListObjectsV2_full_pagination,
 		"ListObjectsV2_pagination_with_delimiter":                                          ListObjectsV2_pagination_with_delimiter,
@@ -3419,6 +3630,7 @@ func GetIntTests() IntTests {
 		"ListObjectsV2_with_checksum":                                                      ListObjectsV2_with_checksum,
 		"ListObjectVersions_VD_success":                                                    ListObjectVersions_VD_success,
 		"ListObjectVersions_VD_key_marker":                                                 ListObjectVersions_VD_key_marker,
+		"ListObjectVersions_VD_max_keys_0":                                                 ListObjectVersions_VD_max_keys_0,
 		"DeleteObject_non_existing_object":                                                 DeleteObject_non_existing_object,
 		"DeleteObject_directory_object_noslash":                                            DeleteObject_directory_object_noslash,
 		"DeleteObject_non_empty_dir_obj":                                                   DeleteObject_non_empty_dir_obj,
@@ -3426,6 +3638,9 @@ func GetIntTests() IntTests {
 		"DeleteObject_conditional_wildcard":                                                DeleteObject_conditional_wildcard,
 		"DeleteObject_conditional_non_existing_object":                                     DeleteObject_conditional_non_existing_object,
 		"DeleteObject_conditional_with_version_id":                                         DeleteObject_conditional_with_version_id,
+		"DeleteObject_conditional_date_formats":                                            DeleteObject_conditional_date_formats,
+		"DeleteObject_conditional_size_formats":                                            DeleteObject_conditional_size_formats,
+		"DeleteObject_conditional_invalid_values":                                          DeleteObject_conditional_invalid_values,
 		"DeleteObject_name_too_long":                                                       DeleteObject_name_too_long,
 		"CopyObject_overwrite_same_dir_object":                                             CopyObject_overwrite_same_dir_object,
 		"CopyObject_overwrite_same_file_object":                                            CopyObject_overwrite_same_file_object,
@@ -3451,20 +3666,25 @@ func GetIntTests() IntTests {
 		"DeleteObjects_invalid_last_modified_time":                                         DeleteObjects_invalid_last_modified_time,
 		"DeleteObjects_key_limit":                                                          DeleteObjects_key_limit,
 		"DeleteObjects_invalid_object_keys":                                                DeleteObjects_invalid_object_keys,
+		"DeleteObjects_body_size_limit":                                                    DeleteObjects_body_size_limit,
 		"DeleteObjects_iam_mixed_denials_and_success":                                      DeleteObjects_iam_mixed_denials_and_success,
 		"DeleteObjects_iam_all_access_denied":                                              DeleteObjects_iam_all_access_denied,
 		"DeleteObjects_iam_all_locked":                                                     DeleteObjects_iam_all_locked,
 		"CopyObject_non_existing_dst_bucket":                                               CopyObject_non_existing_dst_bucket,
 		"CopyObject_not_owned_source_bucket":                                               CopyObject_not_owned_source_bucket,
+		"CopyObject_incorrect_expected_bucket_owner":                                       CopyObject_incorrect_expected_bucket_owner,
+		"CopyObject_expected_bucket_owner":                                                 CopyObject_expected_bucket_owner,
 		"CopyObject_copy_to_itself":                                                        CopyObject_copy_to_itself,
 		"CopyObject_copy_to_itself_invalid_directive":                                      CopyObject_copy_to_itself_invalid_directive,
 		"CopyObject_should_replace_tagging":                                                CopyObject_should_replace_tagging,
 		"CopyObject_should_copy_tagging":                                                   CopyObject_should_copy_tagging,
 		"CopyObject_invalid_tagging_directive":                                             CopyObject_invalid_tagging_directive,
+		"CopyObject_range_headers":                                                         CopyObject_range_headers,
 		"CopyObject_long_metadata":                                                         CopyObject_long_metadata,
 		"CopyObject_to_itself_with_new_metadata":                                           CopyObject_to_itself_with_new_metadata,
 		"CopyObject_copy_source_starting_with_slash":                                       CopyObject_copy_source_starting_with_slash,
 		"CopyObject_invalid_copy_source":                                                   CopyObject_invalid_copy_source,
+		"CopyObject_copy_source_encoded_version_id_separator":                              CopyObject_copy_source_encoded_version_id_separator,
 		"CopyObject_non_existing_dir_object":                                               CopyObject_non_existing_dir_object,
 		"CopyObject_should_copy_meta_props":                                                CopyObject_should_copy_meta_props,
 		"CopyObject_should_not_copy_website_redirect_without_user_metadata":                CopyObject_should_not_copy_website_redirect_without_user_metadata,
@@ -3478,6 +3698,7 @@ func GetIntTests() IntTests {
 		"CopyObject_with_legal_hold":                                                       CopyObject_with_legal_hold,
 		"CopyObject_with_retention_lock":                                                   CopyObject_with_retention_lock,
 		"CopyObject_conditional_reads":                                                     CopyObject_conditional_reads,
+		"CopyObject_conditional_reads_date_formats":                                        CopyObject_conditional_reads_date_formats,
 		"CopyObject_conditional_writes":                                                    CopyObject_conditional_writes,
 		"CopyObject_conditional_writes_precedence":                                         CopyObject_conditional_writes_precedence,
 		"CopyObject_object_acl_not_supported":                                              CopyObject_object_acl_not_supported,
@@ -3490,7 +3711,9 @@ func GetIntTests() IntTests {
 		"CopyObject_with_special_characters":                                               CopyObject_with_special_characters,
 		"CopyObject_success":                                                               CopyObject_success,
 		"CopyObject_cross_bucket_server_side_copy":                                         CopyObject_cross_bucket_server_side_copy,
+		"CopyObject_source_bucket_expected_owner":                                          CopyObject_source_bucket_expected_owner,
 		"CopyObject_incorrect_source_bucket_expected_owner":                                CopyObject_incorrect_source_bucket_expected_owner,
+		"CopyObject_non_empty_body":                                                        CopyObject_non_empty_body,
 		"PutObjectTagging_non_existing_object":                                             PutObjectTagging_non_existing_object,
 		"PutObjectTagging_long_tags":                                                       PutObjectTagging_long_tags,
 		"PutObjectTagging_duplicate_keys":                                                  PutObjectTagging_duplicate_keys,
@@ -3499,6 +3722,7 @@ func GetIntTests() IntTests {
 		"PutObjectTagging_invalid_tag_error_fields":                                        PutObjectTagging_invalid_tag_error_fields,
 		"PutObjectTagging_success":                                                         PutObjectTagging_success,
 		"PutObjectTagging_empty_version_id":                                                PutObjectTagging_empty_version_id,
+		"PutObjectTagging_body_size_limit":                                                 PutObjectTagging_body_size_limit,
 		"GetObjectTagging_non_existing_object":                                             GetObjectTagging_non_existing_object,
 		"GetObjectTagging_unset_tags":                                                      GetObjectTagging_unset_tags,
 		"GetObjectTagging_invalid_parent":                                                  GetObjectTagging_invalid_parent,
@@ -3527,6 +3751,7 @@ func GetIntTests() IntTests {
 		"CreateMultipartUpload_invalid_checksum_type":                                      CreateMultipartUpload_invalid_checksum_type,
 		"CreateMultipartUpload_valid_algo_type":                                            CreateMultipartUpload_valid_algo_type,
 		"CreateMultipartUpload_success":                                                    CreateMultipartUpload_success,
+		"CreateMultipartUpload_non_empty_body":                                             CreateMultipartUpload_non_empty_body,
 		"UploadPart_non_existing_bucket":                                                   UploadPart_non_existing_bucket,
 		"UploadPart_invalid_part_number":                                                   UploadPart_invalid_part_number,
 		"UploadPart_non_existing_key":                                                      UploadPart_non_existing_key,
@@ -3543,6 +3768,7 @@ func GetIntTests() IntTests {
 		"UploadPart_no_checksum_with_composite_checksum_type":                              UploadPart_no_checksum_with_composite_checksum_type,
 		"UploadPart_with_checksums_success":                                                UploadPart_with_checksums_success,
 		"UploadPart_success":                                                               UploadPart_success,
+		"UploadPart_multipart_form_data_body":                                              UploadPart_multipart_form_data_body,
 		"UploadPart_etag_quoting_consistency":                                              UploadPart_etag_quoting_consistency,
 		"UploadPart_object_lock_checksum_required":                                         UploadPart_object_lock_checksum_required,
 		"UploadPart_default_retention_checksum_required":                                   UploadPart_default_retention_checksum_required,
@@ -3554,15 +3780,20 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_incorrect_object_key":                                              UploadPartCopy_incorrect_object_key,
 		"UploadPartCopy_invalid_part_number":                                               UploadPartCopy_invalid_part_number,
 		"UploadPartCopy_invalid_copy_source":                                               UploadPartCopy_invalid_copy_source,
+		"UploadPartCopy_copy_source_encoded_version_id_separator":                          UploadPartCopy_copy_source_encoded_version_id_separator,
 		"UploadPartCopy_non_existing_source_bucket":                                        UploadPartCopy_non_existing_source_bucket,
 		"UploadPartCopy_non_existing_source_object_key":                                    UploadPartCopy_non_existing_source_object_key,
 		"UploadPartCopy_success":                                                           UploadPartCopy_success,
+		"UploadPartCopy_ignores_range_header":                                              UploadPartCopy_ignores_range_header,
 		"UploadPartCopy_by_range_invalid_ranges":                                           UploadPartCopy_by_range_invalid_ranges,
 		"UploadPartCopy_exceeding_copy_source_range":                                       UploadPartCopy_exceeding_copy_source_range,
 		"UploadPartCopy_greater_range_than_obj_size":                                       UploadPartCopy_greater_range_than_obj_size,
 		"UploadPartCopy_by_range_success":                                                  UploadPartCopy_by_range_success,
 		"UploadPartCopy_conditional_reads":                                                 UploadPartCopy_conditional_reads,
+		"UploadPartCopy_source_bucket_expected_owner":                                      UploadPartCopy_source_bucket_expected_owner,
+		"UploadPartCopy_conditional_reads_date_formats":                                    UploadPartCopy_conditional_reads_date_formats,
 		"UploadPartCopy_incorrect_source_bucket_expected_owner":                            UploadPartCopy_incorrect_source_bucket_expected_owner,
+		"UploadPartCopy_non_empty_body":                                                    UploadPartCopy_non_empty_body,
 		"UploadPartCopy_should_copy_the_checksum":                                          UploadPartCopy_should_copy_the_checksum,
 		"UploadPartCopy_should_not_copy_the_checksum":                                      UploadPartCopy_should_not_copy_the_checksum,
 		"UploadPartCopy_should_calculate_the_checksum":                                     UploadPartCopy_should_calculate_the_checksum,
@@ -3574,10 +3805,52 @@ func GetIntTests() IntTests {
 		"ListParts_invalid_max_parts":                                                      ListParts_invalid_max_parts,
 		"ListParts_invalid_part_number_marker":                                             ListParts_invalid_part_number_marker,
 		"ListParts_default_max_parts":                                                      ListParts_default_max_parts,
+		"ListParts_zero_max_parts":                                                         ListParts_zero_max_parts,
 		"ListParts_truncated":                                                              ListParts_truncated,
 		"ListParts_with_checksums":                                                         ListParts_with_checksums,
 		"ListParts_null_checksums":                                                         ListParts_null_checksums,
 		"ListParts_success":                                                                ListParts_success,
+		"GetPart_missing_upload_id":                                                        GetPart_missing_upload_id,
+		"GetPart_missing_part_number":                                                      GetPart_missing_part_number,
+		"GetPart_invalid_part_number":                                                      GetPart_invalid_part_number,
+		"GetPart_part_number_formats":                                                      GetPart_part_number_formats,
+		"GetPart_unsupported_headers":                                                      GetPart_unsupported_headers,
+		"GetPart_unsupported_query_params":                                                 GetPart_unsupported_query_params,
+		"GetPart_invalid_range":                                                            GetPart_invalid_range,
+		"GetPart_invalid_checksum_mode":                                                    GetPart_invalid_checksum_mode,
+		"GetPart_validation_order":                                                         GetPart_validation_order,
+		"GetPart_non_existing_bucket":                                                      GetPart_non_existing_bucket,
+		"GetPart_non_existing_upload":                                                      GetPart_non_existing_upload,
+		"GetPart_incorrect_object_key":                                                     GetPart_incorrect_object_key,
+		"GetPart_aborted_upload":                                                           GetPart_aborted_upload,
+		"GetPart_non_existing_part":                                                        GetPart_non_existing_part,
+		"GetPart_success":                                                                  GetPart_success,
+		"GetPart_overwritten_part":                                                         GetPart_overwritten_part,
+		"GetPart_empty_part":                                                               GetPart_empty_part,
+		"GetPart_range":                                                                    GetPart_range,
+		"GetPart_unsatisfiable_range":                                                      GetPart_unsatisfiable_range,
+		"GetPart_checksum_mode":                                                            GetPart_checksum_mode,
+		"GetPart_with_checksums":                                                           GetPart_with_checksums,
+		"GetPart_presigned_url":                                                            GetPart_presigned_url,
+		"GetPart_completed_success":                                                        GetPart_completed_success,
+		"GetPart_completed_range":                                                          GetPart_completed_range,
+		"GetPart_completed_non_consecutive_parts":                                          GetPart_completed_non_consecutive_parts,
+		"GetPart_completed_replaced_object":                                                GetPart_completed_replaced_object,
+		"GetPart_completed_copied_object":                                                  GetPart_completed_copied_object,
+		"GetPart_completed_part_left_out":                                                  GetPart_completed_part_left_out,
+		"GetPart_completed_with_upload_in_progress":                                        GetPart_completed_with_upload_in_progress,
+		"GetPart_versioning_version_id":                                                    GetPart_versioning_version_id,
+		"GetPart_versioning_null_version":                                                  GetPart_versioning_null_version,
+		"GetPart_access_denied":                                                            GetPart_access_denied,
+		"GetPart_non_existing_upload_access":                                               GetPart_non_existing_upload_access,
+		"GetPart_policy_actions":                                                           GetPart_policy_actions,
+		"GetPart_policy_explicit_deny":                                                     GetPart_policy_explicit_deny,
+		"GetPart_policy_versioning_actions":                                                GetPart_policy_versioning_actions,
+		"GetPart_acl_read_grant":                                                           GetPart_acl_read_grant,
+		"GetPart_anonymous_access":                                                         GetPart_anonymous_access,
+		"GetPart_data_integrity_etag":                                                      GetPart_data_integrity_etag,
+		"GetPart_race_upload_part":                                                         GetPart_race_upload_part,
+		"GetPart_race_complete":                                                            GetPart_race_complete,
 		"ListMultipartUploads_non_existing_bucket":                                         ListMultipartUploads_non_existing_bucket,
 		"ListMultipartUploads_empty_result":                                                ListMultipartUploads_empty_result,
 		"ListMultipartUploads_invalid_max_uploads":                                         ListMultipartUploads_invalid_max_uploads,
@@ -3602,6 +3875,8 @@ func GetIntTests() IntTests {
 		"AbortMultipartUpload_success":                                                     AbortMultipartUpload_success,
 		"AbortMultipartUpload_success_status_code":                                         AbortMultipartUpload_success_status_code,
 		"AbortMultipartUpload_if_match_initiated_time":                                     AbortMultipartUpload_if_match_initiated_time,
+		"AbortMultipartUpload_if_match_initiated_time_date_formats":                        AbortMultipartUpload_if_match_initiated_time_date_formats,
+		"AbortMultipartUpload_if_match_initiated_time_invalid_date_first":                  AbortMultipartUpload_if_match_initiated_time_invalid_date_first,
 		"CompletedMultipartUpload_non_existing_bucket":                                     CompletedMultipartUpload_non_existing_bucket,
 		"CompleteMultipartUpload_upload_id_path_traversal":                                 CompleteMultipartUpload_upload_id_path_traversal,
 		"CompleteMultipartUpload_malformed_upload_id":                                      CompleteMultipartUpload_malformed_upload_id,
@@ -3645,6 +3920,7 @@ func GetIntTests() IntTests {
 		"CompleteMultipartUpload_already_completed_overwritten":                            CompleteMultipartUpload_already_completed_overwritten,
 		"CompleteMultipartUpload_racey_success":                                            CompleteMultipartUpload_racey_success,
 		"CompleteMultipartUpload_racey_data_integrity":                                     CompleteMultipartUpload_racey_data_integrity,
+		"CompleteMultipartUpload_body_size_limit":                                          CompleteMultipartUpload_body_size_limit,
 		"PutBucketAcl_non_existing_bucket":                                                 PutBucketAcl_non_existing_bucket,
 		"PutBucketAcl_disabled":                                                            PutBucketAcl_disabled,
 		"PutBucketAcl_none_of_the_options_specified":                                       PutBucketAcl_none_of_the_options_specified,
@@ -3658,10 +3934,19 @@ func GetIntTests() IntTests {
 		"PutBucketAcl_invalid_permission_in_body":                                          PutBucketAcl_invalid_permission_in_body,
 		"PutBucketAcl_invalid_grantee_type_in_body":                                        PutBucketAcl_invalid_grantee_type_in_body,
 		"PutBucketAcl_empty_grantee_ID_in_body":                                            PutBucketAcl_empty_grantee_ID_in_body,
+		"PutBucketAcl_missing_grantee_in_body":                                             PutBucketAcl_missing_grantee_in_body,
+		"PutBucketAcl_malformed_group_grantee_in_body":                                     PutBucketAcl_malformed_group_grantee_in_body,
+		"PutBucketAcl_invalid_group_uri_in_body":                                           PutBucketAcl_invalid_group_uri_in_body,
+		"PutBucketAcl_unsupported_group_in_body":                                           PutBucketAcl_unsupported_group_in_body,
 		"PutBucketAcl_success_access_denied":                                               PutBucketAcl_success_access_denied,
 		"PutBucketAcl_success_grants":                                                      PutBucketAcl_success_grants,
 		"PutBucketAcl_success_canned_acl":                                                  PutBucketAcl_success_canned_acl,
 		"PutBucketAcl_success_acp":                                                         PutBucketAcl_success_acp,
+		"PutBucketAcl_success_grant_headers_round_trip":                                    PutBucketAcl_success_grant_headers_round_trip,
+		"PutBucketAcl_success_group_grantee":                                               PutBucketAcl_success_group_grantee,
+		"PutBucketAcl_success_canned_acl_round_trip":                                       PutBucketAcl_success_canned_acl_round_trip,
+		"PutBucketAcl_success_all_users_full_control":                                      PutBucketAcl_success_all_users_full_control,
+		"PutBucketAcl_body_size_limit":                                                     PutBucketAcl_body_size_limit,
 		"GetBucketAcl_non_existing_bucket":                                                 GetBucketAcl_non_existing_bucket,
 		"GetBucketAcl_translation_canned_public_read":                                      GetBucketAcl_translation_canned_public_read,
 		"GetBucketAcl_translation_canned_public_read_write":                                GetBucketAcl_translation_canned_public_read_write,
@@ -3690,6 +3975,8 @@ func GetIntTests() IntTests {
 		"PutBucketPolicy_explicit_deny":                                                    PutBucketPolicy_explicit_deny,
 		"PutBucketPolicy_multi_wildcard_resource":                                          PutBucketPolicy_multi_wildcard_resource,
 		"PutBucketPolicy_any_char_match":                                                   PutBucketPolicy_any_char_match,
+		"PutBucketPolicy_normalized_size_limit":                                            PutBucketPolicy_normalized_size_limit,
+		"PutBucketPolicy_body_size_limit":                                                  PutBucketPolicy_body_size_limit,
 		"PutBucketPolicy_version":                                                          PutBucketPolicy_version,
 		"PutBucketPolicy_success":                                                          PutBucketPolicy_success,
 		"PutBucketPolicy_status":                                                           PutBucketPolicy_status,
@@ -3697,6 +3984,7 @@ func GetIntTests() IntTests {
 		"PutBucketPolicy_condition_invalid_key":                                            PutBucketPolicy_condition_invalid_key,
 		"PutBucketPolicy_condition_action_mismatch":                                        PutBucketPolicy_condition_action_mismatch,
 		"PutBucketPolicy_condition_conditional_write_keys":                                 PutBucketPolicy_condition_conditional_write_keys,
+		"PutBucketPolicy_condition_signature_keys":                                         PutBucketPolicy_condition_signature_keys,
 		"PutBucketPolicy_condition_invalid_ip":                                             PutBucketPolicy_condition_invalid_ip,
 		"GetBucketPolicy_non_existing_bucket":                                              GetBucketPolicy_non_existing_bucket,
 		"GetBucketPolicy_not_set":                                                          GetBucketPolicy_not_set,
@@ -3722,6 +4010,7 @@ func GetIntTests() IntTests {
 		"DeleteBucketCors_non_existing_bucket":                                             DeleteBucketCors_non_existing_bucket,
 		"DeleteBucketCors_success":                                                         DeleteBucketCors_success,
 		"PutBucketCors_success":                                                            PutBucketCors_success,
+		"PutBucketCors_body_size_limit":                                                    PutBucketCors_body_size_limit,
 		"PutBucketWebsite_non_existing_bucket":                                             PutBucketWebsite_non_existing_bucket,
 		"PutBucketWebsite_empty_suffix":                                                    PutBucketWebsite_empty_suffix,
 		"PutBucketWebsite_empty_configuration":                                             PutBucketWebsite_empty_configuration,
@@ -3739,6 +4028,7 @@ func GetIntTests() IntTests {
 		"PutBucketWebsite_request_too_large":                                               PutBucketWebsite_request_too_large,
 		"PutBucketWebsite_success":                                                         PutBucketWebsite_success,
 		"PutBucketWebsite_success_redirect_all":                                            PutBucketWebsite_success_redirect_all,
+		"PutBucketWebsite_body_size_limit":                                                 PutBucketWebsite_body_size_limit,
 		"GetBucketWebsite_non_existing_bucket":                                             GetBucketWebsite_non_existing_bucket,
 		"GetBucketWebsite_no_such_website_config":                                          GetBucketWebsite_no_such_website_config,
 		"GetBucketWebsite_success":                                                         GetBucketWebsite_success,
@@ -3786,6 +4076,7 @@ func GetIntTests() IntTests {
 		"PutObjectLockConfiguration_default_retention_missing_period":                      PutObjectLockConfiguration_default_retention_missing_period,
 		"PutObjectLockConfiguration_rule_without_default_retention":                        PutObjectLockConfiguration_rule_without_default_retention,
 		"PutObjectLockConfiguration_success":                                               PutObjectLockConfiguration_success,
+		"PutObjectLockConfiguration_body_size_limit":                                       PutObjectLockConfiguration_body_size_limit,
 		"GetObjectLockConfiguration_non_existing_bucket":                                   GetObjectLockConfiguration_non_existing_bucket,
 		"GetObjectLockConfiguration_unset_config":                                          GetObjectLockConfiguration_unset_config,
 		"GetObjectLockConfiguration_no_default_retention":                                  GetObjectLockConfiguration_no_default_retention,
@@ -3806,6 +4097,7 @@ func GetIntTests() IntTests {
 		"PutObjectRetention_rewrite_same_date":                                             PutObjectRetention_rewrite_same_date,
 		"PutObjectRetention_success":                                                       PutObjectRetention_success,
 		"PutObjectRetention_empty_version_id":                                              PutObjectRetention_empty_version_id,
+		"PutObjectRetention_body_size_limit":                                               PutObjectRetention_body_size_limit,
 		"GetObjectRetention_non_existing_bucket":                                           GetObjectRetention_non_existing_bucket,
 		"GetObjectRetention_non_existing_object":                                           GetObjectRetention_non_existing_object,
 		"GetObjectRetention_disabled_lock":                                                 GetObjectRetention_disabled_lock,
@@ -3820,6 +4112,7 @@ func GetIntTests() IntTests {
 		"PutObjectLegalHold_unset_bucket_object_lock_config":                               PutObjectLegalHold_unset_bucket_object_lock_config,
 		"PutObjectLegalHold_success":                                                       PutObjectLegalHold_success,
 		"PutObjectLegalHold_empty_version_id":                                              PutObjectLegalHold_empty_version_id,
+		"PutObjectLegalHold_body_size_limit":                                               PutObjectLegalHold_body_size_limit,
 		"GetObjectLegalHold_non_existing_bucket":                                           GetObjectLegalHold_non_existing_bucket,
 		"GetObjectLegalHold_non_existing_object":                                           GetObjectLegalHold_non_existing_object,
 		"GetObjectLegalHold_disabled_lock":                                                 GetObjectLegalHold_disabled_lock,
@@ -3891,7 +4184,6 @@ func GetIntTests() IntTests {
 		"PutObject_overwrite_file_obj":                                                     PutObject_overwrite_file_obj,
 		"PutObject_overwrite_file_obj_with_nested_obj":                                     PutObject_overwrite_file_obj_with_nested_obj,
 		"PutObject_dir_obj_with_data":                                                      PutObject_dir_obj_with_data,
-		"PutObject_with_slashes":                                                           PutObject_with_slashes,
 		"PutObject_windows_reserved_names":                                                 PutObject_windows_reserved_names,
 		"PutObject_race_with_delete":                                                       PutObject_race_with_delete,
 		"PutObject_race_with_sibling_deletes":                                              PutObject_race_with_sibling_deletes,
@@ -3916,6 +4208,13 @@ func GetIntTests() IntTests {
 		"DeleteObjects_dot_segment_key":                                                    DeleteObjects_dot_segment_key,
 		"CopyObject_dot_segment_copy_source":                                               CopyObject_dot_segment_copy_source,
 		"UploadPartCopy_dot_segment_copy_source":                                           UploadPartCopy_dot_segment_copy_source,
+		"PutObject_empty_segment_key":                                                      PutObject_empty_segment_key,
+		"GetObject_empty_segment_key":                                                      GetObject_empty_segment_key,
+		"DeleteObject_empty_segment_key":                                                   DeleteObject_empty_segment_key,
+		"PostObject_empty_segment_key":                                                     PostObject_empty_segment_key,
+		"DeleteObjects_empty_segment_key":                                                  DeleteObjects_empty_segment_key,
+		"CopyObject_empty_segment_copy_source":                                             CopyObject_empty_segment_copy_source,
+		"UploadPartCopy_empty_segment_copy_source":                                         UploadPartCopy_empty_segment_copy_source,
 		"CreateMultipartUpload_dir_obj":                                                    CreateMultipartUpload_dir_obj,
 		"PutObject_sse_c_not_implemented":                                                  PutObject_sse_c_not_implemented,
 		"PutObject_unsupported_sse_not_implemented":                                        PutObject_unsupported_sse_not_implemented,
@@ -3938,6 +4237,7 @@ func GetIntTests() IntTests {
 		"IAM_admin_ChangeBucketOwner":                                                      IAM_admin_ChangeBucketOwner,
 		"IAM_ChangeBucketOwner_back_to_root":                                               IAM_ChangeBucketOwner_back_to_root,
 		"IAM_ListBuckets":                                                                  IAM_ListBuckets,
+		"IAM_ListUsers":                                                                    IAM_ListUsers,
 		"IAM_CreateBucket_empty_owner_header":                                              IAM_CreateBucket_empty_owner_header,
 		"IAM_CreateBucket_non_existing_user":                                               IAM_CreateBucket_non_existing_user,
 		"IAM_CreateBucket_success":                                                         IAM_CreateBucket_success,
@@ -3954,6 +4254,8 @@ func GetIntTests() IntTests {
 		"AccessControl_user_PutBucketAcl_with_policy_access":                               AccessControl_user_PutBucketAcl_with_policy_access,
 		"AccessControl_copy_object_with_starting_slash_for_user":                           AccessControl_copy_object_with_starting_slash_for_user,
 		"AccessControl_UploadPartCopy_malformed_upload_id_without_source_access":           AccessControl_UploadPartCopy_malformed_upload_id_without_source_access,
+		"AccessControl_copy_source_version_id_explicit_deny":                               AccessControl_copy_source_version_id_explicit_deny,
+		"AccessControl_copy_source_version_needs_get_object_version":                       AccessControl_copy_source_version_needs_get_object_version,
 		"AccessControl_multipart_malformed_upload_id_without_access":                       AccessControl_multipart_malformed_upload_id_without_access,
 		"AccessControl_PutObject_with_tagging_policy":                                      AccessControl_PutObject_with_tagging_policy,
 		"AccessControl_PutObject_with_legal_hold_policy":                                   AccessControl_PutObject_with_legal_hold_policy,
@@ -3965,6 +4267,7 @@ func GetIntTests() IntTests {
 		"AccessControl_CopyObject_with_legal_hold_policy":                                  AccessControl_CopyObject_with_legal_hold_policy,
 		"AccessControl_CopyObject_with_retention_policy":                                   AccessControl_CopyObject_with_retention_policy,
 		"AccessControl_GetObjectAttributes_policy":                                         AccessControl_GetObjectAttributes_policy,
+		"AccessControl_GetObjectAttributes_missing_object":                                 AccessControl_GetObjectAttributes_missing_object,
 		"AccessControl_dot_segment_key_rejected_before_policy":                             AccessControl_dot_segment_key_rejected_before_policy,
 		"AccessControl_bucket_policy_condition_ip_allow":                                   AccessControl_bucket_policy_condition_ip_allow,
 		"AccessControl_bucket_policy_condition_ip_deny_no_match":                           AccessControl_bucket_policy_condition_ip_deny_no_match,
@@ -3984,6 +4287,9 @@ func GetIntTests() IntTests {
 		"AccessControl_bucket_policy_condition_if_match_value":                             AccessControl_bucket_policy_condition_if_match_value,
 		"AccessControl_bucket_policy_condition_if_match_delete_object":                     AccessControl_bucket_policy_condition_if_match_delete_object,
 		"AccessControl_bucket_policy_condition_if_match_versioned_delete":                  AccessControl_bucket_policy_condition_if_match_versioned_delete,
+		"AccessControl_bucket_policy_condition_s3_authType_deny":                           AccessControl_bucket_policy_condition_s3_authType_deny,
+		"AccessControl_bucket_policy_condition_s3_authType_values":                         AccessControl_bucket_policy_condition_s3_authType_values,
+		"AccessControl_bucket_policy_condition_s3_signatureAge":                            AccessControl_bucket_policy_condition_s3_signatureAge,
 		"AccessControl_owner_deny_only_policy_keeps_access":                                AccessControl_owner_deny_only_policy_keeps_access,
 		"AccessControl_owner_policy_lockout_protection":                                    AccessControl_owner_policy_lockout_protection,
 		"AccessControl_acl_grant_with_bucket_policy":                                       AccessControl_acl_grant_with_bucket_policy,
@@ -3995,6 +4301,7 @@ func GetIntTests() IntTests {
 		"PublicBucket_policy_deny_overrides_public_acl":                                    PublicBucket_policy_deny_overrides_public_acl,
 		"PublicBucket_post_object_policy":                                                  PublicBucket_post_object_policy,
 		"PublicBucket_post_object_policy_deny_overrides_public_acl":                        PublicBucket_post_object_policy_deny_overrides_public_acl,
+		"PublicBucket_bucket_policy_condition_signature_keys":                              PublicBucket_bucket_policy_condition_signature_keys,
 		"PublicBucket_signed_streaming_payload":                                            PublicBucket_signed_streaming_payload,
 		"PublicBucket_incorrect_sha256_hash":                                               PublicBucket_incorrect_sha256_hash,
 		"PublicBucket_put_object_tagging":                                                  PublicBucket_put_object_tagging,
@@ -4012,6 +4319,7 @@ func GetIntTests() IntTests {
 		"PutBucketVersioning_invalid_status":                                               PutBucketVersioning_invalid_status,
 		"PutBucketVersioning_success_enabled":                                              PutBucketVersioning_success_enabled,
 		"PutBucketVersioning_success_suspended":                                            PutBucketVersioning_success_suspended,
+		"PutBucketVersioning_body_size_limit":                                              PutBucketVersioning_body_size_limit,
 		"GetBucketVersioning_non_existing_bucket":                                          GetBucketVersioning_non_existing_bucket,
 		"GetBucketVersioning_empty_response":                                               GetBucketVersioning_empty_response,
 		"GetBucketVersioning_success":                                                      GetBucketVersioning_success,
@@ -4029,7 +4337,7 @@ func GetIntTests() IntTests {
 		"Versioning_PutObject_suspended_null_version_resets_attributes":                    Versioning_PutObject_suspended_null_version_resets_attributes,
 		"Versioning_PutObject_conditional_writes_over_delete_marker":                       Versioning_PutObject_conditional_writes_over_delete_marker,
 		"Versioning_CopyObject_invalid_versionId":                                          Versioning_CopyObject_invalid_versionId,
-		"Versioning_CopyObject_encoded_versionid_separator_invalid_versionId":              Versioning_CopyObject_encoded_versionid_separator_invalid_versionId,
+		"Versioning_CopyObject_encoded_versionid_separator_stays_in_key":                   Versioning_CopyObject_encoded_versionid_separator_stays_in_key,
 		"Versioning_CopyObject_success":                                                    Versioning_CopyObject_success,
 		"Versioning_CopyObject_non_existing_version_id":                                    Versioning_CopyObject_non_existing_version_id,
 		"Versioning_CopyObject_from_an_object_version":                                     Versioning_CopyObject_from_an_object_version,
@@ -4053,6 +4361,8 @@ func GetIntTests() IntTests {
 		"Versioning_GetObject_success":                                                     Versioning_GetObject_success,
 		"Versioning_GetObject_delete_marker_without_versionId":                             Versioning_GetObject_delete_marker_without_versionId,
 		"Versioning_GetObject_delete_marker":                                               Versioning_GetObject_delete_marker,
+		"Versioning_GetHeadObject_delete_marker_request_options":                           Versioning_GetHeadObject_delete_marker_request_options,
+		"Versioning_GetHeadObject_null_delete_marker":                                      Versioning_GetHeadObject_null_delete_marker,
 		"Versioning_unversioned_bucket_omits_versionId":                                    Versioning_unversioned_bucket_omits_versionId,
 		"Versioning_GetObject_null_version_without_versionId":                              Versioning_GetObject_null_version_without_versionId,
 		"Versioning_GetObject_null_versionId_obj":                                          Versioning_GetObject_null_versionId_obj,
@@ -4075,6 +4385,8 @@ func GetIntTests() IntTests {
 		"Versioning_DeleteObject_promoted_version_attributes":                              Versioning_DeleteObject_promoted_version_attributes,
 		"Versioning_DeleteObject_promoted_version_last_modified":                           Versioning_DeleteObject_promoted_version_last_modified,
 		"Versioning_DeleteObject_delete_marker_last_modified":                              Versioning_DeleteObject_delete_marker_last_modified,
+		"Versioning_DeleteObject_delete_marker_hidden_version":                             Versioning_DeleteObject_delete_marker_hidden_version,
+		"Versioning_DeleteObject_delete_marker_in_flight_read":                             Versioning_DeleteObject_delete_marker_in_flight_read,
 		"Versioning_DeleteObject_dir_object_latest_version":                                Versioning_DeleteObject_dir_object_latest_version,
 		"Versioning_DeleteObject_non_existing_object":                                      Versioning_DeleteObject_non_existing_object,
 		"Versioning_DeleteObject_implicit_dir":                                             Versioning_DeleteObject_implicit_dir,
@@ -4089,10 +4401,13 @@ func GetIntTests() IntTests {
 		"Versioning_DeleteObject_conditional_delete_marker":                                Versioning_DeleteObject_conditional_delete_marker,
 		"Versioning_DeleteObjects_success":                                                 Versioning_DeleteObjects_success,
 		"Versioning_DeleteObjects_delete_deleteMarkers":                                    Versioning_DeleteObjects_delete_deleteMarkers,
+		"Versioning_DeleteObject_already_deleted_version":                                  Versioning_DeleteObject_already_deleted_version,
+		"Versioning_DeleteObjects_already_deleted_version":                                 Versioning_DeleteObjects_already_deleted_version,
 		"Versioning_DeleteObjects_never_versioned_bucket":                                  Versioning_DeleteObjects_never_versioned_bucket,
 		"Versioning_DeleteObjects_conditional":                                             Versioning_DeleteObjects_conditional,
 		"ListObjectVersions_non_existing_bucket":                                           ListObjectVersions_non_existing_bucket,
 		"ListObjectVersions_negative_max_keys":                                             ListObjectVersions_negative_max_keys,
+		"ListObjectVersions_max_keys_0":                                                    ListObjectVersions_max_keys_0,
 		"ListObjectVersions_list_single_object_versions":                                   ListObjectVersions_list_single_object_versions,
 		"ListObjectVersions_list_multiple_object_versions":                                 ListObjectVersions_list_multiple_object_versions,
 		"ListObjectVersions_dir_object_with_children":                                      ListObjectVersions_dir_object_with_children,
@@ -4112,7 +4427,7 @@ func GetIntTests() IntTests {
 		"Versioning_Multipart_Upload_conditional_writes_over_delete_marker":                Versioning_Multipart_Upload_conditional_writes_over_delete_marker,
 		"Versioning_Multipart_Upload_already_completed":                                    Versioning_Multipart_Upload_already_completed,
 		"Versioning_UploadPartCopy_invalid_versionId":                                      Versioning_UploadPartCopy_invalid_versionId,
-		"Versioning_UploadPartCopy_encoded_versionid_separator_invalid_versionId":          Versioning_UploadPartCopy_encoded_versionid_separator_invalid_versionId,
+		"Versioning_UploadPartCopy_encoded_versionid_separator_stays_in_key":               Versioning_UploadPartCopy_encoded_versionid_separator_stays_in_key,
 		"Versioning_UploadPartCopy_non_existing_versionId":                                 Versioning_UploadPartCopy_non_existing_versionId,
 		"Versioning_UploadPartCopy_from_an_object_version":                                 Versioning_UploadPartCopy_from_an_object_version,
 		"Versioning_UploadPartCopy_from_a_delete_marker":                                   Versioning_UploadPartCopy_from_a_delete_marker,
@@ -4165,6 +4480,7 @@ func GetIntTests() IntTests {
 		"RouterObjectAnnotationNotImplemented":                                             RouterObjectAnnotationNotImplemented,
 		"RouterRenameObjectNotImplemented":                                                 RouterRenameObjectNotImplemented,
 		"RouterObjectTorrentMethodNotAllowed":                                              RouterObjectTorrentMethodNotAllowed,
+		"RouterPartMethodNotAllowed":                                                       RouterPartMethodNotAllowed,
 		"RouterInvalidURLEscape":                                                           RouterInvalidURLEscape,
 		"UnsignedStreaminPayloadTrailer_malformed_trailer":                                 UnsignedStreaminPayloadTrailer_malformed_trailer,
 		"UnsignedStreamingPayloadTrailer_aborted_connection":                               UnsignedStreamingPayloadTrailer_aborted_connection,
@@ -4174,6 +4490,7 @@ func GetIntTests() IntTests {
 		"UnsignedStreamingPayloadTrailer_multiple_checksum_headers":                        UnsignedStreamingPayloadTrailer_multiple_checksum_headers,
 		"UnsignedStreamingPayloadTrailer_sdk_algo_and_trailer_mismatch":                    UnsignedStreamingPayloadTrailer_sdk_algo_and_trailer_mismatch,
 		"UnsignedStreamingPayloadTrailer_incomplete_body":                                  UnsignedStreamingPayloadTrailer_incomplete_body,
+		"UnsignedStreamingPayloadTrailer_trailer_line_too_long":                            UnsignedStreamingPayloadTrailer_trailer_line_too_long,
 		"UnsignedStreamingPayloadTrailer_invalid_chunk_size":                               UnsignedStreamingPayloadTrailer_invalid_chunk_size,
 		"UnsignedStreamingPayloadTrailer_content_length_payload_size_mismatch":             UnsignedStreamingPayloadTrailer_content_length_payload_size_mismatch,
 		"UnsignedStreamingPayloadTrailer_no_trailer_should_calculate_crc64nvme":            UnsignedStreamingPayloadTrailer_no_trailer_should_calculate_crc64nvme,
@@ -4205,6 +4522,7 @@ func GetIntTests() IntTests {
 		"ListBucketsAccessible_public_bucket_hidden":                                       ListBucketsAccessible_public_bucket_hidden,
 		"ListBucketsAccessible_deny_hides_bucket":                                          ListBucketsAccessible_deny_hides_bucket,
 		"ListBucketsAccessible_prefix_scoped_grant":                                        ListBucketsAccessible_prefix_scoped_grant,
+		"ListBucketsAccessible_signature_scoped_grant":                                     ListBucketsAccessible_signature_scoped_grant,
 		"ListBucketsAccessible_pagination":                                                 ListBucketsAccessible_pagination,
 		"ListBucketsAccessible_root_and_admin_unchanged":                                   ListBucketsAccessible_root_and_admin_unchanged,
 		"ListBucketsAll_user_lists_every_bucket":                                           ListBucketsAll_user_lists_every_bucket,

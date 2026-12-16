@@ -672,6 +672,42 @@ iamServer:
       clientCert: ""
       clientCertKey: ""
 
+  # -- STS sessions --
+  # By default every session that AssumeRole and AssumeRoleWithWebIdentity
+  # issue is a record in the storage backend above, limited to 1000 per role.
+  # A stateless session is sealed into its session token instead, so issuing
+  # one writes nothing and that limit does not apply.
+  #
+  # Session token keys seal those tokens. Setting them alone makes the server
+  # accept stateless sessions; statelessSessions below makes it issue them.
+  # Only the IAM server pods mount the keys -- the gateway never holds them --
+  # and every replica reads the same file.
+  sessionTokenKeys:
+    # Secret holding the key file under the key "session-token.keys": one key
+    # per line, 32 random bytes in base64. The first key seals new tokens and
+    # every key opens them. Create it yourself, e.g.
+    #   kubectl create secret generic iam-session-token-keys \
+    #     --from-file=session-token.keys=<(openssl rand -base64 32)
+    # Whoever holds a key can forge a session of any role, so there is no
+    # literal value for it here: Helm release history would keep it.
+    #
+    # The server reads the file at startup and again on SIGHUP. After changing
+    # the Secret, restart the IAM server Deployment or signal the server from a
+    # sidecar (shareProcessNamespace). To rotate a key, add the new one below
+    # the first, then move it to the top, then remove the old one once its
+    # sessions have expired (12 hours at most), reloading after each step.
+    # Removing a key ends the sessions sealed with it.
+    existingSecret: ""
+    # Or mount a volume defined in iamServer.extraVolumes instead of a Secret
+    # (wins over existingSecret). Must provide session-token.keys.
+    volumeName: ""
+  # Issue stateless sessions, sealed with the first session token key.
+  # Requires sessionTokenKeys. Sessions issued before this is turned on, or
+  # after it is turned off again, keep working. With more than one replica,
+  # roll the keys out first and turn this on in a later upgrade: a replica
+  # still running without the keys refuses the tokens the others issue.
+  statelessSessions: false
+
   # -- Private mTLS endpoint --
   # Serves the derive-signing-key/evaluate-policy/resolve-identity calls that
   # gateways configured with iam.type: standalone use internally. Required
@@ -773,6 +809,18 @@ tls:
   # Set to true to enable TLS. Requires certificate.secretName,
   # certificate.create, or certificate.volumeName.
   enabled: false
+  # Size in bytes of the buffer an object download over TLS is copied through:
+  # the size of each read from the backend and of each write to the TLS
+  # connection. Every download in progress holds one buffer, so allow this
+  # size times the number of concurrent downloads in the memory limit under
+  # `resources`. 0 uses the gateway default of 1048576 (1 MiB). Must be a
+  # plain number of bytes, not a quantity such as 1Mi. Any size is accepted,
+  # but the gateway logs a warning for one below 4096 (4 KiB), which slows
+  # downloads, or above 67108864 (64 MiB).
+  # - Only used with tls.enabled. Downloads through an ingress or gateway
+  #   that terminates TLS reach the pod over plain HTTP and do not use it.
+  # - Needs a versitygw image newer than v1.12.0. Older images ignore it.
+  bodyBufferSize: 0
 
 # --- cert-manager Certificate ---
 certificate:

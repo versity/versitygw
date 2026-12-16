@@ -15,12 +15,37 @@
 package auth
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/internal/condition"
+	"github.com/versity/versitygw/internal/httpctx"
 )
+
+// AuthType is how a request was authenticated, named as S3 names it in the
+// s3:authType condition key.
+type AuthType string
+
+const (
+	// AuthTypeHeader is a request signed in its Authorization header.
+	AuthTypeHeader AuthType = "REST-HEADER"
+	// AuthTypeQueryString is a presigned URL, signed in its query string.
+	AuthTypeQueryString AuthType = "REST-QUERY-STRING"
+	// AuthTypePost is a browser-based POST upload, signed in its form.
+	AuthTypePost AuthType = "POST"
+)
+
+// Signature describes the signature a request authenticated with. The
+// middleware that verifies it records it in the request's locals, so an
+// anonymous request has none.
+type Signature struct {
+	AuthType AuthType
+	// SigningTime is the X-Amz-Date the signature was computed for.
+	SigningTime time.Time
+}
 
 // requestConditionContext builds the IAM policy-condition keys describing
 // this request — aws:SourceIp, aws:SecureTransport, aws:CurrentTime and
@@ -28,7 +53,9 @@ import (
 // evaluate against. The identity-derived keys (aws:PrincipalArn,
 // aws:username, aws:PrincipalTag/*, …) are deliberately absent: the S3
 // gateway has no way to know them, so the IAM service fills them in itself
-// when it evaluates an identity policy.
+// when it evaluates an identity policy. The one the gateway does know,
+// aws:TokenIssueTime, is added for bucket policies alone, by
+// accountConditionContext.
 //
 // actions is the action set this request is being authorized under, used by
 // the keys whose applicability AWS defines per action. Pass nil where no
@@ -50,16 +77,47 @@ func requestConditionContext(ctx fiber.Ctx, actions []Action) map[string][]strin
 	if versionID := ctx.Query("versionId"); versionID != "" {
 		condCtx["s3:VersionId"] = []string{versionID}
 	}
+	addSignatureKeys(ctx, condCtx)
 	addConditionalWriteKeys(ctx, actions, condCtx)
 
 	return condCtx
+}
+
+// accountConditionContext returns condCtx with the condition keys that
+// describe acc itself and that the gateway knows, for evaluating a bucket
+// policy against acc. An identity policy gets them from the IAM service
+// instead, which knows them all, so they are kept out of the context
+// requestConditionContext builds and sends there. The only such key is
+// aws:TokenIssueTime, for a session. condCtx itself is not modified.
+//
+// unknown names the keys that describe acc but whose value the gateway does
+// not know: aws:TokenIssueTime for a session the IAM service reported no
+// issue time for, because it is older than this gateway. The key is not
+// absent for such a session, as it is for a long-term user, so evaluating it
+// as absent would let a statement revoking the session's older peers pass it
+// by. A caller evaluates a statement that tests an unknown key as
+// condition.EvaluateAssuming describes, picking the result that grants
+// least.
+func accountConditionContext(acc Account, condCtx map[string][]string) (withAccount map[string][]string, unknown []string) {
+	if !acc.IsSession {
+		return condCtx, nil
+	}
+	if acc.TokenIssueTime.IsZero() {
+		return condCtx, []string{condition.TokenIssueTimeKey}
+	}
+	withAccount = make(map[string][]string, len(condCtx)+1)
+	maps.Copy(withAccount, condCtx)
+	withAccount[condition.TokenIssueTimeKey] = []string{condition.TokenIssueTimeValue(acc.TokenIssueTime)}
+	return withAccount, nil
 }
 
 // ListBucketsConditionContext builds the condition keys a ListBuckets
 // request supplies to the checks deciding which buckets it lists: only the
 // aws:* keys describing the request itself. None of the s3:* keys apply. In
 // particular ListBuckets' own ?prefix= names a bucket-name prefix, not the
-// object prefix s3:prefix means.
+// object prefix s3:prefix means, and how the ListBuckets request was signed
+// says nothing of how the caller signs a ListObjects request, which
+// s3:authType and s3:signatureAge describe.
 func ListBucketsConditionContext(ctx fiber.Ctx) map[string][]string {
 	return globalConditionContext(ctx)
 }
@@ -88,6 +146,26 @@ func globalConditionContext(ctx fiber.Ctx) map[string][]string {
 	}
 
 	return condCtx
+}
+
+// addSignatureKeys populates s3:authType and s3:signatureAge from the
+// signature the request authenticated with. An anonymous request has
+// neither.
+//
+// s3:signatureAge is the time from the signature's X-Amz-Date to now in
+// whole milliseconds, negative for a signature dated in the future. S3
+// supplies it only for presigned URLs and POST uploads, never for a request
+// signed in its Authorization header, however old that signature is.
+func addSignatureKeys(ctx fiber.Ctx, condCtx map[string][]string) {
+	sig, ok := httpctx.ContextKeySignature.Get(ctx).(Signature)
+	if !ok {
+		return
+	}
+	condCtx["s3:authType"] = []string{string(sig.AuthType)}
+	if sig.AuthType != AuthTypeHeader {
+		age := time.Since(sig.SigningTime).Milliseconds()
+		condCtx["s3:signatureAge"] = []string{strconv.FormatInt(age, 10)}
+	}
 }
 
 // addConditionalWriteKeys populates s3:if-match and s3:if-none-match from

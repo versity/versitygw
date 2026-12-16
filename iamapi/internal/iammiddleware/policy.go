@@ -24,6 +24,7 @@ import (
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/policy"
 	"github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/condition"
 	"github.com/versity/versitygw/internal/httpctx"
 )
 
@@ -379,7 +380,8 @@ func newOIDCProviderResource(ctx fiber.Ctx, oidcPolicy iamutil.OIDCEndpointPolic
 // aws:userid together with, for a long-term user only, aws:username (AWS
 // sets both simultaneously for an IAM user principal; a session has no
 // aws:username, only aws:userid in IAM's own "<RoleID>:<RoleSessionName>"
-// form). For the three actions that accept a Tags parameter at creation
+// form), and for a session only, aws:TokenIssueTime, when its credentials
+// were issued. For the three actions that accept a Tags parameter at creation
 // time, aws:RequestTag/<key> (one per supplied tag) and aws:TagKeys (every
 // supplied key) are populated the same way the controller itself parses
 // Tags, so a tag-scoped Condition is enforceable against the resource about
@@ -455,6 +457,9 @@ func IdentityConditionContext(identity types.Identity) map[string][]string {
 		condCtx["aws:PrincipalAccount"] = []string{iamutil.DefaultAccountID}
 		condCtx["aws:PrincipalType"] = []string{"AssumedRole"}
 		condCtx["aws:userid"] = []string{identity.Session.RoleID + ":" + identity.Session.RoleSessionName}
+		// Only temporary credentials have an issue time: a long-term user
+		// and root leave the key absent, as on AWS.
+		condCtx[condition.TokenIssueTimeKey] = []string{condition.TokenIssueTimeValue(identity.Session.CreateDate)}
 		if identity.Role != nil {
 			addPrincipalTagContext(condCtx, identity.Role.Tags)
 		}
@@ -476,6 +481,7 @@ var IdentityConditionKeyPrefixes = []string{
 	"aws:PrincipalType",
 	"aws:username",
 	"aws:userid",
+	condition.TokenIssueTimeKey,
 	"aws:PrincipalTag/",
 	"aws:ResourceTag/",
 	"iam:ResourceTag/",

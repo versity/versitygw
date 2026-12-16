@@ -397,8 +397,18 @@ func HeadObject_conditional_reads(s *S3Conf) error {
 
 		before := time.Now().AddDate(0, 0, -3)
 		after := time.Now()
+		// a date in the future is ignored
+		future := time.Now().AddDate(0, 0, 3)
+		// so is a date before the Unix epoch
+		epoch := time.Unix(0, 0)
+		preEpoch := time.Unix(-1, 0)
 		etag := obj.res.ETag
 		etagTrimmed := strings.Trim(*etag, `"`)
+		listLast := `"invalid_etag", ` + *etag
+		listFirst := *etag + `,"invalid_etag"`
+		listNoMatch := `"invalid_etag", "other_etag"`
+		listStar := `"invalid_etag", *`
+		weak := `W/"` + etagTrimmed + `"`
 
 		// the object hasn't been modified since its Last-Modified date
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -564,9 +574,35 @@ func HeadObject_conditional_reads(s *S3Conf) error {
 			{nil, getPtr("*"), nil, &before, errCond},
 			{getPtr("invalid_etag"), getPtr("*"), nil, nil, errCond},
 
+			// lists of ETags and weak validators
+			{&listLast, nil, nil, nil, nil},
+			{&listFirst, nil, nil, nil, nil},
+			{&listNoMatch, nil, nil, nil, errCond},
+			{&listStar, nil, nil, nil, nil},
+			{&weak, nil, nil, nil, nil},
+			{nil, &listLast, nil, nil, errMod},
+			{nil, &listFirst, nil, nil, errMod},
+			{nil, &listNoMatch, nil, nil, nil},
+			{nil, &listStar, nil, nil, errMod},
+			{nil, &weak, nil, nil, errMod},
+			{&listLast, getPtr("invalid_etag"), nil, nil, nil},
+			{getPtr("invalid_etag"), &listLast, nil, nil, errCond},
+			{etag, &listLast, nil, nil, errMod},
+			{&listLast, etag, nil, nil, errMod},
+			{&listNoMatch, etag, nil, nil, errCond},
+
 			// if-modified-since and if-unmodified-since equal to Last-Modified
 			{nil, nil, &lastModified, nil, errMod},
 			{nil, nil, nil, &lastModified, nil},
+
+			// a future if-modified-since is ignored
+			{nil, nil, &future, nil, nil},
+			{etag, nil, &future, nil, nil},
+			{nil, etag, &future, nil, errMod},
+
+			// an if-unmodified-since before the Unix epoch is ignored
+			{nil, nil, nil, &preEpoch, nil},
+			{nil, nil, nil, &epoch, errCond},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
@@ -592,6 +628,67 @@ func HeadObject_conditional_reads(s *S3Conf) error {
 					if err := checkNotModifiedValidators(err, *etag, lastModified); err != nil {
 						return fmt.Errorf("test case %d failed: %w", i, err)
 					}
+				}
+			}
+		}
+
+		return nil
+	})
+}
+
+func HeadObject_conditional_reads_date_formats(s *S3Conf) error {
+	testName := "HeadObject_conditional_reads_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		key := "my-obj"
+		_, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &key,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		head, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &key,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		lastModified := *head.LastModified
+
+		for _, format := range conditionalReadDateFormats {
+			for _, test := range []struct {
+				header string
+				date   time.Time
+				err    string
+			}{
+				{"If-Modified-Since", lastModified, "NotModified"},
+				{"If-Unmodified-Since", lastModified.Add(-time.Second), "PreconditionFailed"},
+			} {
+				value := format.format(test.date)
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+					Bucket: &bucket,
+					Key:    &key,
+				}, withRequestHeader(test.header, value))
+				cancel()
+
+				if !format.parsed {
+					if err != nil {
+						return fmt.Errorf("%s %s %q: expected the date to be ignored, instead got %w",
+							format.name, test.header, value, err)
+					}
+					continue
+				}
+				if err == nil {
+					return fmt.Errorf("%s %s %q: expected %s, instead got nil",
+						format.name, test.header, value, test.err)
+				}
+				if err := checkSdkApiErr(err, test.err); err != nil {
+					return fmt.Errorf("%s %s %q: %w", format.name, test.header, value, err)
 				}
 			}
 		}

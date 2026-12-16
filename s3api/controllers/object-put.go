@@ -26,6 +26,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3api/middlewares"
 	"github.com/versity/versitygw/s3api/utils"
@@ -74,7 +75,7 @@ func (c S3ApiController) PutObjectTagging(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	tagging, err := utils.ParseTagging(ctx.BodyRaw(), utils.TagLimitObject)
+	tagging, err := utils.ParseTagging(ctx.BodyRaw(), backend.ObjectTagSet)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -397,7 +398,7 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 	bucket := ctx.Params("bucket")
 	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
-	copySource := strings.TrimPrefix(ctx.Get("X-Amz-Copy-Source"), "/")
+	copySource := ctx.Get("X-Amz-Copy-Source")
 	copySrcRange := ctx.Get("X-Amz-Copy-Source-Range")
 	expectedSrcBucketOwnerUPC := ctx.Get("X-Amz-Source-Expected-Bucket-Owner")
 	partNumber := int32(fiber.Query(ctx, "partNumber", -1))
@@ -462,15 +463,6 @@ func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 				BucketOwner: parsedAcl.Owner,
 			},
 		}, err
-	}
-
-	if len(ctx.Request().Body()) != 0 {
-		debuglogger.Logf("expected empty request body")
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, s3err.GetAPIError(s3err.ErrNonEmptyRequestBody)
 	}
 
 	if partNumber < minPartNumber || partNumber > int32(c.effectiveMpMaxParts()) {
@@ -574,7 +566,7 @@ func (c S3ApiController) PutObjectAcl(ctx fiber.Ctx) (*Response, error) {
 func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 	bucket := ctx.Params("bucket")
 	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
-	copySource := strings.TrimPrefix(ctx.Get("X-Amz-Copy-Source"), "/")
+	copySource := ctx.Get("X-Amz-Copy-Source")
 	expectedSrcBucketOwner := ctx.Get("X-Amz-Source-Expected-Bucket-Owner")
 	metaDirective := types.MetadataDirective(ctx.Get("X-Amz-Metadata-Directive", string(types.MetadataDirectiveCopy)))
 	taggingDirective := types.TaggingDirective(ctx.Get("X-Amz-Tagging-Directive", string(types.TaggingDirectiveCopy)))
@@ -595,7 +587,16 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
 
-	err := utils.ValidateCopySource(copySource, c.be)
+	err := utils.ValidateCopyObjectRangeHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	err = utils.ValidateCopySource(copySource, c.be)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -639,15 +640,6 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 				BucketOwner: parsedAcl.Owner,
 			},
 		}, err
-	}
-
-	if len(ctx.Request().Body()) != 0 {
-		debuglogger.Logf("expected empty request body")
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, s3err.GetAPIError(s3err.ErrNonEmptyRequestBody)
 	}
 
 	metadata, err := utils.GetUserMetaData(&ctx.Request().Header)
@@ -958,6 +950,7 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 			Bucket:                    &bucket,
 			Key:                       &key,
 			ContentLength:             &contentLength,
+			ContentMD5:                utils.GetStringPtr(ctx.Get("Content-MD5")),
 			ContentType:               &contentType,
 			ContentEncoding:           &contentEncoding,
 			ContentDisposition:        &contentDisposition,

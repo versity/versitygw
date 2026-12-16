@@ -29,7 +29,9 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +41,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
+	"github.com/pkg/xattr"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -106,6 +109,44 @@ func TrimEtag(etag *string) *string {
 var (
 	errNotModified = s3err.GetAPIError(s3err.ErrNotModified)
 )
+
+// IsValidRange reports whether rng is a single byte range: bytes=first-last,
+// bytes=first- or bytes=-suffix
+func IsValidRange(rng string) bool {
+	spec, ok := strings.CutPrefix(rng, "bytes=")
+	if !ok {
+		return false
+	}
+	first, last, ok := strings.Cut(spec, "-")
+	if !ok || first == "" && last == "" {
+		return false
+	}
+
+	var start, end int64
+	var err error
+	if first != "" {
+		start, err = parseRangeOffset(first)
+		if err != nil {
+			return false
+		}
+	}
+	if last != "" {
+		end, err = parseRangeOffset(last)
+		if err != nil {
+			return false
+		}
+	}
+
+	return first == "" || last == "" || start <= end
+}
+
+// parseRangeOffset parses an offset of a byte range, which is digits only
+func parseRangeOffset(s string) (int64, error) {
+	if strings.TrimLeft(s, "0123456789") != "" {
+		return 0, strconv.ErrSyntax
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
 
 // ParseObjectRange parses input range header and returns startoffset, length, isValid
 // and error. If no endoffset specified, then length is set to the object size
@@ -242,33 +283,47 @@ func ParseCopySourceRange(size int64, acceptRange string) (int64, int64, error) 
 	return startOffset, endOffset - startOffset + 1, nil
 }
 
-// ParseCopySource parses x-amz-copy-source header and returns source bucket,
-// source object, versionId, error respectively
+// ParseCopySource parses the x-amz-copy-source header and returns the source
+// bucket, object key and versionId, in that order. The request validation,
+// the source authorization and the backend all parse the header with it, so
+// the object authorized is the object read.
+//
+// The header is "bucket/key", optionally preceded by a "/" and followed by a
+// "?versionId=" query. It is split at its first "?" before anything is
+// percent-decoded, so an encoded "%3F" is part of the key and never starts
+// the query. The query may only hold a single, non-empty versionId. The
+// bucket and the key are percent-decoded after the split, so "%2F" separates
+// them as "/" does. A header without a key returns an empty key for the
+// caller to reject.
 func ParseCopySource(copySourceHeader string) (string, string, string, error) {
 	if copySourceHeader == "" {
 		return "", "", "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceBucket, copySourceHeader)
 	}
 
-	if copySourceHeader[0] == '/' {
-		copySourceHeader = copySourceHeader[1:]
+	source, query, hasQuery := strings.Cut(strings.TrimPrefix(copySourceHeader, "/"), "?")
+
+	var versionId string
+	if hasQuery {
+		rawVersionId, ok := strings.CutPrefix(query, "versionId=")
+		if !ok || strings.ContainsAny(rawVersionId, "?&") {
+			return "", "", "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, copySourceHeader)
+		}
+		if rawVersionId == "" {
+			return "", "", "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, "")
+		}
+		var err error
+		versionId, err = url.QueryUnescape(rawVersionId)
+		if err != nil {
+			return "", "", "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEncoding, copySourceHeader)
+		}
 	}
 
-	// URL-decode the entire header before splitting the versionId suffix so the
-	// backend interprets encoded separators the same way as controller
-	// validation. This also preserves encoded bucket/key separators such as
-	// "%2F" from AWS .NET SDK v4 clients.
-	decoded, err := url.QueryUnescape(copySourceHeader)
+	decoded, err := url.QueryUnescape(source)
 	if err != nil {
 		return "", "", "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEncoding, copySourceHeader)
 	}
 
-	decodedSource, versionId, _ := strings.Cut(decoded, "?versionId=")
-
-	srcBucket, srcObject, ok := strings.Cut(decodedSource, "/")
-	if !ok {
-		return "", "", "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceBucket, decodedSource)
-	}
-
+	srcBucket, srcObject, _ := strings.Cut(decoded, "/")
 	return srcBucket, srcObject, versionId, nil
 }
 
@@ -339,7 +394,7 @@ func ParseObjectTags(tagging string) (map[string]string, error) {
 		}
 
 		// the tag limits apply to the unescaped key and value
-		if err := validateTag(key, value); err != nil {
+		if err := validateTag(key, value, ObjectTagSet); err != nil {
 			return nil, err
 		}
 
@@ -366,13 +421,31 @@ func ParseCreateBucketTags(tagging []types.Tag) (map[string]string, error) {
 		return nil, nil
 	}
 
-	return ParseTagSet(tagging, 50, s3err.ErrBucketTaggingLimited)
+	return ParseTagSet(tagging, CreateBucketTagSet)
 }
+
+// TagSetKind is the kind of tag set being validated. S3 applies the
+// reserved "aws:" key prefix differently to each of them.
+type TagSetKind int
+
+const (
+	// ObjectTagSet is the tag set of an object
+	ObjectTagSet TagSetKind = iota
+	// BucketTagSet is the tag set of PutBucketTagging
+	BucketTagSet
+	// CreateBucketTagSet is the tag set of CreateBucket
+	CreateBucketTagSet
+)
 
 // ParseTagSet validates the tags of an XML tag set (Tagging or
 // CreateBucketConfiguration) and returns them as a key/value map.
-// limitErr is returned when there are more than limit tags.
-func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[string]string, error) {
+// The tag count limit depends on the kind of the tag set.
+func ParseTagSet(tags []types.Tag, kind TagSetKind) (map[string]string, error) {
+	limit, limitErr := 50, s3err.ErrBucketTaggingLimited
+	if kind == ObjectTagSet {
+		limit, limitErr = 10, s3err.ErrObjectTaggingLimited
+	}
+
 	// a Tag without a Key or Value element fails the schema
 	// validation, which precedes the checks on the tags
 	for _, tag := range tags {
@@ -384,7 +457,7 @@ func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[str
 	tagSet := make(map[string]string, len(tags))
 
 	for _, tag := range tags {
-		if err := validateTag(*tag.Key, *tag.Value); err != nil {
+		if err := validateTag(*tag.Key, *tag.Value, kind); err != nil {
 			return nil, err
 		}
 
@@ -396,7 +469,22 @@ func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[str
 		tagSet[*tag.Key] = *tag.Value
 	}
 
-	// the tag count is only checked once every tag is valid
+	// the exact-case "aws:" prefix of bucket tag keys is checked only
+	// after the whole tag set is valid, but before the tag count
+	if kind != ObjectTagSet {
+		for _, tag := range tags {
+			if !strings.HasPrefix(*tag.Key, awsTagPrefix) {
+				continue
+			}
+
+			if kind == CreateBucketTagSet {
+				return nil, s3err.GetAPIError(s3err.ErrCreateBucketTagKeyAWSPrefix)
+			}
+
+			return nil, s3err.GetInvalidTagErr(s3err.ErrBucketSystemTag, *tag.Key, "")
+		}
+	}
+
 	if len(tags) > limit {
 		return nil, s3err.GetAPIError(limitErr)
 	}
@@ -404,14 +492,30 @@ func ParseTagSet(tags []types.Tag, limit int, limitErr s3err.ErrorCode) (map[str
 	return tagSet, nil
 }
 
+// awsTagPrefix is the tag key prefix reserved for AWS-generated tags
+const awsTagPrefix = "aws:"
+
 // validateTag validates a tag key and value against the S3 tag rules
-func validateTag(key, value string) error {
+func validateTag(key, value string, kind TagSetKind) error {
 	if l := utf16Len(key); l == 0 || l > 128 || !isValidTagComponent(key) {
 		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, key, "")
 	}
 
+	// for object tags the reserved prefix check is case sensitive and
+	// precedes the value check
+	if kind == ObjectTagSet && strings.HasPrefix(key, awsTagPrefix) {
+		return s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, key, "")
+	}
+
 	if utf16Len(value) > 256 || !isValidTagComponent(value) {
 		return s3err.GetInvalidTagErr(s3err.ErrInvalidTagValue, key, value)
+	}
+
+	// bucket tag keys with the prefix in any other letter case are
+	// rejected tag by tag
+	if kind != ObjectTagSet && !strings.HasPrefix(key, awsTagPrefix) &&
+		len(key) >= len(awsTagPrefix) && strings.EqualFold(key[:len(awsTagPrefix)], awsTagPrefix) {
+		return s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, key, "")
 	}
 
 	return nil
@@ -471,10 +575,18 @@ func md5String(data []byte) string {
 // upload completes. It records the uploadId and the cumulative byte offsets
 // of each part: parts[i] = sum of sizes of parts 1..i+1. This allows O(1)
 // total size lookup (parts[last]) and O(1) part-start/size derivation for
-// GetObject/HeadObject part-number requests.
+// GetObject/HeadObject part-number requests. Consecutive is set when the
+// upload was completed with the part numbers 1..len(parts), the only ones
+// the offsets alone can be matched with. It's false for an upload completed
+// with other part numbers, and for metadata stored before it was recorded,
+// whose part numbers are unknown. ETags holds the ETag each part was
+// uploaded with, for GetPart: it's optional, and left out where the metadata
+// is stored with a size limit it wouldn't fit in.
 type MpUploadMetadata struct {
-	UploadID string  `json:"uploadId"`
-	Parts    []int64 `json:"parts"`
+	UploadID    string   `json:"uploadId"`
+	Parts       []int64  `json:"parts"`
+	Consecutive bool     `json:"consecutive,omitempty"`
+	ETags       []string `json:"etags,omitempty"`
 }
 
 // MarshalMpUploadMetadata returns a compressed representation of multipart
@@ -613,8 +725,9 @@ func (f *FileSectionReadCloser) Close() error {
 	return f.F.Close()
 }
 
-// MoveFile moves a file from source to destination.
-func MoveFile(source, destination string, perm os.FileMode) error {
+// MoveFile moves a file from source to destination. When the move has to fall
+// back to a copy, fsync makes the copy durable before the source is removed.
+func MoveFile(source, destination string, perm os.FileMode, fsync bool) error {
 	// We use Rename as the atomic operation for object puts. The upload is
 	// written to a temp file to not conflict with any other simultaneous
 	// uploads. The final operation is to move the temp file into place for
@@ -626,9 +739,11 @@ func MoveFile(source, destination string, perm os.FileMode) error {
 	}
 
 	// Rename can fail if the source and destination are not on the same
-	// filesystem. The fallback is to copy the file and then remove the source.
-	// We need to be careful that the desination does not exist before copying
-	// to prevent any other simultaneous writes to the file.
+	// filesystem. The fallback is to copy the file next to the destination
+	// under a hidden temporary name, with its attributes, and then rename the
+	// copy into place. The destination therefore never appears without the
+	// attributes (such as Object Lock) that the staged file carries, and
+	// simultaneous writers cannot interleave.
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return fmt.Errorf("open source: %w", err)
@@ -636,31 +751,91 @@ func MoveFile(source, destination string, perm os.FileMode) error {
 	defer sourceFile.Close()
 
 	var destFile *os.File
-	for {
-		destFile, err = os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	var tmpName string
+	for retries := 1; ; retries++ {
+		tmpName = filepath.Join(filepath.Dir(destination),
+			fmt.Sprintf(".%s.sgwtmp.%d", filepath.Base(destination), time.Now().UnixNano()))
+		destFile, err = os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if errors.Is(err, fs.ErrExist) && retries < 10 {
+			continue
+		}
 		if err != nil {
-			if errors.Is(err, fs.ErrExist) {
-				if removeErr := os.Remove(destination); removeErr != nil {
-					return fmt.Errorf("remove existing destination: %w", removeErr)
-				}
-				continue
-			}
-			return fmt.Errorf("create destination: %w", err)
+			return fmt.Errorf("create temporary destination: %w", err)
 		}
 		break
 	}
-	defer destFile.Close()
+	published := false
+	defer func() {
+		destFile.Close()
+		if !published {
+			os.Remove(tmpName)
+		}
+	}()
 
 	_, err = io.Copy(destFile, sourceFile)
 	if err != nil {
 		return fmt.Errorf("copy data: %w", err)
 	}
 
+	// The staged file carries the object's attributes (etag, checksums, tags,
+	// Object Lock), which rename keeps and a copy does not.
+	err = copyUserXattrs(sourceFile, destFile)
+	if err != nil {
+		return fmt.Errorf("copy attributes: %w", err)
+	}
+
+	if fsync {
+		// Make the copy durable before the only other copy is removed.
+		err = destFile.Sync()
+		if err != nil {
+			return fmt.Errorf("sync destination: %w", err)
+		}
+	}
+
+	// Close before publishing: on NFS a failed write-back can surface only at
+	// close(), and the copy must not go live with missing data.
+	err = destFile.Close()
+	if err != nil {
+		return fmt.Errorf("close temporary destination: %w", err)
+	}
+
+	err = os.Rename(tmpName, destination)
+	if err != nil {
+		return fmt.Errorf("publish destination: %w", err)
+	}
+	published = true
+
 	err = os.Remove(source)
 	if err != nil {
 		return fmt.Errorf("remove source: %w", err)
 	}
 
+	return nil
+}
+
+// copyUserXattrs copies the user extended attributes of src onto dst. A
+// filesystem without xattr support has none to copy.
+func copyUserXattrs(src, dst *os.File) error {
+	attrs, err := xattr.FList(src)
+	if err != nil {
+		if errors.Is(err, syscall.ENOTSUP) {
+			return nil
+		}
+		return fmt.Errorf("list: %w", err)
+	}
+	for _, attr := range attrs {
+		// the gateway's own attributes; FreeBSD lists the user namespace unprefixed
+		if runtime.GOOS != "freebsd" && !strings.HasPrefix(attr, "user.") {
+			continue
+		}
+		value, err := xattr.FGet(src, attr)
+		if err != nil {
+			return fmt.Errorf("get %q: %w", attr, err)
+		}
+		if err := xattr.FSet(dst, attr, value); err != nil {
+			return fmt.Errorf("set %q: %w", attr, err)
+		}
+	}
 	return nil
 }
 
@@ -726,7 +901,8 @@ const (
 // - if-none-match
 // - if-modified-since
 // - if-unmodified-since
-// if-match and if-none-match are ETag comparisons
+// if-match and if-none-match are ETag comparisons, each taking a single ETag or
+// a list of them
 // if-match "*" matches any ETag, and if-none-match "*" matches no ETag
 // if-modified-since and if-unmodified-since are last modifed time comparisons
 // A failed if-match or if-unmodified-since is a 412 PreconditionFailed, and
@@ -764,6 +940,24 @@ func EvaluateCopySourcePreconditions(etag string, modTime time.Time, preconditio
 	return nil
 }
 
+// etagListMatches reports whether the if-match or if-none-match header
+// value, which can be a list of ETags, matches etag. As S3 does, it takes any
+// token between quotes, commas and white space that is "*" or the ETag, so
+// weak (W/"...") validators match too.
+// It applies only to the read and copy-source preconditions: the object put
+// and delete preconditions compare the whole value.
+func etagListMatches(list, etag string) bool {
+	isSeparator := func(r rune) bool {
+		return r == '"' || r == ',' || r == ' ' || r == '\t'
+	}
+	for _, v := range strings.FieldsFunc(list, isSeparator) {
+		if v == "*" || v == etag {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluatePreconditions(etag string, modTime time.Time, preconditions PreConditions) failedPrecondition {
 	if preconditions.IfMatch == nil && preconditions.IfNoneMatch == nil && preconditions.IfModSince == nil && preconditions.IfUnmodeSince == nil {
 		return preconditionsHold
@@ -774,10 +968,10 @@ func evaluatePreconditions(etag string, modTime time.Time, preconditions PreCond
 	// convert all conditions to *bool to evaluate the conditions
 	var ifMatch, ifNoneMatch, ifModSince, ifUnmodeSince *bool
 	if preconditions.IfMatch != nil {
-		ifMatch = getBoolPtr(*preconditions.IfMatch == "*" || *preconditions.IfMatch == etag)
+		ifMatch = getBoolPtr(etagListMatches(*preconditions.IfMatch, etag))
 	}
 	if preconditions.IfNoneMatch != nil {
-		ifNoneMatch = getBoolPtr(*preconditions.IfNoneMatch != "*" && *preconditions.IfNoneMatch != etag)
+		ifNoneMatch = getBoolPtr(!etagListMatches(*preconditions.IfNoneMatch, etag))
 	}
 	// the dates are compared in seconds, the precision of Last-Modified, so a
 	// date equal to the object Last-Modified means it hasn't been modified since

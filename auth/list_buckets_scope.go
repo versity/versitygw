@@ -84,10 +84,13 @@ func ValidateListBucketsScope(iam IAMService, scope ListBucketsScope) error {
 }
 
 // listObjectsConditionKeys are the condition keys that describe a
-// ListObjects request. A ListBuckets request has no values for them, so
-// whether a statement conditioned on one applies to some ListObjects request
-// the caller could make is unknown.
-var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-keys"}
+// ListObjects request: what it lists, and how it is signed. A ListBuckets
+// request has no values for the first. Nor does its own signature settle
+// the second, since the caller signs each request as it chooses, presigned
+// URL or Authorization header. So whether a statement conditioned on one of
+// them applies to some ListObjects request the caller could make is
+// unknown.
+var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-keys", "s3:authType", "s3:signatureAge"}
 
 // BucketVisibleTo reports whether ListBuckets lists bucket to acc under
 // ListBucketsScopeAccessible: whether acc owns it or could list at least
@@ -107,13 +110,18 @@ var listObjectsConditionKeys = []string{"s3:prefix", "s3:delimiter", "s3:max-key
 //     included.
 //
 // A Condition clause on a key describing a ListObjects request (s3:prefix,
-// s3:delimiter, s3:max-keys) is taken to hold in an Allow and not to hold in
-// a Deny, so an Allow limited to part of the bucket still shows it and a
-// Deny limited to part of it doesn't hide it. So is a clause with a value
-// naming one of those keys as a policy variable, unless its other values
-// already settle it, as condition.EvaluateAssuming describes. A Condition
-// that can't be evaluated, or a policy that can't be parsed, hides the
-// bucket.
+// s3:delimiter, s3:max-keys, and s3:authType and s3:signatureAge for how it
+// is signed) is taken to hold in an Allow and not to hold in a Deny, so an
+// Allow limited to part of the bucket, or to presigned URLs, still shows it
+// and a Deny limited to part of it, or to some way of signing, doesn't hide
+// it, however the ListBuckets request itself was signed. So is a clause
+// with a value naming one of those keys as a policy variable, unless its
+// other values already settle it, as condition.EvaluateAssuming describes.
+// A clause on aws:TokenIssueTime is evaluated against acc's issue time when
+// acc is a session, and is treated like a ListObjects key when the IAM
+// service did not report that issue time (see accountConditionContext). A
+// Condition that can't be evaluated, or a policy that can't be parsed, hides
+// the bucket.
 //
 // The result may show a bucket in which a contradictory policy lets acc list
 // nothing, but never hides one acc could list part of.
@@ -144,11 +152,14 @@ func BucketVisibleTo(acc Account, bucket string, acl ACL, policy []byte, condCtx
 
 // visibilityFor is decisionFor for s3:ListBucket on bucket, as
 // BucketVisibleTo applies it: an Allow decides only when it names acc
-// itself, and a Condition clause on a ListObjects key is assumed to hold in
-// an Allow and not to hold in a Deny. Every statement covering acc, as
+// itself, and a Condition clause on a ListObjects key, or on a key
+// describing acc whose value is unknown, is assumed to hold in an Allow and
+// not to hold in a Deny. Every statement covering acc, as
 // decisionFor matches principals, is still checked for a Condition that
 // can't be evaluated, which denies as it does in decisionFor.
 func (bp *BucketPolicy) visibilityFor(acc Account, bucket string, condCtx map[string][]string) policyDecision {
+	condCtx, unknownAccountKeys := accountConditionContext(acc, condCtx)
+	unknownKeys := slices.Concat(listObjectsConditionKeys, unknownAccountKeys)
 	var isAllowed bool
 	for _, statement := range bp.Statement {
 		if !statement.matchesPrincipal(acc) ||
@@ -158,7 +169,7 @@ func (bp *BucketPolicy) visibilityFor(acc Account, bucket string, condCtx map[st
 		}
 
 		isAllow := statement.Effect == BucketPolicyAccessTypeAllow
-		matched, evaluable := condition.EvaluateAssuming(statement.Condition, condCtx, string(bp.Version), listObjectsConditionKeys, isAllow)
+		matched, evaluable := condition.EvaluateAssuming(statement.Condition, condCtx, string(bp.Version), unknownKeys, isAllow)
 		if !evaluable {
 			return policyDecisionDeny
 		}
@@ -201,7 +212,7 @@ func (p Principals) namesCaller(acc Account) bool {
 // withoutPublicGrants returns acl without its grants to the AllUsers group.
 func withoutPublicGrants(acl ACL) ACL {
 	acl.Grantees = slices.DeleteFunc(slices.Clone(acl.Grantees), func(grt Grantee) bool {
-		return grt.Type == types.TypeGroup && grt.Access == "all-users"
+		return grt.Type == types.TypeGroup && grt.Access == allUsersGroup
 	})
 	return acl
 }

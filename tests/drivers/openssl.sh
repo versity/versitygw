@@ -228,7 +228,7 @@ send_via_openssl_with_timeout() {
 }
 
 send_openssl_go_command_expect_error() {
-  if ! check_param_count_gt "expected HTTP code, expected error code, expected message, params" 4 $#; then
+  if ! check_param_count_ge "expected HTTP code, expected error code, expected message, params" 4 $#; then
     return 1
   fi
   if ! result=$(go run "./tests/rest_scripts/generateCommand.go" "-awsAccessKeyId" "$AWS_ACCESS_KEY_ID" "-awsSecretAccessKey" \
@@ -244,7 +244,7 @@ send_openssl_go_command_expect_error() {
 }
 
 send_openssl_go_command_expect_error_code() {
-  if ! check_param_count_gt "expected HTTP code, expected error code, params" 3 $#; then
+  if ! check_param_count_ge "expected HTTP code, expected error code, params" 3 $#; then
     return 1
   fi
   local http_code="$1" error_code="$2" params=("${@:3}")
@@ -269,7 +269,7 @@ send_openssl_go_command_expect_error_code() {
 }
 
 send_openssl_go_command() {
-  if ! check_param_count_gt "expected HTTP code, params" 2 $#; then
+  if ! check_param_count_ge "expected HTTP code, params" 2 $#; then
     return 1
   fi
   local response openssl_file
@@ -292,7 +292,7 @@ send_openssl_go_command() {
 }
 
 send_openssl_go_command_check_header() {
-  if ! check_param_count_gt "expected HTTP code, header key, value, params" 4 $#; then
+  if ! check_param_count_ge "expected HTTP code, header key, value, params" 4 $#; then
     return 1
   fi
   local response openssl_file

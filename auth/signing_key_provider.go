@@ -30,9 +30,10 @@ import "github.com/versity/versitygw/internal/sigv4auth"
 // is a temporary (ASIA…) key and empty otherwise.
 //
 // The returned Account never has Secret populated. Returns ErrNoSuchUser if
-// access does not exist (matching IAMService.GetUserAccount), or
+// access does not exist (matching IAMService.GetUserAccount),
 // ErrInvalidSessionToken if the token is missing, wrong, or paired with a
-// permanent access key.
+// permanent access key, or ErrExpiredSessionToken if access names a session
+// that has expired and the token is its own.
 type SigningKeyProvider interface {
 	DeriveSigningKey(access, sessionToken, date, region, service string) ([]byte, Account, error)
 }
@@ -80,9 +81,10 @@ type PolicyEvaluation struct {
 // the identity-derived keys are filled in by the implementation, which is
 // the only side that knows who the access key belongs to.
 //
-// Like SigningKeyProvider, it returns ErrNoSuchUser or ErrInvalidSessionToken
-// when the caller's credential no longer resolves, which can happen after
-// the request authenticated with a cached signing key.
+// Like SigningKeyProvider, it returns ErrNoSuchUser, ErrInvalidSessionToken
+// or ErrExpiredSessionToken when the caller's credential no longer resolves,
+// which can happen after the request authenticated with a cached signing
+// key, or once its session expired while the request was being handled.
 type PolicyEvaluator interface {
 	EvaluatePolicy(access, sessionToken string, actions []Action, resources []string, condition map[string][]string) (PolicyEvaluation, error)
 }

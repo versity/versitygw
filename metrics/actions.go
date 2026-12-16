@@ -47,6 +47,7 @@ var (
 	ActionGetObjectLockConfiguration                  = "s3_GetObjectLockConfiguration"
 	ActionGetObjectRetention                          = "s3_GetObjectRetention"
 	ActionGetObjectTagging                            = "s3_GetObjectTagging"
+	ActionGetPart                                     = "s3_GetPart"
 	ActionHeadBucket                                  = "s3_HeadBucket"
 	ActionHeadObject                                  = "s3_HeadObject"
 	ActionListAllMyBuckets                            = "s3_ListAllMyBuckets"
@@ -229,6 +230,10 @@ func init() {
 	}
 	ActionMap[ActionGetObjectTagging] = Action{
 		Name:    "GetObjectTagging",
+		Service: "s3",
+	}
+	ActionMap[ActionGetPart] = Action{
+		Name:    "GetPart",
 		Service: "s3",
 	}
 	ActionMap[ActionHeadBucket] = Action{

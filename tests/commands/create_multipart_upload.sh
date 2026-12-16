@@ -64,7 +64,7 @@ create_multipart_upload_s3api() {
 }
 
 create_multipart_upload_s3api_custom() {
-  if ! check_param_count_gt "at least bucket and key" 2 $#; then
+  if ! check_param_count_ge "at least bucket and key" 2 $#; then
     return 1
   fi
   local multipart_data

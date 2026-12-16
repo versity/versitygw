@@ -806,27 +806,6 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 			},
 		},
 		{
-			name: "non empty request body",
-			input: testInput{
-				locals: defaultLocals,
-				headers: map[string]string{
-					"X-Amz-Copy-Source": "bucket/object",
-				},
-				queries: map[string]string{
-					"partNumber": "2",
-				},
-				body: []byte("body"),
-			},
-			output: testOutput{
-				response: &Response{
-					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-					},
-				},
-				err: s3err.GetAPIError(s3err.ErrNonEmptyRequestBody),
-			},
-		},
-		{
 			name: "invalid part number",
 			input: testInput{
 				locals: defaultLocals,
@@ -1109,24 +1088,6 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 			},
 		},
 		{
-			name: "non empty request body",
-			input: testInput{
-				locals: defaultLocals,
-				headers: map[string]string{
-					"X-Amz-Copy-Source": "bucket/object",
-				},
-				body: []byte("body"),
-			},
-			output: testOutput{
-				response: &Response{
-					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-					},
-				},
-				err: s3err.GetAPIError(s3err.ErrNonEmptyRequestBody),
-			},
-		},
-		{
 			name: "invalid metadata header",
 			input: testInput{
 				locals: defaultLocals,
@@ -1180,6 +1141,115 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 					},
 				},
 				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgTaggingDirective, "invalid_tagging_directive"),
+			},
+		},
+		{
+			name: "range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket/object",
+					"Range":             "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, "bytes=0-3"),
+			},
+		},
+		{
+			name: "copy source range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, "bytes=0-3"),
+			},
+		},
+		{
+			name: "empty range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket/object",
+					"Range":             "",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, ""),
+			},
+		},
+		{
+			name: "empty copy source range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, ""),
+			},
+		},
+		{
+			name: "range and copy source range headers",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"Range":                   "bytes=0-3",
+					"X-Amz-Copy-Source-Range": "bytes=4-7",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, "bytes=4-7"),
+			},
+		},
+		{
+			name: "range header with an invalid copy source",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket",
+					"Range":             "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, "bytes=0-3"),
 			},
 		},
 		{
@@ -1812,5 +1882,72 @@ func TestS3ApiController_PutObject(t *testing.T) {
 					body:    tt.input.body,
 				})
 		})
+	}
+}
+
+func TestS3ApiController_PutObjectForwardsContentMD5(t *testing.T) {
+	const wantMD5 = "CY9rzUYh03PK3k6DJie09g=="
+	var gotMD5 *string
+
+	be := &BackendMock{
+		PutObjectFunc: func(ctx context.Context, input s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
+			gotMD5 = input.ContentMD5
+			return s3response.PutObjectOutput{ETag: "etag", VersionID: "version-id"}, nil
+		},
+		GetBucketPolicyFunc: func(ctx context.Context, bucket string) ([]byte, error) {
+			return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
+		},
+		GetObjectLockConfigurationFunc: func(ctx context.Context, bucket string) ([]byte, error) {
+			return nil, s3err.GetAPIError(s3err.ErrObjectLockConfigurationNotFound)
+		},
+		GetBucketVersioningFunc: func(ctx context.Context, bucket string) (s3response.GetBucketVersioningOutput, error) {
+			return s3response.GetBucketVersioningOutput{}, s3err.GetAPIError(s3err.ErrNotImplemented)
+		},
+	}
+
+	ctrl := S3ApiController{be: be}
+	testController(
+		t,
+		ctrl.PutObject,
+		&Response{
+			Headers: map[string]*string{
+				"ETag":                                            utils.GetStringPtr("etag"),
+				"x-amz-checksum-crc32":                            nil,
+				"x-amz-checksum-crc32c":                           nil,
+				"x-amz-checksum-crc64nvme":                        nil,
+				"x-amz-checksum-sha1":                             nil,
+				"x-amz-checksum-sha256":                           nil,
+				"x-amz-checksum-sha512":                           nil,
+				"x-amz-checksum-md5":                              nil,
+				"x-amz-checksum-xxhash64":                         nil,
+				"x-amz-checksum-xxhash3":                          nil,
+				"x-amz-checksum-xxhash128":                        nil,
+				"x-amz-checksum-type":                             nil,
+				"x-amz-version-id":                                utils.GetStringPtr("version-id"),
+				"x-amz-object-size":                               nil,
+				"x-amz-server-side-encryption-customer-algorithm": nil,
+				"x-amz-server-side-encryption-customer-key-MD5":   nil,
+			},
+			MetaOpts: &MetaOptions{
+				BucketOwner:   "root",
+				ObjectETag:    utils.GetStringPtr("etag"),
+				EventName:     s3event.EventObjectCreatedPut,
+				ContentLength: 4,
+				ObjectSize:    4,
+			},
+		},
+		nil,
+		ctxInputs{
+			locals: defaultLocals,
+			headers: map[string]string{
+				"Content-MD5":    wantMD5,
+				"Content-Length": "4",
+			},
+			body: []byte("body"),
+		},
+	)
+
+	if assert.NotNil(t, gotMD5) {
+		assert.Equal(t, wantMD5, *gotMD5)
 	}
 }

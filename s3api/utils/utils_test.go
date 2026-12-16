@@ -1278,7 +1278,7 @@ func TestParseTagging(t *testing.T) {
 	type args struct {
 		data        s3response.Tagging
 		overrideXML []byte
-		limit       TagLimit
+		kind        backend.TagSetKind
 	}
 	tests := []struct {
 		name    string
@@ -1297,7 +1297,7 @@ func TestParseTagging(t *testing.T) {
 						},
 					},
 				},
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want:    map[string]string{"key1": "value1", "key2": "value2"},
 			wantErr: nil,
@@ -1306,7 +1306,7 @@ func TestParseTagging(t *testing.T) {
 			name: "malformed XML",
 			args: args{
 				overrideXML: []byte("invalid xml"),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrMalformedXML),
@@ -1315,7 +1315,7 @@ func TestParseTagging(t *testing.T) {
 			name: "valid tags without namespace",
 			args: args{
 				overrideXML: []byte(`<?xml version="1.0"?><Tagging><TagSet><Tag><Key>key1</Key><Value>value1</Value></Tag><Tag><Key>key2</Key><Value>value2</Value></Tag></TagSet></Tagging>`),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    map[string]string{"key1": "value1", "key2": "value2"},
 			wantErr: nil,
@@ -1324,7 +1324,7 @@ func TestParseTagging(t *testing.T) {
 			name: "valid tags with namespace",
 			args: args{
 				overrideXML: []byte(`<?xml version="1.0"?><Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>key1</Key><Value>value1</Value></Tag><Tag><Key>key2</Key><Value>value2</Value></Tag></TagSet></Tagging>`),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    map[string]string{"key1": "value1", "key2": "value2"},
 			wantErr: nil,
@@ -1332,8 +1332,8 @@ func TestParseTagging(t *testing.T) {
 		{
 			name: "exceeds bucket tag limit",
 			args: args{
-				data:  getTagSet(51),
-				limit: TagLimitBucket,
+				data: getTagSet(51),
+				kind: backend.BucketTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrBucketTaggingLimited),
@@ -1341,8 +1341,8 @@ func TestParseTagging(t *testing.T) {
 		{
 			name: "exceeds object tag limit",
 			args: args{
-				data:  getTagSet(11),
-				limit: TagLimitObject,
+				data: getTagSet(11),
+				kind: backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrObjectTaggingLimited),
@@ -1353,7 +1353,7 @@ func TestParseTagging(t *testing.T) {
 				overrideXML: []byte(`<Tagging><TagSet>` +
 					strings.Repeat(`<Tag><Key>key</Key><Value>value</Value></Tag>`, 11) +
 					`</TagSet></Tagging>`),
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetInvalidTagErr(s3err.ErrDuplicateTagKey, "key", ""),
@@ -1366,7 +1366,7 @@ func TestParseTagging(t *testing.T) {
 						Tags: []s3response.Tag{{Key: "", Value: "value1"}},
 					},
 				},
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "", ""),
@@ -1375,7 +1375,7 @@ func TestParseTagging(t *testing.T) {
 			name: "missing tag key",
 			args: args{
 				overrideXML: []byte(`<Tagging><TagSet><Tag><Value>value</Value></Tag></TagSet></Tagging>`),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrMalformedXML),
@@ -1384,7 +1384,7 @@ func TestParseTagging(t *testing.T) {
 			name: "missing tag value",
 			args: args{
 				overrideXML: []byte(`<Tagging><TagSet><Tag><Key>key</Key></Tag></TagSet></Tagging>`),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrMalformedXML),
@@ -1393,7 +1393,7 @@ func TestParseTagging(t *testing.T) {
 			name: "missing tag key after an invalid tag",
 			args: args{
 				overrideXML: []byte(`<Tagging><TagSet><Tag><Key>key!</Key><Value>value</Value></Tag><Tag><Value>value</Value></Tag></TagSet></Tagging>`),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrMalformedXML),
@@ -1402,7 +1402,7 @@ func TestParseTagging(t *testing.T) {
 			name: "empty tag value",
 			args: args{
 				overrideXML: []byte(`<Tagging><TagSet><Tag><Key>key</Key><Value/></Tag></TagSet></Tagging>`),
-				limit:       TagLimitObject,
+				kind:        backend.ObjectTagSet,
 			},
 			want:    map[string]string{"key": ""},
 			wantErr: nil,
@@ -1418,7 +1418,7 @@ func TestParseTagging(t *testing.T) {
 						},
 					},
 				},
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want: map[string]string{
 				strings.Repeat("é", 128): strings.Repeat("中", 256),
@@ -1434,10 +1434,140 @@ func TestParseTagging(t *testing.T) {
 						Tags: []s3response.Tag{{Key: strings.Repeat("𝐀", 65), Value: "value"}},
 					},
 				},
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, strings.Repeat("𝐀", 65), ""),
+		},
+		{
+			name: "reserved aws: object tag key prefix",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "value"}},
+					},
+				},
+				kind: backend.ObjectTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", ""),
+		},
+		{
+			name: "object tag key prefix is case sensitive",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "AWS:x", Value: "value"}},
+					},
+				},
+				kind: backend.ObjectTagSet,
+			},
+			want:    map[string]string{"AWS:x": "value"},
+			wantErr: nil,
+		},
+		{
+			name: "aws without colon is a valid key",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws", Value: "value"}},
+					},
+				},
+				kind: backend.ObjectTagSet,
+			},
+			want:    map[string]string{"aws": "value"},
+			wantErr: nil,
+		},
+		{
+			name: "aws: is a valid value",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "key", Value: "aws:x"}},
+					},
+				},
+				kind: backend.ObjectTagSet,
+			},
+			want:    map[string]string{"key": "aws:x"},
+			wantErr: nil,
+		},
+		{
+			name: "reserved aws: bucket tag key prefix",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "value"}},
+					},
+				},
+				kind: backend.BucketTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketSystemTag, "aws:x", ""),
+		},
+		{
+			name: "bucket tag key prefix is case insensitive",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "Aws:x", Value: "value"}},
+					},
+				},
+				kind: backend.BucketTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, "Aws:x", ""),
+		},
+		{
+			name: "mixed-case bucket prefix precedes the later tags",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "AWS:x", Value: "value"}, {Key: "k!", Value: "value"}},
+					},
+				},
+				kind: backend.BucketTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, "AWS:x", ""),
+		},
+		{
+			name: "mixed-case bucket prefix precedes the duplicate check",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "AWS:x", Value: "value"}, {Key: "AWS:x", Value: "value"}},
+					},
+				},
+				kind: backend.BucketTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, "AWS:x", ""),
+		},
+		{
+			name: "mixed-case bucket prefix precedes the exact-case one",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "value"}, {Key: "AWS:y", Value: "value"}},
+					},
+				},
+				kind: backend.BucketTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrBucketTagKeyAWSPrefix, "AWS:y", ""),
+		},
+		{
+			name: "bucket tag value is checked before the prefix",
+			args: args{
+				data: s3response.Tagging{
+					TagSet: s3response.TagSet{
+						Tags: []s3response.Tag{{Key: "aws:x", Value: "v!"}},
+					},
+				},
+				kind: backend.BucketTagSet,
+			},
+			want:    nil,
+			wantErr: s3err.GetInvalidTagErr(s3err.ErrInvalidTagValue, "aws:x", "v!"),
 		},
 		{
 			name: "invalid long tag key",
@@ -1447,7 +1577,7 @@ func TestParseTagging(t *testing.T) {
 						Tags: []s3response.Tag{{Key: genRandStr(130), Value: "value1"}},
 					},
 				},
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrInvalidTagKey),
@@ -1460,7 +1590,7 @@ func TestParseTagging(t *testing.T) {
 						Tags: []s3response.Tag{{Key: "key", Value: genRandStr(257)}},
 					},
 				},
-				limit: TagLimitBucket,
+				kind: backend.BucketTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetAPIError(s3err.ErrInvalidTagValue),
@@ -1476,7 +1606,7 @@ func TestParseTagging(t *testing.T) {
 						},
 					},
 				},
-				limit: TagLimitObject,
+				kind: backend.ObjectTagSet,
 			},
 			want:    nil,
 			wantErr: s3err.GetInvalidTagErr(s3err.ErrDuplicateTagKey, "key", ""),
@@ -1495,7 +1625,7 @@ func TestParseTagging(t *testing.T) {
 					t.Fatalf("error marshalling input: %v", err)
 				}
 			}
-			got, err := ParseTagging(data, tt.args.limit)
+			got, err := ParseTagging(data, tt.args.kind)
 
 			if !errors.Is(err, tt.wantErr) {
 				t.Errorf("expected error %v, got %v", tt.wantErr, err)
@@ -1576,7 +1706,7 @@ func TestValidateCopySource(t *testing.T) {
 	tests := []struct {
 		name       string
 		copysource string
-		dotKeys    bool // the backend stores dot segment keys
+		verbatim   bool // the backend stores keys verbatim
 		err        error
 	}{
 		// invalid encoding
@@ -1608,6 +1738,15 @@ func TestValidateCopySource(t *testing.T) {
 		{"invalid object name 5", "bucket/.?versionId=smth", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, ".")},
 		{"invalid object name 6", "bucket/foo/../bar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "foo/../bar")},
 		{"invalid object name 7", "bucket/", true, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "")},
+		{"invalid object name 8", "bucket/safe%3FversionId%3D..%2f..%2fsecret.txt", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "safe?versionId=../../secret.txt")},
+		{"invalid object name 9", "bucket/foo//bar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "foo//bar")},
+		{"invalid object name 10", "bucket//foo", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "/foo")},
+		{"invalid object name 11", "bucket/foo%2F%2Fbar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, "foo//bar")},
+		// invalid query
+		{"empty versionId", "bucket/object?versionId=", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, "")},
+		{"invalid copy source URI 1", "bucket/object?foo=bar", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?foo=bar")},
+		{"invalid copy source URI 2", "bucket/object?versionId", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?versionId")},
+		{"invalid copy source URI 3", "bucket/obj?ect", false, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/obj?ect")},
 		// success
 		{"no error 1", "bucket/object", false, nil},
 		{"no error 2", "bucket/object/key", false, nil},
@@ -1616,12 +1755,17 @@ func TestValidateCopySource(t *testing.T) {
 		{"no error 5", "bucket/foo/bar/baz?versionId=01BX5ZZKBKACTAV9WEVGEMMVRZ", false, nil},
 		{"no error 6", "bucket/../foo", true, nil},
 		{"no error 7", "bucket/.?versionId=smth", true, nil},
+		{"no error 8", "bucket/object%3FversionId%3D", false, nil},
+		{"no error 9", "/bucket/object?versionId=null", false, nil},
+		{"no error 10", "bucket/foo//bar", true, nil},
+		{"no error 11", "bucket//foo", true, nil},
+		{"no error 12", "bucket/dir/", false, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var be backend.Backend = backend.New()
-			if tt.dotKeys {
-				be = dotSegmentBackend{}
+			if tt.verbatim {
+				be = verbatimKeyBackend{}
 			}
 			err := ValidateCopySource(tt.copysource, be)
 			assert.Equal(t, tt.err, err)
@@ -1989,6 +2133,71 @@ func TestParseEncodingType(t *testing.T) {
 			assert.Equal(t, tt.want, encodingType)
 		})
 	}
+}
+
+func TestValidateGetPartParams(t *testing.T) {
+	const part = "http://localhost/bucket/object?part&partNumber=1&uploadId=id"
+
+	t.Run("nothing unsupported", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("Range", "bytes=0-9")
+		headers.Set("X-Amz-Checksum-Mode", "ENABLED")
+		ctx := fiberCtxFromURL(t, http.MethodGet, part+"&response-foo=bar&max-parts=1", headers)
+		assert.NoError(t, ValidateGetPartParams(ctx))
+	})
+
+	for _, header := range []string{
+		"If-Match",
+		"If-Modified-Since",
+		"If-None-Match",
+		"If-Unmodified-Since",
+		"If-Range",
+		"X-Amz-Server-Side-Encryption",
+		"X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id",
+		"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled",
+		"X-Amz-Server-Side-Encryption-Context",
+		"X-Amz-Server-Side-Encryption-Customer-Algorithm",
+		"X-Amz-Server-Side-Encryption-Customer-Key",
+		"X-Amz-Server-Side-Encryption-Customer-Key-Md5",
+		"X-Amz-Copy-Source",
+	} {
+		// a header sent with an empty value is rejected too
+		for _, value := range []string{"value", ""} {
+			t.Run(header+": "+strconv.Quote(value), func(t *testing.T) {
+				headers := http.Header{}
+				headers.Set(header, value)
+				ctx := fiberCtxFromURL(t, http.MethodGet, part, headers)
+				// the error names the header in lower case
+				assert.Equal(t, s3err.GetUnsupportedHeaderErr(strings.ToLower(header), value), ValidateGetPartParams(ctx))
+			})
+		}
+	}
+
+	for _, param := range []struct {
+		name, query, value string
+	}{
+		{"versionId", "versionId=abc", "abc"},
+		{"versionId", "versionId=", ""},
+		{"versionId", "versionId", ""},
+		{"response-cache-control", "response-cache-control=no-cache", "no-cache"},
+		{"response-content-disposition", "response-content-disposition=attachment", "attachment"},
+		{"response-content-encoding", "response-content-encoding=gzip", "gzip"},
+		{"response-content-language", "response-content-language=en", "en"},
+		{"response-content-type", "response-content-type=text%2Fplain", "text/plain"},
+		{"response-expires", "response-expires=0", "0"},
+	} {
+		t.Run(param.query, func(t *testing.T) {
+			ctx := fiberCtxFromURL(t, http.MethodGet, part+"&"+param.query, http.Header{})
+			assert.Equal(t, s3err.GetUnsupportedQueryParamErr(param.name, param.value), ValidateGetPartParams(ctx))
+		})
+	}
+
+	t.Run("a header is reported before a query parameter", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("If-Match", "etag")
+		ctx := fiberCtxFromURL(t, http.MethodGet, part+"&versionId=abc", headers)
+		assert.Equal(t, s3err.GetUnsupportedHeaderErr("if-match", "etag"), ValidateGetPartParams(ctx))
+	})
 }
 
 func TestURLEncodeKeyName(t *testing.T) {

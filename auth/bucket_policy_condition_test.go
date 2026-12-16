@@ -49,6 +49,18 @@ func TestValidateBucketPolicyCondition(t *testing.T) {
 			actions: actionSet(GetObjectAction),
 		},
 		{
+			// AWS accepts and enforces it in a bucket policy, for revoking
+			// sessions issued before some moment.
+			name:    "aws:TokenIssueTime with any action",
+			raw:     `{"DateLessThan":{"aws:TokenIssueTime":"2026-12-07T08:42:42Z"}}`,
+			actions: actionSet(GetObjectAction, PutObjectAction, ListBucketAction),
+		},
+		{
+			name:    "aws:TokenIssueTime recognized case-insensitively",
+			raw:     `{"Null":{"AWS:TOKENISSUETIME":"true"}}`,
+			actions: actionSet(GetObjectAction),
+		},
+		{
 			// AWS: "AWS:SourceIp" (uppercase prefix) is accepted the same
 			// as "aws:SourceIp" - key names are case-insensitive.
 			name:    "condition key recognized case-insensitively",
@@ -200,6 +212,25 @@ func TestValidateBucketPolicyCondition(t *testing.T) {
 			raw:     `{"StringEquals":{"s3:ifmatch":"abc123"}}`,
 			actions: actionSet(PutObjectAction),
 			wantErr: policyErrInvalidConditionKey,
+		},
+		{
+			// Like the aws:* keys, they apply to bucket and object actions
+			// alike, so any explicit action list accepts them.
+			name:    "signature keys accepted with an explicit multi-action list",
+			raw:     `{"StringNotEquals":{"s3:authType":"REST-HEADER"},"NumericLessThan":{"s3:signatureAge":"600000"}}`,
+			actions: actionSet(GetObjectAction, PutObjectAction, ListBucketAction, PutBucketPolicyAction, BypassGovernanceRetentionAction),
+		},
+		{
+			name:    "signature keys recognized case-insensitively",
+			raw:     `{"StringEquals":{"S3:AUTHTYPE":"POST"},"NumericLessThan":{"s3:SignatureAge":"600000"}}`,
+			actions: actionSet(PutObjectAction),
+		},
+		{
+			// Condition values are only interpreted when evaluated, so
+			// neither key's value is checked here.
+			name:    "signature key values are not validated",
+			raw:     `{"StringEquals":{"s3:authType":"not-an-auth-type"},"NumericLessThan":{"s3:signatureAge":"not-a-number"}}`,
+			actions: actionSet(GetObjectAction),
 		},
 		{
 			name:    "aws:SourceIp with a valid CIDR",

@@ -110,6 +110,9 @@ var _ backend.Backend = &BackendMock{}
 //			GetObjectTaggingFunc: func(contextMoqParam context.Context, bucket string, object string, versionId string) (map[string]string, error) {
 //				panic("mock out the GetObjectTagging method")
 //			},
+//			GetPartFunc: func(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error) {
+//				panic("mock out the GetPart method")
+//			},
 //			HeadBucketFunc: func(contextMoqParam context.Context, headBucketInput *s3.HeadBucketInput) (*s3.HeadBucketOutput, error) {
 //				panic("mock out the HeadBucket method")
 //			},
@@ -188,8 +191,8 @@ var _ backend.Backend = &BackendMock{}
 //			ShutdownFunc: func()  {
 //				panic("mock out the Shutdown method")
 //			},
-//			StoresDotSegmentKeysFunc: func() bool {
-//				panic("mock out the StoresDotSegmentKeys method")
+//			StoresKeysVerbatimFunc: func() bool {
+//				panic("mock out the StoresKeysVerbatim method")
 //			},
 //			StringFunc: func() string {
 //				panic("mock out the String method")
@@ -297,6 +300,9 @@ type BackendMock struct {
 	// GetObjectTaggingFunc mocks the GetObjectTagging method.
 	GetObjectTaggingFunc func(contextMoqParam context.Context, bucket string, object string, versionId string) (map[string]string, error)
 
+	// GetPartFunc mocks the GetPart method.
+	GetPartFunc func(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error)
+
 	// HeadBucketFunc mocks the HeadBucket method.
 	HeadBucketFunc func(contextMoqParam context.Context, headBucketInput *s3.HeadBucketInput) (*s3.HeadBucketOutput, error)
 
@@ -375,8 +381,8 @@ type BackendMock struct {
 	// ShutdownFunc mocks the Shutdown method.
 	ShutdownFunc func()
 
-	// StoresDotSegmentKeysFunc mocks the StoresDotSegmentKeys method.
-	StoresDotSegmentKeysFunc func() bool
+	// StoresKeysVerbatimFunc mocks the StoresKeysVerbatim method.
+	StoresKeysVerbatimFunc func() bool
 
 	// StringFunc mocks the String method.
 	StringFunc func() string
@@ -615,6 +621,13 @@ type BackendMock struct {
 			// VersionId is the versionId argument value.
 			VersionId string
 		}
+		// GetPart holds details about calls to the GetPart method.
+		GetPart []struct {
+			// ContextMoqParam is the contextMoqParam argument value.
+			ContextMoqParam context.Context
+			// GetPartInput is the getPartInput argument value.
+			GetPartInput *s3.GetPartInput
+		}
 		// HeadBucket holds details about calls to the HeadBucket method.
 		HeadBucket []struct {
 			// ContextMoqParam is the contextMoqParam argument value.
@@ -825,8 +838,8 @@ type BackendMock struct {
 		// Shutdown holds details about calls to the Shutdown method.
 		Shutdown []struct {
 		}
-		// StoresDotSegmentKeys holds details about calls to the StoresDotSegmentKeys method.
-		StoresDotSegmentKeys []struct {
+		// StoresKeysVerbatim holds details about calls to the StoresKeysVerbatim method.
+		StoresKeysVerbatim []struct {
 		}
 		// String holds details about calls to the String method.
 		String []struct {
@@ -880,6 +893,7 @@ type BackendMock struct {
 	lockGetObjectLockConfiguration    sync.RWMutex
 	lockGetObjectRetention            sync.RWMutex
 	lockGetObjectTagging              sync.RWMutex
+	lockGetPart                       sync.RWMutex
 	lockHeadBucket                    sync.RWMutex
 	lockHeadObject                    sync.RWMutex
 	lockListBuckets                   sync.RWMutex
@@ -906,7 +920,7 @@ type BackendMock struct {
 	lockRestoreObject                 sync.RWMutex
 	lockSelectObjectContent           sync.RWMutex
 	lockShutdown                      sync.RWMutex
-	lockStoresDotSegmentKeys          sync.RWMutex
+	lockStoresKeysVerbatim            sync.RWMutex
 	lockString                        sync.RWMutex
 	lockUploadPart                    sync.RWMutex
 	lockUploadPartCopy                sync.RWMutex
@@ -1997,6 +2011,42 @@ func (mock *BackendMock) GetObjectTaggingCalls() []struct {
 	return calls
 }
 
+// GetPart calls GetPartFunc.
+func (mock *BackendMock) GetPart(contextMoqParam context.Context, getPartInput *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	if mock.GetPartFunc == nil {
+		panic("BackendMock.GetPartFunc: method is nil but Backend.GetPart was just called")
+	}
+	callInfo := struct {
+		ContextMoqParam context.Context
+		GetPartInput    *s3.GetPartInput
+	}{
+		ContextMoqParam: contextMoqParam,
+		GetPartInput:    getPartInput,
+	}
+	mock.lockGetPart.Lock()
+	mock.calls.GetPart = append(mock.calls.GetPart, callInfo)
+	mock.lockGetPart.Unlock()
+	return mock.GetPartFunc(contextMoqParam, getPartInput)
+}
+
+// GetPartCalls gets all the calls that were made to GetPart.
+// Check the length with:
+//
+//	len(mockedBackend.GetPartCalls())
+func (mock *BackendMock) GetPartCalls() []struct {
+	ContextMoqParam context.Context
+	GetPartInput    *s3.GetPartInput
+} {
+	var calls []struct {
+		ContextMoqParam context.Context
+		GetPartInput    *s3.GetPartInput
+	}
+	mock.lockGetPart.RLock()
+	calls = mock.calls.GetPart
+	mock.lockGetPart.RUnlock()
+	return calls
+}
+
 // HeadBucket calls HeadBucketFunc.
 func (mock *BackendMock) HeadBucket(contextMoqParam context.Context, headBucketInput *s3.HeadBucketInput) (*s3.HeadBucketOutput, error) {
 	if mock.HeadBucketFunc == nil {
@@ -2988,30 +3038,30 @@ func (mock *BackendMock) ShutdownCalls() []struct {
 	return calls
 }
 
-// StoresDotSegmentKeys calls StoresDotSegmentKeysFunc.
-func (mock *BackendMock) StoresDotSegmentKeys() bool {
-	if mock.StoresDotSegmentKeysFunc == nil {
-		panic("BackendMock.StoresDotSegmentKeysFunc: method is nil but Backend.StoresDotSegmentKeys was just called")
+// StoresKeysVerbatim calls StoresKeysVerbatimFunc.
+func (mock *BackendMock) StoresKeysVerbatim() bool {
+	if mock.StoresKeysVerbatimFunc == nil {
+		panic("BackendMock.StoresKeysVerbatimFunc: method is nil but Backend.StoresKeysVerbatim was just called")
 	}
 	callInfo := struct {
 	}{}
-	mock.lockStoresDotSegmentKeys.Lock()
-	mock.calls.StoresDotSegmentKeys = append(mock.calls.StoresDotSegmentKeys, callInfo)
-	mock.lockStoresDotSegmentKeys.Unlock()
-	return mock.StoresDotSegmentKeysFunc()
+	mock.lockStoresKeysVerbatim.Lock()
+	mock.calls.StoresKeysVerbatim = append(mock.calls.StoresKeysVerbatim, callInfo)
+	mock.lockStoresKeysVerbatim.Unlock()
+	return mock.StoresKeysVerbatimFunc()
 }
 
-// StoresDotSegmentKeysCalls gets all the calls that were made to StoresDotSegmentKeys.
+// StoresKeysVerbatimCalls gets all the calls that were made to StoresKeysVerbatim.
 // Check the length with:
 //
-//	len(mockedBackend.StoresDotSegmentKeysCalls())
-func (mock *BackendMock) StoresDotSegmentKeysCalls() []struct {
+//	len(mockedBackend.StoresKeysVerbatimCalls())
+func (mock *BackendMock) StoresKeysVerbatimCalls() []struct {
 } {
 	var calls []struct {
 	}
-	mock.lockStoresDotSegmentKeys.RLock()
-	calls = mock.calls.StoresDotSegmentKeys
-	mock.lockStoresDotSegmentKeys.RUnlock()
+	mock.lockStoresKeysVerbatim.RLock()
+	calls = mock.calls.StoresKeysVerbatim
+	mock.lockStoresKeysVerbatim.RUnlock()
 	return calls
 }
 

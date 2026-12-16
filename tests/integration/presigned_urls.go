@@ -15,6 +15,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -702,6 +703,47 @@ func PresignedAuth_expired_request(s *S3Conf) error {
 	})
 }
 
+// PresignedAuth_not_yet_valid_request covers a presigned URL dated ahead of
+// the server's clock. S3 accepts one dated up to 15 minutes ahead, the skew
+// it allows any signed request, and refuses one dated later as not yet
+// valid, reporting the URL's X-Amz-Date in Unix milliseconds. Real S3
+// responses show that format; s3err.NotYetValidPresignedURLError quotes
+// one.
+func PresignedAuth_not_yet_valid_request(s *S3Conf) error {
+	testName := "PresignedAuth_not_yet_valid_request"
+	return presignedAuthHandler(s, testName, func(_ *s3.PresignClient, bucket string) error {
+		listObjects := func(signed time.Time) (*http.Response, error) {
+			req, err := createPresignedReq(http.MethodGet, s.endpoint, bucket,
+				s.awsID, s.awsSecret, s.awsRegion, signed, nil)
+			if err != nil {
+				return nil, err
+			}
+			return s.httpClient.Do(req)
+		}
+
+		resp, err := listObjects(time.Now().Add(10 * time.Minute))
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("URL signed 10 minutes ahead: expected the response status code to be %v, instead got %v",
+				http.StatusOK, resp.StatusCode)
+		}
+
+		signed := time.Now().Add(time.Hour).Truncate(time.Second)
+		resp, err = listObjects(signed)
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, s3err.GetNotYetValidPresignedURLError(signed.UnixMilli(), "", "")); err != nil {
+			return fmt.Errorf("URL signed an hour ahead: %w", err)
+		}
+
+		return nil
+	})
+}
+
 func PresignedAuth_incorrect_secret_key(s *S3Conf) error {
 	testName := "PresignedAuth_incorrect_secret_key"
 	return presignedAuthHandler(s, testName, func(_ *s3.PresignClient, bucket string) error {
@@ -963,6 +1005,47 @@ func PresignedAuth_UploadPart(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+// PresignedAuth_PutObject_multipart_form_data_body stores the form a client
+// such as fetch(FormData) sends to a presigned URL as sent, with the
+// Content-Type the client gave it: only POST Object reads a form.
+func PresignedAuth_PutObject_multipart_form_data_body(s *S3Conf) error {
+	testName := "PresignedAuth_PutObject_multipart_form_data_body"
+	return presignedAuthHandler(s, testName, func(client *s3.PresignClient, bucket string) error {
+		obj := "my-obj"
+		body, contentType, err := multipartFormBody()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		v4req, err := client.PresignPutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &obj})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		req, err := http.NewRequest(v4req.Method, v4req.URL, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		// not signed, as a browser or fetch sends it
+		req.Header.Set("Content-Type", contentType)
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected the response status code to be %v, instead got %v",
+				http.StatusOK, resp.StatusCode)
+		}
+
+		return checkObjectDataAndContentType(s.GetClient(), bucket, obj, body, contentType)
 	})
 }
 
@@ -1276,7 +1359,8 @@ func PresignedAuth_absolute_form_another_host(s *S3Conf) error {
 
 // S3 takes the whole authority of an absolute-form request-target as its
 // host, a userinfo prefix included, so it can't hide the signed host in front
-// of another bucket's one.
+// of another bucket's one. It takes the bucket name out of that host like out
+// of a virtual-hosted-style one, before its domain, and that name isn't valid.
 func PresignedAuth_absolute_form_userinfo_host(s *S3Conf) error {
 	testName := "PresignedAuth_absolute_form_userinfo_host"
 	return requestTargetHandler(s, testName, func(bucket, otherBucket, obj string) error {
@@ -1292,18 +1376,35 @@ func PresignedAuth_absolute_form_userinfo_host(s *S3Conf) error {
 			return err
 		}
 
-		if s.hostStyle {
-			// the host has the virtual domain after a bucket name that
-			// isn't valid
-			return checkHTTPResponseApiErr(resp, s3err.GetBucketErr(s3err.ErrInvalidBucketName, strings.ToLower(u.Host+"@"+otherBucket)))
-		}
-
-		return checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrSignatureDoesNotMatch))
+		return checkHTTPResponseApiErr(resp, s3err.GetBucketErr(s3err.ErrInvalidBucketName, strings.ToLower(u.Host+"@"+otherBucket)))
 	})
 }
 
-// S3 takes an absolute-form request-target with an empty host
-// ("http:///path") as having none, and the Host header names the host.
+// S3 takes a userinfo in the Host header as part of the host too, and the
+// whole host as the bucket name when it isn't under S3's domain, a name that
+// isn't valid.
+func PresignedAuth_userinfo_host_header(s *S3Conf) error {
+	testName := "PresignedAuth_userinfo_host_header"
+	return requestTargetHandler(s, testName, func(bucket, _, obj string) error {
+		u, err := presignPathStyleGetObject(s, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		host := "user@" + u.Host
+		resp, err := sendRawRequest(s, http.MethodGet, u.RequestURI(), host, nil)
+		if err != nil {
+			return err
+		}
+
+		return checkHTTPResponseApiErr(resp, s3err.GetBucketErr(s3err.ErrInvalidBucketName, strings.ToLower(host)))
+	})
+}
+
+// The gateway's http server rejects an absolute-form request-target with an
+// empty host ("http:///path") before any handler runs. S3 serves it with the
+// Host header's host, except a presigned "https:///path" one, whose
+// signature it checks with an empty host.
 func PresignedAuth_absolute_form_empty_host(s *S3Conf) error {
 	testName := "PresignedAuth_absolute_form_empty_host"
 	return requestTargetHandler(s, testName, func(bucket, _, obj string) error {
@@ -1318,7 +1419,7 @@ func PresignedAuth_absolute_form_empty_host(s *S3Conf) error {
 			return err
 		}
 
-		return checkObjectResponse(resp, bucket+"/"+obj)
+		return checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrInvalidURI))
 	})
 }
 
@@ -1341,11 +1442,11 @@ func PresignedAuth_absolute_form_non_http_scheme(s *S3Conf) error {
 }
 
 // An origin-form request-target starting with "//" and another bucket's host
-// can't point a presigned url at that bucket, though the gateway's http
-// server takes a host out of such a target when it has a "://" anywhere,
-// like in its fragment. The request goes to the Host header's host, with the
-// path left after that bucket's host. S3 itself keeps the whole target as
-// the path, and rejects the signature.
+// can't point a presigned url at that bucket. As on S3, the whole target is
+// the path, and the extra leading slash of a path-style path is dropped, so
+// the host is the bucket: the signature, checked for the path as it came,
+// doesn't match, and a host with a port isn't a valid bucket name, which is
+// checked first.
 func PresignedAuth_origin_form_another_bucket_host(s *S3Conf) error {
 	testName := "PresignedAuth_origin_form_another_bucket_host"
 	return requestTargetHandler(s, testName, func(bucket, otherBucket, obj string) error {
@@ -1354,12 +1455,32 @@ func PresignedAuth_origin_form_another_bucket_host(s *S3Conf) error {
 			return err
 		}
 
-		target := "//" + otherBucket + "." + u.Host + u.RequestURI() + "#://"
-		resp, err := sendRawRequest(s, http.MethodGet, target, u.Host, nil)
-		if err != nil {
-			return err
+		type check struct {
+			target string
+			err    s3err.S3Error
+		}
+		checks := []check{
+			{"//" + otherBucket + "." + u.Hostname() + u.RequestURI(), s3err.GetAPIError(s3err.ErrSignatureDoesNotMatch)},
+			// S3 takes a raw '#' as part of the path, but the gateway's
+			// http server rejects it in a request-target
+			{"//" + otherBucket + "." + u.Host + u.RequestURI() + "#://", s3err.GetAPIError(s3err.ErrCannotParseHTTPRequest)},
+		}
+		if u.Port() != "" {
+			// a bucket name has no port, which is checked before the
+			// signature
+			checks = append(checks, check{"//" + otherBucket + "." + u.Host + u.RequestURI(), s3err.GetBucketErr(s3err.ErrInvalidBucketName, otherBucket+"."+u.Host)})
 		}
 
-		return checkObjectResponse(resp, bucket+"/"+obj)
+		for _, c := range checks {
+			resp, err := sendRawRequest(s, http.MethodGet, c.target, u.Host, nil)
+			if err != nil {
+				return err
+			}
+			if err := checkHTTPResponseApiErr(resp, c.err); err != nil {
+				return fmt.Errorf("%s: %w", c.target, err)
+			}
+		}
+
+		return nil
 	})
 }

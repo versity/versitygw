@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/versity/versitygw/auth"
-	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -41,16 +40,17 @@ type tmpfile struct {
 	bucket  string
 	objname string
 	// Retained for compatibility with shared tmpfile methods in otmpfile_common.
-	isOTmp      bool
-	procFDName  string
-	useODirect  bool
-	size        int64
-	newDirPerm  fs.FileMode
-	newFilePerm fs.FileMode
-	fsync       bool
-	uid         int
-	gid         int
-	doChown     bool
+	isOTmp        bool
+	procFDName    string
+	useODirect    bool
+	size          int64
+	newDirPerm    fs.FileMode
+	newFilePerm   fs.FileMode
+	fsync         bool
+	uid           int
+	gid           int
+	doChown       bool
+	noRecreateDir bool
 	// modTime is the modification time the file is published with,
 	// the time it was last written if zero
 	modTime time.Time
@@ -140,13 +140,13 @@ func (tmp *tmpfile) link() error {
 		return fmt.Errorf("set tmpfile modification time: %w", err)
 	}
 
-	var syncd *os.File
+	var syncd syncDirs
 	err = tmp.publishInDir(filepath.Dir(objPath), func() error {
 		d, err := tmp.openDirForSync(filepath.Dir(objPath))
 		if err != nil {
 			return fmt.Errorf("open parent dir: %w", err)
 		}
-		err = backend.MoveFile(tempname, objPath, tmp.newFilePerm)
+		err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
 		if err != nil {
 			if d != nil {
 				d.Close()

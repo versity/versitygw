@@ -492,6 +492,63 @@ func IAMAssumeRoleWithWebIdentity_session_policy_invalid(s *S3Conf) error {
 	})
 }
 
+// IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid verifies
+// the errors for a MinimumSessionTokenSize that is not a 32-bit integer or
+// is outside 0 to 4096, and where they fall among the other checks: a value
+// that does not parse beats every constraint, while the range is checked
+// after the other parameters' and before the session policy's grammar and
+// the web identity token are.
+func IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid(s *S3Conf) error {
+	testName := "IAMAssumeRoleWithWebIdentity_minimum_session_token_size_invalid"
+	return iamActionHandler(s, testName, func(_ *iam.Client) error {
+		for _, tc := range []struct {
+			name    string
+			params  url.Values
+			wantErr iamerr.Error
+		}{
+			{"above the maximum", url.Values{"MinimumSessionTokenSize": {"4097"}}, iamerr.MinimumSessionTokenSizeTooHigh(4097)},
+			{"below zero", url.Values{"MinimumSessionTokenSize": {"-1"}}, iamerr.MinimumSessionTokenSizeTooLow(-1)},
+			{"quoted as parsed", url.Values{"MinimumSessionTokenSize": {"+05000"}}, iamerr.MinimumSessionTokenSizeTooHigh(5000)},
+			{"not a number", url.Values{"MinimumSessionTokenSize": {"abc"}}, iamerr.MalformedInput()},
+			{"empty", url.Values{"MinimumSessionTokenSize": {""}}, iamerr.MalformedInputMissingDecimal()},
+			{"malformed, with a session name too short",
+				url.Values{"MinimumSessionTokenSize": {"abc"}, "RoleSessionName": {"a"}}, iamerr.MalformedInput()},
+			{"out of range, with a duration too short",
+				url.Values{"MinimumSessionTokenSize": {"5000"}, "DurationSeconds": {"100"}}, iamerr.DurationSecondsTooLow("100")},
+			{"out of range, with a malformed session policy",
+				url.Values{"MinimumSessionTokenSize": {"5000"}, "Policy": {"not json"}}, iamerr.MinimumSessionTokenSizeTooHigh(5000)},
+			{"out of range, with a token that is not a JWT",
+				url.Values{"MinimumSessionTokenSize": {"5000"}, "WebIdentityToken": {"not-a-real-jwt-token"}}, iamerr.MinimumSessionTokenSizeTooHigh(5000)},
+		} {
+			params := tc.params
+			params.Set("Action", "AssumeRoleWithWebIdentity")
+			params.Set("Version", "2011-06-15")
+			params.Set("RoleArn", "arn:aws:iam::000000000000:role/does-not-exist")
+			if !params.Has("RoleSessionName") {
+				params.Set("RoleSessionName", "session1")
+			}
+			if !params.Has("WebIdentityToken") {
+				params.Set("WebIdentityToken", validWebIdentityToken)
+			}
+			// The request needs no signature, and the one it carries is
+			// never checked.
+			req, err := createSignedReq(http.MethodPost, s.endpoint, "", s.awsID, s.awsSecret, "sts", iamAuthRegion, "",
+				[]byte(params.Encode()), time.Now().UTC(), map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			if err := checkSTSApiErr(resp, tc.wantErr); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
+	})
+}
+
 func IAMAssumeRoleWithWebIdentity_oaud_condition_matches(s *S3Conf) error {
 	testName := "IAMAssumeRoleWithWebIdentity_oaud_condition_matches"
 	return iamActionHandler(s, testName, func(client *iam.Client) error {

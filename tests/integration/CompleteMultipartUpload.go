@@ -1608,6 +1608,17 @@ func CompleteMultipartUpload_mpu_object_size(s *S3Conf) error {
 			return err
 		}
 
+		// A zero MpuObjectSize is client-sent and must not match a non-empty upload
+		zeroMpuSize := int64(0)
+		input.MpuObjectSize = &zeroMpuSize
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CompleteMultipartUpload(ctx, input)
+		cancel()
+		if err := checkApiErr(err, s3err.GetIncorrectMpObjectSizeErr(mpuSize, zeroMpuSize)); err != nil {
+			return err
+		}
+
 		// Correct value for MpuObjectSize
 		input.MpuObjectSize = &mpuSize
 		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
@@ -2804,5 +2815,17 @@ func CompleteMultipartUpload_racey_data_integrity(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+func CompleteMultipartUpload_body_size_limit(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_body_size_limit"
+	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {
+		return checkRequestBodyLimit(s, bucket, requestBodyLimit{
+			method: http.MethodPost,
+			object: true,
+			query:  "uploadId=my-upload",
+			limit:  2621440,
+		})
 	})
 }

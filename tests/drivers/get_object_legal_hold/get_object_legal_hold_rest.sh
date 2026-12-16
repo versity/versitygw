@@ -30,7 +30,7 @@ check_legal_hold_without_lock_enabled() {
 }
 
 check_remove_legal_hold_versions() {
-  if ! check_param_count_gt "bucket, key, version ID" 3 $#; then
+  if ! check_param_count_ge "bucket, key, version ID" 3 $#; then
     return 1
   fi
   local bucket="$1" key="$2" version_id="$3"

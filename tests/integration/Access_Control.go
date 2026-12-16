@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -405,7 +406,7 @@ func AccessControl_user_PutBucketAcl_with_policy_access(s *S3Conf) error {
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionRead,
@@ -516,6 +517,236 @@ func AccessControl_UploadPartCopy_malformed_upload_id_without_source_access(s *S
 
 		return teardown(s, srcBucket)
 	})
+}
+
+// A "?versionId=" query in a copy source names a version of the key before
+// it, and is authorized as that key's s3:GetObjectVersion: a key the bucket
+// policy denies can't be copied by appending an empty, "null" or any other
+// versionId to it, and a grant of s3:GetObject doesn't cover a copy of a
+// version.
+func AccessControl_copy_source_version_id_explicit_deny(s *S3Conf) error {
+	testName := "AccessControl_copy_source_version_id_explicit_deny"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcBucket := getBucketName()
+		if err := setup(s, srcBucket); err != nil {
+			return err
+		}
+		secretObj, publicObj := "secret.txt", "public.txt"
+		if _, err := putObjects(s3client, []string{secretObj, publicObj}, srcBucket); err != nil {
+			return err
+		}
+
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		if err := changeBucketsOwner(s, []string{bucket}, testuser.access); err != nil {
+			return err
+		}
+
+		policy := fmt.Sprintf(`{
+			"Statement": [
+				{
+					"Effect": "Allow",
+					"Principal": "%s",
+					"Action": "s3:GetObject",
+					"Resource": "arn:aws:s3:::%s/*"
+				},
+				{
+					"Effect": "Deny",
+					"Principal": "%s",
+					"Action": ["s3:GetObject", "s3:GetObjectVersion"],
+					"Resource": "arn:aws:s3:::%s/%s"
+				}
+			]
+		}`, testuser.access, srcBucket, testuser.access, srcBucket, secretObj)
+		if err := putBucketPolicy(s3client, srcBucket, policy); err != nil {
+			return err
+		}
+
+		userClient := s.getUserClient(testuser)
+		dstObj := "dst-obj"
+		mp, err := createMp(userClient, bucket, dstObj)
+		if err != nil {
+			return err
+		}
+
+		secretArn := fmt.Sprintf("arn:aws:s3:::%s/%s", srcBucket, secretObj)
+		for _, test := range []struct {
+			copySource  string
+			expectedErr s3err.S3Error
+		}{
+			{secretObj, s3err.GetExplicitDenyAccessErr(testuser.access, "s3:GetObject", secretArn, "a resource-based policy")},
+			{secretObj + "?versionId=", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, "")},
+			{secretObj + "?versionId=null", s3err.GetExplicitDenyAccessErr(testuser.access, "s3:GetObjectVersion", secretArn, "a resource-based policy")},
+			{secretObj + "?versionId=01BX5ZZKBKACTAV9WEVGEMMVRZ", s3err.GetExplicitDenyAccessErr(testuser.access, "s3:GetObjectVersion", secretArn, "a resource-based policy")},
+			{publicObj + "?versionId=null", s3err.GetAPIError(s3err.ErrAccessDenied)},
+			{publicObj, nil},
+		} {
+			copySource := fmt.Sprintf("%s/%s", srcBucket, test.copySource)
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := userClient.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:     &bucket,
+				Key:        &dstObj,
+				CopySource: &copySource,
+			})
+			cancel()
+			if test.expectedErr == nil && err != nil {
+				return fmt.Errorf("CopyObject from %q: %w", copySource, err)
+			}
+			if test.expectedErr != nil {
+				if err := checkApiErr(err, test.expectedErr); err != nil {
+					return fmt.Errorf("CopyObject from %q: %w", copySource, err)
+				}
+			}
+
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = userClient.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        &dstObj,
+				UploadId:   mp.UploadId,
+				PartNumber: getPtr(int32(1)),
+				CopySource: &copySource,
+			})
+			cancel()
+			if test.expectedErr == nil && err != nil {
+				return fmt.Errorf("UploadPartCopy from %q: %w", copySource, err)
+			}
+			if test.expectedErr != nil {
+				if err := checkApiErr(err, test.expectedErr); err != nil {
+					return fmt.Errorf("UploadPartCopy from %q: %w", copySource, err)
+				}
+			}
+		}
+
+		return teardown(s, srcBucket)
+	})
+}
+
+// A copy of a specific source version is authorized as s3:GetObjectVersion
+// alone: s3:GetObject doesn't grant it, and s3:GetObjectVersion doesn't
+// grant a copy of the current object.
+func AccessControl_copy_source_version_needs_get_object_version(s *S3Conf) error {
+	testName := "AccessControl_copy_source_version_needs_get_object_version"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		dstBucket := getBucketName()
+		if err := setup(s, dstBucket); err != nil {
+			return err
+		}
+
+		obj, dstObj := "doc.txt", "dst-obj"
+		v1, err := putObjectWithData(100, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+		_, err = putObjectWithData(200, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		if err := changeBucketsOwner(s, []string{dstBucket}, testuser.access); err != nil {
+			return err
+		}
+
+		userClient := s.getUserClient(testuser)
+		mp, err := createMp(userClient, dstBucket, dstObj)
+		if err != nil {
+			return err
+		}
+
+		currentSource := fmt.Sprintf("%s/%s", bucket, obj)
+		versionSource := fmt.Sprintf("%s/%s?versionId=%s", bucket, obj, getString(v1.res.VersionId))
+
+		for _, test := range []struct {
+			action  string
+			denied  string
+			allowed string
+		}{
+			{"s3:GetObject", versionSource, currentSource},
+			{"s3:GetObjectVersion", currentSource, versionSource},
+		} {
+			policy := genPolicyDoc("Allow", fmt.Sprintf(`"%s"`, testuser.access),
+				fmt.Sprintf(`"%s"`, test.action), fmt.Sprintf(`"arn:aws:s3:::%s/*"`, bucket))
+			if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+				return err
+			}
+
+			for _, tc := range []struct {
+				copySource  string
+				expectedErr s3err.S3Error
+			}{
+				{test.denied, s3err.GetAPIError(s3err.ErrAccessDenied)},
+				{test.allowed, nil},
+			} {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := userClient.CopyObject(ctx, &s3.CopyObjectInput{
+					Bucket:     &dstBucket,
+					Key:        &dstObj,
+					CopySource: &tc.copySource,
+				})
+				cancel()
+				if tc.expectedErr == nil && err != nil {
+					return fmt.Errorf("%s: CopyObject from %q: %w", test.action, tc.copySource, err)
+				}
+				if tc.expectedErr != nil {
+					if err := checkApiErr(err, tc.expectedErr); err != nil {
+						return fmt.Errorf("%s: CopyObject from %q: %w", test.action, tc.copySource, err)
+					}
+				}
+
+				ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+				_, err = userClient.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+					Bucket:     &dstBucket,
+					Key:        &dstObj,
+					UploadId:   mp.UploadId,
+					PartNumber: getPtr(int32(1)),
+					CopySource: &tc.copySource,
+				})
+				cancel()
+				if tc.expectedErr == nil && err != nil {
+					return fmt.Errorf("%s: UploadPartCopy from %q: %w", test.action, tc.copySource, err)
+				}
+				if tc.expectedErr != nil {
+					if err := checkApiErr(err, tc.expectedErr); err != nil {
+						return fmt.Errorf("%s: UploadPartCopy from %q: %w", test.action, tc.copySource, err)
+					}
+				}
+			}
+		}
+
+		// The last copy allowed is the one of the noncurrent version.
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: &dstBucket,
+			Key:    &dstObj,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		defer out.Body.Close()
+
+		body, err := io.ReadAll(out.Body)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(body, v1.data) {
+			return fmt.Errorf("expected the copy of version %s, instead got other data", getString(v1.res.VersionId))
+		}
+
+		return teardown(s, dstBucket)
+	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
 
 func AccessControl_multipart_malformed_upload_id_without_access(s *S3Conf) error {
@@ -1333,6 +1564,100 @@ func AccessControl_GetObjectAttributes_policy(s *S3Conf) error {
 		}
 
 		return getObjectAttributes()
+	})
+}
+
+func AccessControl_GetObjectAttributes_missing_object(s *S3Conf) error {
+	testName := "AccessControl_GetObjectAttributes_missing_object"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj, existingObj := "my-obj", "existing-obj"
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+
+		if _, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &existingObj,
+		}, s3client); err != nil {
+			return err
+		}
+
+		resource := fmt.Sprintf(`["arn:aws:s3:::%s","arn:aws:s3:::%s/*"]`, bucket, bucket)
+		userClient := s.getUserClient(testuser)
+
+		getObjectAttributes := func(key string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := userClient.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{
+				Bucket:           &bucket,
+				Key:              &key,
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag},
+			})
+			cancel()
+			return err
+		}
+
+		// Without s3:ListBucket a missing object is AccessDenied
+		policy := genPolicyDoc("Allow", fmt.Sprintf(`"%s"`, testuser.access), `"s3:GetObjectAttributes"`, resource)
+		if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+			return err
+		}
+
+		if err := checkApiErr(getObjectAttributes(obj), s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return err
+		}
+
+		policy = genPolicyDoc("Allow", fmt.Sprintf(`"%s"`, testuser.access), `["s3:GetObjectAttributes","s3:GetObject"]`, resource)
+		if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+			return err
+		}
+
+		if err := checkApiErr(getObjectAttributes(obj), s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return err
+		}
+
+		// With s3:ListBucket it is NoSuchKey, even without s3:GetObject
+		policy = genPolicyDoc("Allow", fmt.Sprintf(`"%s"`, testuser.access), `["s3:GetObjectAttributes","s3:ListBucket"]`, resource)
+		if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+			return err
+		}
+
+		if err := checkApiErr(getObjectAttributes(obj), s3err.GetAPIError(s3err.ErrNoSuchKey)); err != nil {
+			return err
+		}
+
+		// s3:ListBucket doesn't stand in for s3:GetObject on an existing object
+		if err := checkApiErr(getObjectAttributes(existingObj), s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return err
+		}
+
+		// An explicit Deny on s3:ListBucket hides a missing object again
+		policy = fmt.Sprintf(`{
+			"Statement": [
+				{
+					"Effect": "Allow",
+					"Principal": "%s",
+					"Action": ["s3:GetObjectAttributes", "s3:GetObject", "s3:ListBucket"],
+					"Resource": %s
+				},
+				{
+					"Effect": "Deny",
+					"Principal": "%s",
+					"Action": "s3:ListBucket",
+					"Resource": "arn:aws:s3:::%s"
+				}
+			]
+		}`, testuser.access, resource, testuser.access, bucket)
+		if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+			return err
+		}
+
+		if err := checkApiErr(getObjectAttributes(obj), s3err.GetExplicitDenyAccessErr(testuser.access, "s3:ListBucket",
+			fmt.Sprintf("arn:aws:s3:::%s", bucket), "a resource-based policy")); err != nil {
+			return err
+		}
+
+		return getObjectAttributes(existingObj)
 	})
 }
 
@@ -2292,6 +2617,330 @@ func AccessControl_bucket_policy_condition_if_match_versioned_delete(s *S3Conf) 
 		cancel()
 		if err != nil {
 			return fmt.Errorf("an unversioned delete carrying If-Match must be allowed: %w", err)
+		}
+		return nil
+	})
+}
+
+// AccessControl_bucket_policy_condition_s3_authType_deny covers a Deny on
+// every request a user doesn't sign in its Authorization header, the policy
+// that refuses presigned URLs and browser POST uploads while normal signed
+// requests keep working: s3:authType is REST-HEADER for a header-signed
+// request, so the Deny skips it, and REST-QUERY-STRING or POST for the
+// other two, which it refuses.
+func AccessControl_bucket_policy_condition_s3_authType_deny(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_condition_s3_authType_deny"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+
+		obj := "my-obj"
+		if _, err := putObjects(s3client, []string{obj}, bucket); err != nil {
+			return err
+		}
+
+		if err := putBucketPolicyDoc(s, bucket,
+			bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    []string{"s3:GetObject", "s3:PutObject"},
+				Resource:  objectsArn(bucket),
+			},
+			bucketStatement{
+				Effect:    "Deny",
+				Principal: testuser.access,
+				Action:    "s3:*",
+				Resource:  []string{bucketArn(bucket), objectsArn(bucket)},
+				Condition: json.RawMessage(`{"StringNotEquals":{"s3:authType":"REST-HEADER"}}`),
+			},
+		); err != nil {
+			return err
+		}
+
+		userClient := s.getUserClient(testuser)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := userClient.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &obj})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("header-signed GetObject: expected success, got %w", err)
+		}
+		out.Body.Close()
+
+		if _, err := putObjects(userClient, []string{"header-obj"}, bucket); err != nil {
+			return fmt.Errorf("header-signed PutObject: expected success, got %w", err)
+		}
+
+		req, err := createPresignedReq(http.MethodGet, s.endpoint, fmt.Sprintf("%s/%s", bucket, obj),
+			testuser.access, testuser.secret, s.awsRegion, time.Now(), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, wantExplicitResourceDeny(testuser.access, "s3:GetObject", objectArn(bucket, obj))); err != nil {
+			return fmt.Errorf("presigned GetObject: %w", err)
+		}
+
+		resp, err = sendPostObject(PostRequestConfig{
+			bucket:      bucket,
+			key:         "post-obj",
+			access:      testuser.access,
+			secret:      testuser.secret,
+			s3Conf:      s,
+			fileContent: []byte("data"),
+		})
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, wantExplicitResourceDeny(testuser.access, "s3:PutObject", objectArn(bucket, "post-obj"))); err != nil {
+			return fmt.Errorf("POST upload: %w", err)
+		}
+		return nil
+	})
+}
+
+// AccessControl_bucket_policy_condition_s3_authType_values covers the
+// value s3:authType takes for each way of signing a request, each Allow
+// granting only the requests signed that one way: REST-QUERY-STRING for a
+// presigned URL, POST for a browser POST upload and REST-HEADER for a
+// request signed in its Authorization header. The values are
+// case-sensitive, so "rest-header" names none of them.
+func AccessControl_bucket_policy_condition_s3_authType_values(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_condition_s3_authType_values"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+
+		obj, data := "my-obj", "data"
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+			Body:   strings.NewReader(data),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if err := putBucketPolicyDoc(s, bucket,
+			bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    "s3:GetObject",
+				Resource:  objectsArn(bucket),
+				Condition: json.RawMessage(`{"StringEquals":{"s3:authType":"REST-QUERY-STRING"}}`),
+			},
+			bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    "s3:PutObject",
+				Resource:  objectsArn(bucket),
+				Condition: json.RawMessage(`{"StringEquals":{"s3:authType":"POST"}}`),
+			},
+			bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    "s3:ListBucket",
+				Resource:  bucketArn(bucket),
+				Condition: json.RawMessage(`{"StringEquals":{"s3:authType":"REST-HEADER"}}`),
+			},
+			bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    "s3:GetBucketTagging",
+				Resource:  bucketArn(bucket),
+				Condition: json.RawMessage(`{"StringEquals":{"s3:authType":"rest-header"}}`),
+			},
+		); err != nil {
+			return err
+		}
+
+		req, err := createPresignedReq(http.MethodGet, s.endpoint, fmt.Sprintf("%s/%s", bucket, obj),
+			testuser.access, testuser.secret, s.awsRegion, time.Now(), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		if err := checkObjectResponse(resp, data); err != nil {
+			return fmt.Errorf("presigned GetObject: %w", err)
+		}
+
+		resp, err = sendPostObject(PostRequestConfig{
+			bucket:      bucket,
+			key:         "post-obj",
+			access:      testuser.access,
+			secret:      testuser.secret,
+			s3Conf:      s,
+			fileContent: []byte(data),
+		})
+		if err != nil {
+			return err
+		}
+		if err := checkPostObjectSuccess(resp); err != nil {
+			return fmt.Errorf("POST upload: %w", err)
+		}
+
+		userClient := s.getUserClient(testuser)
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = userClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("header-signed ListObjectsV2: expected success, got %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = userClient.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &obj})
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return fmt.Errorf("header-signed GetObject: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = userClient.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: getPtr("header-obj")})
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return fmt.Errorf("header-signed PutObject: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = userClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: &bucket})
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+			return fmt.Errorf("header-signed GetBucketTagging under a lowercase value: %w", err)
+		}
+		return nil
+	})
+}
+
+// AccessControl_bucket_policy_condition_s3_signatureAge covers a Deny on
+// signatures older than a minute, the limit on how long a presigned URL or
+// a POST form stays usable. s3:signatureAge is the time since the
+// signature's X-Amz-Date in milliseconds, so the same presigned GET and
+// POST upload are allowed when just signed and refused when signed two
+// minutes earlier. One dated ahead of the clock has a negative age, which
+// the Deny allows too. A POST form, unlike a presigned URL, may be dated
+// more than 15 minutes ahead, as S3 accepts. A request signed in its
+// Authorization header has no signature age at all, so the Deny never
+// applies to it.
+func AccessControl_bucket_policy_condition_s3_signatureAge(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_condition_s3_signatureAge"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+
+		obj, data := "my-obj", "data"
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+			Body:   strings.NewReader(data),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if err := putBucketPolicyDoc(s, bucket,
+			bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    []string{"s3:GetObject", "s3:PutObject"},
+				Resource:  objectsArn(bucket),
+			},
+			bucketStatement{
+				Effect:    "Deny",
+				Principal: testuser.access,
+				Action:    []string{"s3:GetObject", "s3:PutObject"},
+				Resource:  objectsArn(bucket),
+				Condition: json.RawMessage(`{"NumericGreaterThan":{"s3:signatureAge":"60000"}}`),
+			},
+		); err != nil {
+			return err
+		}
+
+		if _, err := putObjects(s.getUserClient(testuser), []string{"header-obj"}, bucket); err != nil {
+			return fmt.Errorf("header-signed PutObject: expected success, got %w", err)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			signed time.Time
+			denied bool
+		}{
+			{"just signed", time.Now(), false},
+			// a signature dated ahead of the clock has a negative age
+			{"signed 5 minutes ahead", time.Now().Add(5 * time.Minute), false},
+			{"signed 2 minutes ago", time.Now().Add(-2 * time.Minute), true},
+		} {
+			req, err := createPresignedReq(http.MethodGet, s.endpoint, fmt.Sprintf("%s/%s", bucket, obj),
+				testuser.access, testuser.secret, s.awsRegion, tc.signed, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return err
+			}
+			if tc.denied {
+				err = checkHTTPResponseApiErr(resp, wantExplicitResourceDeny(testuser.access, "s3:GetObject", objectArn(bucket, obj)))
+			} else {
+				err = checkObjectResponse(resp, data)
+			}
+			if err != nil {
+				return fmt.Errorf("presigned GetObject %s: %w", tc.name, err)
+			}
+
+			resp, err = sendPostObject(PostRequestConfig{
+				bucket:      bucket,
+				key:         "post-obj",
+				access:      testuser.access,
+				secret:      testuser.secret,
+				date:        tc.signed.UTC(),
+				s3Conf:      s,
+				fileContent: []byte(data),
+			})
+			if err != nil {
+				return err
+			}
+			if tc.denied {
+				err = checkHTTPResponseApiErr(resp, wantExplicitResourceDeny(testuser.access, "s3:PutObject", objectArn(bucket, "post-obj")))
+			} else {
+				err = checkPostObjectSuccess(resp)
+			}
+			if err != nil {
+				return fmt.Errorf("POST upload %s: %w", tc.name, err)
+			}
+		}
+
+		// Unlike a presigned URL, a POST form dated more than 15 minutes
+		// ahead isn't refused, as in S3, and with its negative age the
+		// Deny doesn't refuse it either.
+		resp, err := sendPostObject(PostRequestConfig{
+			bucket:      bucket,
+			key:         "post-obj",
+			access:      testuser.access,
+			secret:      testuser.secret,
+			date:        time.Now().Add(time.Hour).UTC(),
+			s3Conf:      s,
+			fileContent: []byte(data),
+		})
+		if err != nil {
+			return err
+		}
+		if err := checkPostObjectSuccess(resp); err != nil {
+			return fmt.Errorf("POST upload signed an hour ahead: %w", err)
 		}
 		return nil
 	})

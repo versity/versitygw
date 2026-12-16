@@ -17,10 +17,12 @@ package auth
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
+	"github.com/versity/versitygw/internal/httpctx"
 )
 
 func TestBucketVisibleTo(t *testing.T) {
@@ -154,6 +156,31 @@ func TestBucketVisibleTo(t *testing.T) {
 				withCondition("Deny", `"*"`, `{"StringNotLike":{"s3:prefix":"team-a/*"}}`),
 			),
 			want: true,
+		},
+		{
+			// The caller can sign its ListObjects request differently from
+			// its ListBuckets one, so neither says how that is signed.
+			name: "Allow limited to fresh presigned URLs", acl: ownedBy("root"),
+			policy: policy(withCondition("Allow", `{"AWS":"reader"}`, `{"StringEquals":{"s3:authType":"REST-QUERY-STRING"},"NumericLessThan":{"s3:signatureAge":"60000"}}`)),
+			want:   true,
+		},
+		{
+			name: "Deny of presigned URLs and POST uploads doesn't hide", acl: ownedBy("root", grant("reader", PermissionRead)),
+			policy: policy(withCondition("Deny", `"*"`, `{"StringNotEquals":{"s3:authType":"REST-HEADER"}}`)),
+			want:   true,
+		},
+		{
+			name: "Deny of old signatures or of header-signed requests doesn't hide", acl: ownedBy("root", grant("reader", PermissionRead)),
+			policy: policy(
+				withCondition("Deny", `"*"`, `{"NumericGreaterThan":{"s3:signatureAge":"600000"}}`),
+				withCondition("Deny", `"*"`, `{"Null":{"s3:signatureAge":"true"}}`),
+			),
+			want: true,
+		},
+		{
+			name: "Allow limited to presigned URLs from another address", acl: ownedBy("root"),
+			policy: policy(withCondition("Allow", `{"AWS":"reader"}`, `{"StringEquals":{"s3:authType":"REST-QUERY-STRING"},"IpAddress":{"aws:SourceIp":"192.168.0.0/24"}}`)),
+			want:   false,
 		},
 		{
 			name: "Allow from the caller's address", acl: ownedBy("root"),
@@ -329,9 +356,10 @@ func TestListBucketsConditionContext_OmitsListObjectsKeys(t *testing.T) {
 	fctx.Request.Header.Set("X-Amz-Acl", "private")
 	ctx := app.AcquireCtx(fctx)
 	defer app.ReleaseCtx(ctx)
+	httpctx.ContextKeySignature.Set(ctx, Signature{AuthType: AuthTypeQueryString, SigningTime: time.Now()})
 
 	condCtx := ListBucketsConditionContext(ctx)
-	for _, key := range []string{"s3:prefix", "s3:delimiter", "s3:max-keys", "s3:x-amz-acl", "s3:VersionId"} {
+	for _, key := range []string{"s3:prefix", "s3:delimiter", "s3:max-keys", "s3:x-amz-acl", "s3:VersionId", "s3:authType", "s3:signatureAge"} {
 		if _, ok := condCtx[key]; ok {
 			t.Errorf("ListBucketsConditionContext() has %s = %v, want it absent", key, condCtx[key])
 		}
@@ -346,5 +374,11 @@ func TestListBucketsConditionContext_OmitsListObjectsKeys(t *testing.T) {
 	full := requestConditionContext(ctx, []Action{ListBucketAction})
 	if got := full["s3:prefix"]; len(got) != 1 || got[0] != "team-a/" {
 		t.Errorf("requestConditionContext() s3:prefix = %v, want [team-a/]", got)
+	}
+	if got := full["s3:authType"]; len(got) != 1 || got[0] != string(AuthTypeQueryString) {
+		t.Errorf("requestConditionContext() s3:authType = %v, want [%s]", got, AuthTypeQueryString)
+	}
+	if _, ok := full["s3:signatureAge"]; !ok {
+		t.Error("requestConditionContext() lacks s3:signatureAge")
 	}
 }

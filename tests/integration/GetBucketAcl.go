@@ -52,7 +52,7 @@ func GetBucketAcl_translation_canned_public_read(s *S3Conf) error {
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionRead,
@@ -104,14 +104,14 @@ func GetBucketAcl_translation_canned_public_read_write(s *S3Conf) error {
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionRead,
 			},
 			{
 				Grantee: &types.Grantee{
-					ID:   getPtr("all-users"),
+					URI:  getPtr(allUsersGroupURI),
 					Type: types.TypeGroup,
 				},
 				Permission: types.PermissionWrite,
@@ -276,16 +276,7 @@ func GetBucketAcl_success(s *S3Conf) error {
 			return err
 		}
 
-		grants = append([]types.Grant{
-			{
-				Grantee: &types.Grantee{
-					ID:   &s.awsID,
-					Type: types.TypeCanonicalUser,
-				},
-				Permission: types.PermissionFullControl,
-			},
-		}, grants...)
-
+		// the body replaces the acl, so the owner gets no FULL_CONTROL grant
 		if ok := compareGrants(out.Grants, grants); !ok {
 			return fmt.Errorf("expected grants to be %v, instead got %v",
 				grants, out.Grants)

@@ -441,16 +441,54 @@ init_command_log() {
   return 0
 }
 
+print_correct_docker_host_log_path_on_failure() {
+  local guest_test_log_mount_path display_log_path
+  if [ -z "${TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER:-}" ]; then
+    echo "WARNING: no docker guest log mount path provided, will assume /home/tester/log" >&2
+    guest_test_log_mount_path="/home/tester/log"
+  else
+    guest_test_log_mount_path="$TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER"
+  fi
+  guest_test_log_mount_path="${guest_test_log_mount_path%/}"
+  case "$TEST_LOG_FILE" in
+    "$guest_test_log_mount_path"/*)
+      display_log_path="${HOST_LOG_FOLDER%/}/${TEST_LOG_FILE#"$guest_test_log_mount_path/"}"
+      ;;
+    *)
+      echo "WARNING: test log '$TEST_LOG_FILE' is not inside guest log mount '$guest_test_log_mount_path/', will print guest path" >&2
+      display_log_path="$TEST_LOG_FILE"
+      ;;
+  esac
+  echo "Failure log info written to '$display_log_path'" >&2
+  return 0
+}
+
+append_to_main_log_and_print_log_location_on_failure() {
+  local error
+
+  if ! error=$(cat "${TEST_LOG_FILE}.${TEST_ID}" 2>&1 >> "$TEST_LOG_FILE"); then
+    echo "error appending temp log to main log '$TEST_LOG_FILE': $error" >&2
+    return 1
+  fi
+  # for docker
+  if [ "$BATS_TEST_COMPLETED" != "1" ]; then
+    if [ -n "${HOST_LOG_FOLDER:-}" ]; then
+      print_correct_docker_host_log_path_on_failure
+    else
+      echo "Log info written to '$TEST_LOG_FILE'" >&2
+    fi
+  fi
+  return 0
+}
+
 main_log_cleanup() {
+  local error
+
   if [ -f "${TEST_LOG_FILE}.${TEST_ID}" ]; then
     if [ "$LOG_ON_SUCCESS" == "true" ] || [ "$BATS_TEST_COMPLETED" != "1" ]; then
-      if ! error=$(cat "${TEST_LOG_FILE}.${TEST_ID}" 2>&1 >> "$TEST_LOG_FILE"); then
-        echo "error appending temp log to main log '$TEST_LOG_FILE': $error" >&2
+      if ! append_to_main_log_and_print_log_location_on_failure; then
+        echo "error appending to main log and printing if there's a test failure"
         return 1
-      fi
-      # for docker
-      if [ "$BATS_TEST_COMPLETED" != "1" ]; then
-        echo "Log info written to '$TEST_LOG_FILE'" >&2
       fi
     fi
     if ! error=$(rm "${TEST_LOG_FILE}.${TEST_ID}" 2>&1); then

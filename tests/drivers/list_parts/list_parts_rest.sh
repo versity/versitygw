@@ -15,7 +15,7 @@
 # under the License.
 
 check_part_list_rest_etags() {
-  if ! check_param_count_gt "data file name, etags" 2 $#; then
+  if ! check_param_count_ge "data file name, etags" 2 $#; then
     return 1
   fi
   if ! etags_raw=$(xmllint --xpath '//*[local-name()="ETag"]/text()' "$1" 2>&1); then
@@ -43,7 +43,7 @@ check_part_list_rest_etags() {
 }
 
 check_part_list_rest() {
-  if ! check_param_count_gt "bucket, key name, upload ID, expected etag count, expected etags" 4 $#; then
+  if ! check_param_count_ge "bucket, key name, upload ID, expected etag count, expected etags" 4 $#; then
     return 1
   fi
   if ! file_name=$(get_file_name 2>&1); then
@@ -86,7 +86,7 @@ check_part_list_rest() {
 }
 
 upload_each_part_and_check() {
-  if ! check_param_count_gt "bucket, key, upload ID, parts" 5 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, parts" 5 $#; then
     return 1
   fi
 
@@ -112,7 +112,7 @@ upload_each_part_and_check() {
 }
 
 upload_check_part() {
-  if ! check_param_count_gt "bucket, key, upload ID, part number, part, etags (if any)" 5 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, part number, part, etags (if any)" 5 $#; then
     return 1
   fi
   if ! etag=$(upload_part_rest "$1" "$2" "$3" "$4" "$5" 2>&1); then
@@ -152,7 +152,7 @@ check_part_elements() {
 }
 
 check_list_parts_parts() {
-  if ! check_param_count_gt "data string, part number marker, next part number, etag/size pairs" 3 $#; then
+  if ! check_param_count_ge "data string, part number marker, next part number, etag/size pairs" 3 $#; then
     return 1
   fi
   local data_string="$1" part_number_marker="$2" next_part_number_marker="$3"
@@ -194,7 +194,7 @@ check_list_parts_parts() {
 }
 
 check_list_with_marker_and_max_parts() {
-  if ! check_param_count_gt "data file, bucket, key, upload ID, max parts, part number marker, expected next part number marker, etag/size pairs" 7 $#; then
+  if ! check_param_count_ge "data file, bucket, key, upload ID, max parts, part number marker, expected next part number marker, etag/size pairs" 7 $#; then
     return 1
   fi
   local data_file="$1"
@@ -232,7 +232,7 @@ check_list_with_marker_and_max_parts() {
 }
 
 list_parts_check_with_marker_and_max_parts() {
-  if ! check_param_count_gt "bucket name, key, upload ID, max parts, part number marker, expected next part number marker, etag/size pairs" 6 $#; then
+  if ! check_param_count_ge "bucket name, key, upload ID, max parts, part number marker, expected next part number marker, etag/size pairs" 6 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "check_list_with_marker_and_max_parts" "-bucketName" "$1" "-objectKey" "$2" "-query" "part-number-marker=$5&max-parts=$4&uploadId=$3" "--" "$@"; then
@@ -264,7 +264,7 @@ list_parts_check_parent_fields() {
 }
 
 list_parts_check_part_ordering() {
-  if ! check_param_count_gt "data file, bucket, key, upload ID, at least one pair of part numbers/etags" 6 $#; then
+  if ! check_param_count_ge "data file, bucket, key, upload ID, at least one pair of part numbers/etags" 6 $#; then
     return 1
   fi
   if [ "$(($# % 2))" -ne 0 ]; then
@@ -307,7 +307,7 @@ list_parts_check_part_ordering() {
 }
 
 list_parts_check_checksums() {
-  if ! check_param_count_gt "data file, bucket, key, upload ID, checksum algorithm, at least two checksums (in order of part number)" 7 $#; then
+  if ! check_param_count_ge "data file, bucket, key, upload ID, checksum algorithm, at least two checksums (in order of part number)" 7 $#; then
     return 1
   fi
   local data_file="$1" bucket="$2" key="$3" upload_id="$4" checksum_algorithm="$5" checksums=("${@:6}")

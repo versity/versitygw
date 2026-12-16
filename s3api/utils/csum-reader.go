@@ -25,11 +25,11 @@ import (
 	"fmt"
 	"hash"
 	"hash/crc32"
-	"hash/crc64"
 	"io"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/cespare/xxhash/v2"
+	"github.com/minio/crc64nvme"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3err"
 	"github.com/zeebo/xxh3"
@@ -116,7 +116,7 @@ func NewHash(ht HashType) (hash.Hash, error) {
 	case HashTypeCRC32C:
 		return crc32.New(crc32.MakeTable(crc32.Castagnoli)), nil
 	case HashTypeCRC64NVME:
-		return crc64.New(crc64NVMETable), nil
+		return crc64nvme.New(), nil
 	case HashTypeXXHASH64:
 		return xxhash.New(), nil
 	case HashTypeXXHASH3:

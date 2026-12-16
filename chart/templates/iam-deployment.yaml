@@ -7,6 +7,9 @@
 {{- end }}
 {{- $iamPrivateCertVolume := dig "private" "certificate" "volumeName" "" $iamServer -}}
 {{- $iamTLSCertVolume := dig "tls" "volumeName" "" $iamServer -}}
+{{- $iamSessionKeysSecret := dig "sessionTokenKeys" "existingSecret" "" $iamServer -}}
+{{- $iamSessionKeysVolume := dig "sessionTokenKeys" "volumeName" "" $iamServer -}}
+{{- $iamSessionKeys := or $iamSessionKeysSecret $iamSessionKeysVolume -}}
 {{- if not (or (eq .Values.iamServer.storage.type "internal") (eq .Values.iamServer.storage.type "vault")) }}
   {{- fail "iamServer.storage.type must be either internal or vault" }}
 {{- end }}
@@ -30,6 +33,9 @@
 {{- end }}
 {{- if and .Values.iamServer.tls.enabled (not .Values.iamServer.tls.secretName) (not $iamTLSCertVolume) }}
   {{- fail "iamServer.tls.secretName or iamServer.tls.volumeName is required when iamServer.tls.enabled=true" }}
+{{- end }}
+{{- if and $iamServer.statelessSessions (not $iamSessionKeys) }}
+  {{- fail "iamServer.statelessSessions requires iamServer.sessionTokenKeys.existingSecret or iamServer.sessionTokenKeys.volumeName" }}
 {{- end }}
 {{- if not (or (eq .Values.iamServer.logLevel "silent") (eq .Values.iamServer.logLevel "debug") (eq .Values.iamServer.logLevel "unsafe")) }}
   {{- fail "iamServer.logLevel must be one of silent, debug, or unsafe" }}
@@ -253,6 +259,15 @@ spec:
                 {{- .Values.iamServer.storage.vault.clientCertKey | nindent 16 }}
             {{- end }}
             {{- end }}
+            {{- if $iamSessionKeys }}
+            # STS sessions
+            - name: VGW_IAM_SESSION_TOKEN_KEYS
+              value: /iam-session-token-keys/session-token.keys
+            {{- end }}
+            {{- if $iamServer.statelessSessions }}
+            - name: VGW_IAM_STATELESS_SESSIONS
+              value: "true"
+            {{- end }}
             # Private mTLS endpoint
             {{- if .Values.iamServer.private.enabled }}
             - name: VGW_IAM_PRIVATE_PORTS
@@ -303,6 +318,11 @@ spec:
               mountPath: /certs
               readOnly: true
             {{- end }}
+            {{- if $iamSessionKeys }}
+            - name: {{ $iamSessionKeysVolume | default "session-token-keys" }}
+              mountPath: /iam-session-token-keys
+              readOnly: true
+            {{- end }}
             {{- with .Values.iamServer.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -329,6 +349,12 @@ spec:
         - name: certificates
           secret:
             secretName: {{ .Values.iamServer.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if and $iamSessionKeysSecret (not $iamSessionKeysVolume) }}
+        - name: session-token-keys
+          secret:
+            secretName: {{ $iamSessionKeysSecret }}
             defaultMode: 0440
         {{- end }}
         {{- with .Values.iamServer.extraVolumes }}

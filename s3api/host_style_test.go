@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,7 +32,7 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/valyala/fasthttp"
+	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/debuglogger"
@@ -183,11 +184,14 @@ func captureStdout(t *testing.T, fn func()) string {
 // very host it verifies the signature with, the way S3 does, so a signed
 // request can't be pointed at another bucket than the one signed for: not by
 // an absolute-form request-target ("GET http://host/path HTTP/1.1") naming
-// another host than the Host header, nor by an origin-form one that fasthttp
-// would take a host out of ("//host/path#://").
+// another host than the Host header, nor by an origin-form one starting with
+// another host ("//host/path"). The requests are served on a connection to
+// the gateway's http server, which rejects some request-targets before any
+// handler runs.
 func TestHostStyleRoutesSignedHost(t *testing.T) {
 	const (
-		domain = "s3.example.test:7070"
+		host   = "s3.example.test"
+		domain = host + ":7070"
 		region = "us-east-1"
 	)
 	root := testAdminRoot
@@ -197,12 +201,11 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 		nil, nil, nil, nil,
 		WithConcurrencyLimiter(10, 10),
 		WithQuiet(),
-		WithHostStyle("s3.example.test"),
+		WithHostStyle(host),
 	)
 	if err != nil {
 		t.Fatalf("new s3 server: %v", err)
 	}
-	handler := srv.app.Handler()
 
 	creds := aws.Credentials{AccessKeyID: root.Access, SecretAccessKey: root.Secret}
 
@@ -229,17 +232,25 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 	pathQuery := presign(true)
 	vhostQuery := presign(false)
 
-	// header-sign GetObject bucketa/key, path-style
+	// header-sign a GetObject of the url u, returning the signature headers
 	emptySum := sha256.Sum256(nil)
 	payloadHash := hex.EncodeToString(emptySum[:])
-	signed, _ := http.NewRequest(http.MethodGet, "http://"+domain+"/bucketa/key", nil)
-	signed.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if err := v4.NewSigner().SignHTTP(context.Background(), creds, signed, payloadHash, "s3", region, time.Now()); err != nil {
-		t.Fatalf("sign request: %v", err)
+	sign := func(u string) string {
+		t.Helper()
+		signed, _ := http.NewRequest(http.MethodGet, u, nil)
+		signed.Header.Set("X-Amz-Content-Sha256", payloadHash)
+		if err := v4.NewSigner().SignHTTP(context.Background(), creds, signed, payloadHash, "s3", region, time.Now()); err != nil {
+			t.Fatalf("sign request: %v", err)
+		}
+		return "Authorization: " + signed.Header.Get("Authorization") + "\r\n" +
+			"X-Amz-Date: " + signed.Header.Get("X-Amz-Date") + "\r\n" +
+			"X-Amz-Content-Sha256: " + payloadHash + "\r\n"
 	}
-	signedHeaders := "Authorization: " + signed.Header.Get("Authorization") + "\r\n" +
-		"X-Amz-Date: " + signed.Header.Get("X-Amz-Date") + "\r\n" +
-		"X-Amz-Content-Sha256: " + payloadHash + "\r\n"
+	// GetObject bucketa/key, path-style
+	signedHeaders := sign("http://" + domain + "/bucketa/key")
+	// the same, with an extra leading slash, which S3 drops from a
+	// path-style path, but signs
+	slashSignedHeaders := sign("http://" + domain + "//bucketa/key")
 
 	tests := []struct {
 		name       string
@@ -279,6 +290,8 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 			want:       "SignatureDoesNotMatch",
 		},
 		{
+			// the http server rejects a userinfo in the request-target,
+			// and the bucket name taken out of the host with it isn't valid
 			name:       "path-style presigned, absolute-form with another bucket's host after a userinfo",
 			target:     "http://" + domain + "@bucketb." + domain + "/bucketa/key?" + pathQuery,
 			host:       domain,
@@ -286,11 +299,20 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 			want:       "InvalidBucketName",
 		},
 		{
+			name:       "path-style presigned, Host header with a userinfo",
+			target:     "/bucketa/key?" + pathQuery,
+			host:       "user@" + domain,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
+		},
+		{
+			// the http server rejects an absolute-form request-target
+			// without a host
 			name:       "path-style presigned, absolute-form with an empty host",
 			target:     "http:///bucketa/key?" + pathQuery,
 			host:       domain,
-			wantStatus: http.StatusOK,
-			want:       "bucketa/key",
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidURI",
 		},
 		{
 			name:       "path-style presigned, absolute-form of a non-http scheme",
@@ -300,13 +322,32 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 			want:       "InvalidURI",
 		},
 		{
-			// fasthttp takes bucketb's host out of this target, but the
-			// request goes to the Host header's, with the path left after it
+			// the whole target is the path, the extra leading slash
+			// dropped: its first segment, the host, is the bucket, and
+			// the signature is checked for the path as it came
 			name:       "path-style presigned, origin-form starting with another bucket's host",
+			target:     "//bucketb." + host + "/bucketa/key?" + pathQuery,
+			host:       domain,
+			wantStatus: http.StatusForbidden,
+			want:       "SignatureDoesNotMatch",
+		},
+		{
+			// a bucket name has no port: S3 checks it before the
+			// signature
+			name:       "path-style presigned, origin-form starting with another bucket's host and port",
+			target:     "//bucketb." + domain + "/bucketa/key?" + pathQuery,
+			host:       domain,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
+		},
+		{
+			// S3 takes a raw '#' as a character of the path, but the
+			// http server rejects it in a request-target
+			name:       "path-style presigned, origin-form starting with another bucket's host, with a raw '#'",
 			target:     "//bucketb." + domain + "/bucketa/key?" + pathQuery + "#://",
 			host:       domain,
-			wantStatus: http.StatusOK,
-			want:       "bucketa/key",
+			wantStatus: http.StatusBadRequest,
+			want:       "BadRequest",
 		},
 		{
 			name:       "virtual-hosted-style presigned",
@@ -347,25 +388,59 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 		},
 		{
 			name:       "header-signed, origin-form starting with another bucket's host",
+			target:     "//bucketb." + host + "/bucketa/key",
+			host:       domain,
+			headers:    signedHeaders,
+			wantStatus: http.StatusForbidden,
+			want:       "SignatureDoesNotMatch",
+		},
+		{
+			name:       "header-signed, origin-form starting with another bucket's host, with a raw '#'",
 			target:     "//bucketb." + domain + "/bucketa/key#://",
 			host:       domain,
 			headers:    signedHeaders,
+			wantStatus: http.StatusBadRequest,
+			want:       "BadRequest",
+		},
+		{
+			name:       "header-signed, path-style with an extra leading slash",
+			target:     "//bucketa/key",
+			host:       domain,
+			headers:    slashSignedHeaders,
 			wantStatus: http.StatusOK,
 			want:       "bucketa/key",
+		},
+		{
+			// the signature is checked for the path as it came
+			name:       "header-signed, path-style with an extra leading slash signed without it",
+			target:     "//bucketa/key",
+			host:       domain,
+			headers:    signedHeaders,
+			wantStatus: http.StatusForbidden,
+			want:       "SignatureDoesNotMatch",
+		},
+		{
+			name:       "path-style with two extra leading slashes",
+			target:     "///bucketa/key",
+			host:       domain,
+			headers:    slashSignedHeaders,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
+		},
+		{
+			name:       "path-style with only slashes",
+			target:     "//",
+			host:       domain,
+			wantStatus: http.StatusBadRequest,
+			want:       "InvalidBucketName",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := "GET " + tt.target + " HTTP/1.1\r\nHost: " + tt.host + "\r\n" + tt.headers + "\r\n"
-			var fctx fasthttp.RequestCtx
-			if err := fctx.Request.Read(bufio.NewReader(strings.NewReader(raw))); err != nil {
-				t.Fatalf("read request: %v", err)
-			}
-			handler(&fctx)
-
-			body := string(fctx.Response.Body())
-			if status := fctx.Response.StatusCode(); status != tt.wantStatus {
+			raw := "GET " + tt.target + " HTTP/1.1\r\nHost: " + tt.host + "\r\n" + tt.headers + "Connection: close\r\n\r\n"
+			status, body := serveRawRequest(t, srv.app, raw)
+			if status != tt.wantStatus {
 				t.Fatalf("status %d, want %d: %s", status, tt.wantStatus, body)
 			}
 			if tt.wantStatus == http.StatusOK {
@@ -379,4 +454,41 @@ func TestHostStyleRoutesSignedHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// serveRawRequest serves the raw http request raw on a connection to app's
+// http server, the way a client's connection is served, and returns the
+// response status and body. Unlike a handler called with a request, the
+// server checks the request-target before any handler runs.
+func serveRawRequest(t *testing.T, app *fiber.App, raw string) (int, string) {
+	t.Helper()
+	// build the routes, as starting the app does
+	app.Handler()
+
+	client, conn := net.Pipe()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	served := make(chan struct{})
+	go func() {
+		// the error of a rejected request is in its response
+		_ = app.Server().ServeConn(conn)
+		close(served)
+	}()
+
+	if _, err := io.WriteString(client, raw); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	<-served
+	return resp.StatusCode, string(body)
 }

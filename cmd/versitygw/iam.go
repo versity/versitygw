@@ -76,6 +76,8 @@ func runIAM(ctx *cli.Context) error {
 		OIDCAllowPrivateEndpoints:      ctx.Bool("oidc-allow-private-endpoints"),
 		OIDCAllowInsecureTransport:     ctx.Bool("oidc-allow-insecure-transport"),
 		OIDCDiscoveryURLs:              ctx.StringSlice("oidc-discovery-url"),
+		SessionTokenKeyFile:            ctx.String("session-token-keys"),
+		StatelessSessions:              ctx.Bool("stateless-sessions"),
 		CORSAllowOrigin:                corsAllowOrigin,
 		Region:                         region,
 		WebuiPorts:                     webuiPorts,

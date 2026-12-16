@@ -15,7 +15,7 @@
 # under the License.
 
 list_multipart_uploads_check_key_id_get_next_token() {
-  if ! check_param_count_gt "bucket, expected key, expected upload ID, starting token (optional)" 3 $#; then
+  if ! check_param_count_ge "bucket, expected key, expected upload ID, starting token (optional)" 3 $#; then
     return 1
   fi
   local starting_token_param=() response upload_json upload upload_id key next_token

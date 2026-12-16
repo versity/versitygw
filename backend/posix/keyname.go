@@ -60,9 +60,14 @@ func (p *Posix) decodeKey(name string) string {
 }
 
 // bucketFS returns the file system of the bucket directory with the entries
-// named after the keys they store.
+// named after the keys they store. The symlinks that lead outside of the
+// bucket are not in it, unless PosixOpts.AllowOutsideSymlinks is set.
 func (p *Posix) bucketFS(bucket string) fs.FS {
-	fsys := os.DirFS(p.BucketPath(bucket))
+	root := p.BucketPath(bucket)
+	fsys := os.DirFS(root)
+	if !p.outsideLinks {
+		fsys = insideLinksFS{fsys: fsys, root: root}
+	}
 	if !p.encodeKeys {
 		return fsys
 	}

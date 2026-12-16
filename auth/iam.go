@@ -99,6 +99,14 @@ type Account struct {
 	// done — see Principals.matchFor.
 	Arn     string `json:"-"`
 	RoleArn string `json:"-"`
+
+	// TokenIssueTime is when a session's credentials were issued, the
+	// aws:TokenIssueTime a bucket policy can test. Like Arn, only the
+	// standalone IAM service client sets it, and only for a session; it is
+	// zero for everything else. A session with a zero TokenIssueTime has an
+	// issue time the IAM service did not report, because it is older than
+	// this field (see accountConditionContext).
+	TokenIssueTime time.Time `json:"-"`
 }
 
 // String elides the two credential-bearing fields so an Account can't leak
@@ -182,6 +190,13 @@ var (
 	// InvalidToken, distinct from the InvalidAccessKeyId that ErrNoSuchUser
 	// produces — matching real S3, which reports the two separately.
 	ErrInvalidSessionToken = errors.New("invalid session token")
+	// ErrExpiredSessionToken is returned when a request's temporary (ASIA…)
+	// access key names a session that has expired and its
+	// X-Amz-Security-Token is that session's own. Callers render it as S3's
+	// ExpiredToken. Only an IAM backend that mints sessions returns it, and
+	// only while it still keeps the expired session's record; after that
+	// the access key is ErrNoSuchUser.
+	ErrExpiredSessionToken = errors.New("expired session token")
 )
 
 type Opts struct {

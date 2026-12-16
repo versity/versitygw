@@ -15,7 +15,7 @@
 # under the License.
 
 calculate_multipart_checksum() {
-  if ! check_param_count_gt "checksum type, part count, data file, lowercase algorithm, checksums" 4 $#; then
+  if ! check_param_count_ge "checksum type, part count, data file, lowercase algorithm, checksums" 4 $#; then
     return 1
   fi
   local checksum_type="$1" part_count="$2" data_file="$3" lowercase_algorithm="$4" checksums=("${@:5}")
@@ -74,7 +74,7 @@ complete_multipart_upload_with_checksum() {
 
 calculate_composite_checksum() {
   log 5 "algorithm: $1, checksums: ${*:2}"
-  if ! check_param_count_gt "algorithm, at least two checksums" 3 $#; then
+  if ! check_param_count_ge "algorithm, at least two checksums" 3 $#; then
     return 1
   fi
   if ! result=$(truncate -s 0 "$TEST_FILE_FOLDER/all_checksums.bin" 2>&1); then
@@ -106,7 +106,7 @@ calculate_composite_checksum() {
 }
 
 calculate_final_checksum_finish_multipart_and_check_head_object_checksum() {
-  if ! check_param_count_gt "checksum type, algorithm, data file, bucket name, key, upload ID, parts payload, checksums" 9 $#; then
+  if ! check_param_count_ge "checksum type, algorithm, data file, bucket name, key, upload ID, parts payload, checksums" 9 $#; then
     return 1
   fi
   local checksum_type="$1" checksum_algorithm="$2" data_file="$3" bucket_name="$4" key="$5" upload_id="$6" parts_payload="$7" checksums=("${@:8}")
@@ -365,7 +365,7 @@ upload_check_parts() {
 }
 
 perform_multipart_upload_rest_variable_parts() {
-  if ! check_param_count_gt "bucket, key, at least two part locations" 4 $#; then
+  if ! check_param_count_ge "bucket, key, at least two part locations" 4 $#; then
     return 1
   fi
   local bucket="$1" key="$2" parts=("${@:3}")

@@ -15,8 +15,12 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -499,6 +503,37 @@ func ListObjectsV2_all_objs_max_keys(s *S3Conf) error {
 		if !compareObjects(contents, out.Contents) {
 			return fmt.Errorf("expected the objects list to be %v, instead got %v",
 				contents, out.Contents)
+		}
+
+		return nil
+	})
+}
+
+func ListObjectsV2_max_keys_0(s *S3Conf) error {
+	testName := "ListObjectsV2_max_keys_0"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		_, err := putObjects(s3client, []string{"foo", "bar", "baz"}, bucket)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:  &bucket,
+			MaxKeys: getPtr(int32(0)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Contents) > 0 {
+			return fmt.Errorf("unexpected output for list objects with max-keys 0")
+		}
+		if out.MaxKeys == nil || *out.MaxKeys != 0 {
+			return fmt.Errorf("expected max-keys to be 0, instead got %v", out.MaxKeys)
+		}
+		if out.IsTruncated == nil || *out.IsTruncated {
+			return fmt.Errorf("expected the result not to be truncated")
 		}
 
 		return nil
@@ -1131,5 +1166,35 @@ func ListObjectsV2_url_encoding(s *S3Conf) error {
 		})
 		cancel()
 		return checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgEncodingType, "gibberish"))
+	})
+}
+
+// S3 neither reads nor verifies the body of an action that takes none, so a
+// payload hash that does not match it is not an error.
+func ListObjectsV2_ignores_request_body(s *S3Conf) error {
+	testName := "ListObjectsV2_ignores_request_body"
+	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {
+		// the hash of an empty body
+		const payloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		req, err := createSignedReq(http.MethodGet, s.endpoint, bucket+"?list-type=2", s.awsID, s.awsSecret,
+			"s3", s.awsRegion, payloadHash, bytes.Repeat([]byte("a"), 1024), time.Now(), nil)
+		if err != nil {
+			return err
+		}
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected status %v, instead got %v: %s", http.StatusOK, resp.StatusCode, body)
+		}
+
+		return nil
 	})
 }

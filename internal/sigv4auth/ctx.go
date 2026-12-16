@@ -125,8 +125,9 @@ func presignQueryFromCtx(ctx fiber.Ctx) url.Values {
 // wire (fasthttp's PathOriginal — unnormalized, unescaped-or-not exactly as
 // sent, no dot-segment collapsing), "/" if empty. HostStyleParser rewrites
 // PathOriginal itself to move a virtual-hosted-style request's bucket from
-// the Host header into the path for routing, so the true original is read
-// back from where it stashed it rather than from PathOriginal directly.
+// the Host header into the path for routing, and to drop the extra leading
+// slash of a path-style one, so the true original is read back from where
+// it stashed it rather than from PathOriginal directly.
 func uriPathFromCtx(ctx fiber.Ctx) string {
 	path := string(ctx.Request().URI().PathOriginal())
 	if httpctx.ContextKeyOriginalURIPath.IsSet(ctx) {

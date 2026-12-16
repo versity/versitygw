@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -212,13 +213,6 @@ func CreateBucket_non_default_acl(s *S3Conf) error {
 	}
 
 	grants := []types.Grant{
-		{
-			Grantee: &types.Grantee{
-				ID:   &s.awsID,
-				Type: types.TypeCanonicalUser,
-			},
-			Permission: types.PermissionFullControl,
-		},
 		{
 			Grantee: &types.Grantee{
 				ID:   &testuser1.access,
@@ -553,6 +547,21 @@ func CreateBucket_invalid_tags(s *S3Conf) error {
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("comma,separated")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("semicolon;test")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("(parentheses)")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
+			// reserved prefix tests
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrCreateBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("Aws:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			// the whole tag set is validated before the prefix
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("v!")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}, {Key: getPtr("k!"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
+			// the mixed-case prefix is checked tag by tag
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}, {Key: getPtr("k!"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}, {Key: getPtr("k"), Value: getPtr("v!")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}, {Key: getPtr("AWS:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}, {Key: getPtr("AWS:y"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
+			// both prefix checks precede the tag count limit
+			{overLimitTags("aws:x"), s3err.GetAPIError(s3err.ErrCreateBucketTagKeyAWSPrefix)},
+			{overLimitTags("AWS:x"), s3err.GetAPIError(s3err.ErrBucketTagKeyAWSPrefix)},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.CreateBucket(ctx, &s3.CreateBucketInput{
@@ -659,5 +668,15 @@ func CreateBucket_success(s *S3Conf) error {
 		}
 
 		return teardown(s, bucket)
+	})
+}
+
+func CreateBucket_body_size_limit(s *S3Conf) error {
+	testName := "CreateBucket_body_size_limit"
+	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {
+		return checkRequestBodyLimit(s, bucket, requestBodyLimit{
+			method: http.MethodPut,
+			limit:  35240,
+		})
 	})
 }

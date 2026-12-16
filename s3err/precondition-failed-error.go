@@ -22,9 +22,9 @@ const (
 	ConditionIfMatch              Condition = "If-Match"
 	ConditionIfNoneMatch          Condition = "If-None-Match"
 	ConditionIfUnmodifiedSince    Condition = "If-Unmodified-Since"
-	ConditionIfMatchSize          Condition = "If-Match-Size"
-	ConditionIfMatchInitiatedTime Condition = "If-Match-Initiated-Time"
-	ConditionIfMatchLastModTime   Condition = "If-Match-Last-Mod-Time"
+	ConditionIfMatchSize          Condition = "x-amz-if-match-size"
+	ConditionIfMatchInitiatedTime Condition = "x-amz-if-match-initiated-time"
+	ConditionIfMatchLastModTime   Condition = "x-amz-if-match-last-modified-time"
 	ConditionPostBucket           Condition = "Bucket POST must be of the enclosure-type multipart/form-data"
 
 	// The copy-source preconditions of CopyObject and UploadPartCopy

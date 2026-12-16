@@ -49,6 +49,29 @@ import (
 
 const awsDefaultRegion = "us-east-1"
 
+// A TLS body buffer size outside these bounds is accepted with a warning.
+const (
+	tlsBodyBufferSizeLow  = 4 * 1024
+	tlsBodyBufferSizeHigh = 64 * 1024 * 1024
+)
+
+// tlsBodyBufferSizeWarning returns the warning to log for a TLS body buffer
+// size that works but is likely a mistake, such as a size given in the wrong
+// unit, or "" for none. Zero or less selects the default, so it never warns.
+func tlsBodyBufferSizeWarning(size int) string {
+	switch {
+	case size <= 0:
+		return ""
+	case size < tlsBodyBufferSizeLow:
+		return fmt.Sprintf("tls-body-buffer-size (%d) is below %d bytes, which slows object downloads over TLS",
+			size, tlsBodyBufferSizeLow)
+	case size > tlsBodyBufferSizeHigh:
+		return fmt.Sprintf("tls-body-buffer-size (%d) is above %d bytes, and each object download in progress over TLS holds a buffer of that size",
+			size, tlsBodyBufferSizeHigh)
+	}
+	return ""
+}
+
 // Config holds all configuration options for running the VersityGW gateway.
 type Config struct {
 	// RootUserAccess is the access key ID for the root account. The root
@@ -97,6 +120,33 @@ type Config struct {
 	// MaxRequests is the maximum number of concurrent in-flight S3 requests.
 	// Should not exceed MaxConnections; if it does, a warning is logged.
 	MaxRequests int
+	// TLSBodyBufferSize is the size in bytes of the buffer an object body
+	// sent over TLS is copied through: the size of each read from the backend
+	// and of each write to the TLS connection. Each download in progress over
+	// TLS holds one buffer. Plain HTTP does not use it. Zero or less selects
+	// utils.DefaultTLSBodyBufferSize. Any positive size is accepted; one below
+	// 4 KiB or above 64 MiB logs a warning.
+	TLSBodyBufferSize int
+
+	// IngressBandwidthLimit caps the aggregate bytes per second the S3 API
+	// server reads from all client connections on this gateway instance.
+	// Excess traffic is delayed, not rejected; OS receive buffers may accept
+	// bytes before backpressure. 0 means unlimited; nonzero values must be
+	// between 64KiB/s and 1TiB/s.
+	IngressBandwidthLimit int64
+	// IngressBandwidthBurst is the maximum bytes transferred back-to-back
+	// after an idle period. 0 selects a default of 10ms of traffic, between
+	// 64KiB and 1MiB. If set, it must be 32KiB to 2GiB-1.
+	IngressBandwidthBurst int64
+	// EgressBandwidthLimit caps the aggregate bytes per second the S3 API
+	// server writes to all client connections on this gateway instance.
+	// Excess traffic is delayed, not rejected. 0 means unlimited; nonzero
+	// values must be between 64KiB/s and 1TiB/s.
+	EgressBandwidthLimit int64
+	// EgressBandwidthBurst is the maximum bytes transferred back-to-back
+	// after an idle period. 0 selects a default of 10ms of traffic, between
+	// 64KiB and 1MiB. If set, it must be 32KiB to 2GiB-1.
+	EgressBandwidthBurst int64
 
 	// AdminMaxConnections is the maximum concurrent TCP connections for the
 	// separate admin server. Only used when AdminPorts is non-empty.
@@ -737,6 +787,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	if cfg.MultipartMaxParts < 1 {
 		return fmt.Errorf("mp-max-parts must be positive")
 	}
+	if warning := tlsBodyBufferSizeWarning(cfg.TLSBodyBufferSize); warning != "" {
+		log.Printf("WARNING: %s", warning)
+	}
 	listBucketsScope, err := auth.ParseListBucketsScope(cfg.ListBucketsScope)
 	if err != nil {
 		return err
@@ -838,6 +891,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 
 	utils.SetBucketNameValidationStrict(!cfg.DisableStrictBucketNames)
+	utils.SetTLSBodyBufferSize(cfg.TLSBodyBufferSize)
 
 	var parsedSocketPerm os.FileMode
 	if cfg.SocketPerm != "" {
@@ -851,6 +905,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	opts := []s3api.Option{
 		s3api.WithConcurrencyLimiter(cfg.MaxConnections, cfg.MaxRequests),
 		s3api.WithMpMaxParts(cfg.MultipartMaxParts),
+		s3api.WithBandwidthLimit(
+			cfg.IngressBandwidthLimit, cfg.IngressBandwidthBurst,
+			cfg.EgressBandwidthLimit, cfg.EgressBandwidthBurst),
 	}
 	if cfg.SocketPerm != "" {
 		opts = append(opts, s3api.WithSocketPerm(parsedSocketPerm))
@@ -1264,7 +1321,10 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 
 	if !cfg.Quiet {
-		cfg.printBanner()
+		bannerCfg := *cfg
+		bannerCfg.IngressBandwidthLimit, bannerCfg.IngressBandwidthBurst,
+			bannerCfg.EgressBandwidthLimit, bannerCfg.EgressBandwidthBurst = srv.BandwidthLimits()
+		bannerCfg.printBanner()
 	}
 
 	servers := 1
@@ -1567,6 +1627,13 @@ func (cfg Config) printBanner() {
 		lines = append(lines, leftText("  "+u))
 	}
 
+	if cfg.IngressBandwidthLimit > 0 || cfg.EgressBandwidthLimit > 0 {
+		lines = append(lines, centerText(""), leftText("Bandwidth limits per gateway instance:"))
+		lines = append(lines,
+			leftText("  ingress: "+formatBandwidth(cfg.IngressBandwidthLimit, cfg.IngressBandwidthBurst)),
+			leftText("  egress: "+formatBandwidth(cfg.EgressBandwidthLimit, cfg.EgressBandwidthBurst)))
+	}
+
 	if len(cfg.AdminPorts) > 0 {
 		lines = append(lines, centerText(""), leftText("Admin service listening on:"))
 		for _, addrPort := range allAdmInterfaces {
@@ -1733,6 +1800,26 @@ func (cfg Config) printBanner() {
 		fmt.Printf("│%-*s│\n", columnWidth-2, line)
 	}
 	fmt.Println("└" + strings.Repeat("─", columnWidth-2) + "┘")
+}
+
+func formatBandwidth(rate, burst int64) string {
+	if rate == 0 {
+		return "unlimited"
+	}
+	byteRate := formatBandwidthQuantity(float64(rate), []string{"B/s", "KB/s", "MB/s", "GB/s", "TB/s"}, 1000)
+	bitRate := formatBandwidthQuantity(float64(rate)*8, []string{"bit/s", "Kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"}, 1000)
+	burstSize := formatBandwidthQuantity(float64(burst), []string{"B", "KiB", "MiB", "GiB"}, 1024)
+	return fmt.Sprintf("%s (%s), burst %s", byteRate, bitRate, burstSize)
+}
+
+func formatBandwidthQuantity(value float64, units []string, base float64) string {
+	unit := 0
+	for value >= base && unit < len(units)-1 {
+		value /= base
+		unit++
+	}
+	number := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", value), "0"), ".")
+	return fmt.Sprintf("%s %s", number, units[unit])
 }
 
 func centerText(text string) string {

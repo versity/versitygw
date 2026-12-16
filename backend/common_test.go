@@ -55,6 +55,40 @@ func TestMpUploadMetadataRawGzipRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMpUploadMetadataETagsRoundTrip(t *testing.T) {
+	want := MpUploadMetadata{
+		UploadID: "upload-id",
+		Parts:    []int64{5, 12},
+		ETags:    []string{`"9a0364b9e99bb480dd25e1f0284c8555"`, `"CRC64NVME-6vsXkKTdGtY="`},
+	}
+
+	stored, err := MarshalMpUploadMetadata(want, false)
+	if err != nil {
+		t.Fatalf("MarshalMpUploadMetadata: %v", err)
+	}
+	got, err := UnmarshalMpUploadMetadata(stored, false)
+	if err != nil {
+		t.Fatalf("UnmarshalMpUploadMetadata: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("metadata mismatch: got %+v want %+v", got, want)
+	}
+
+	// metadata stored without the ETags reads as it always did
+	want.ETags = nil
+	stored, err = MarshalMpUploadMetadata(want, false)
+	if err != nil {
+		t.Fatalf("MarshalMpUploadMetadata: %v", err)
+	}
+	decompressed, err := DecompressData(stored)
+	if err != nil {
+		t.Fatalf("DecompressData: %v", err)
+	}
+	if bytes.Contains(decompressed, []byte("etags")) {
+		t.Fatalf("stored metadata should leave the etags out when there are none")
+	}
+}
+
 func TestMpUploadMetadataBase64RoundTrip(t *testing.T) {
 	want := MpUploadMetadata{
 		UploadID: "azure-upload-id",
@@ -258,12 +292,110 @@ func TestParseCopySource(t *testing.T) {
 			wantErr:          false,
 		},
 		{
-			name:             "encoded versionId separator stays in version id",
+			name:             "encoded versionId separator stays in key",
 			copySourceHeader: "bucket/safe%3FversionId%3D..%2f..%2fsecret.txt",
 			wantBucket:       "bucket",
-			wantObject:       "safe",
-			wantVersionId:    "../../secret.txt",
+			wantObject:       "safe?versionId=../../secret.txt",
+			wantVersionId:    "",
 			wantErr:          false,
+		},
+		{
+			name:             "encoded empty versionId separator stays in key",
+			copySourceHeader: "bucket/secret.txt%3FversionId%3D",
+			wantBucket:       "bucket",
+			wantObject:       "secret.txt?versionId=",
+			wantVersionId:    "",
+			wantErr:          false,
+		},
+		{
+			name:             "encoded question mark in key",
+			copySourceHeader: "bucket/my%3Fobject?versionId=abc123",
+			wantBucket:       "bucket",
+			wantObject:       "my?object",
+			wantVersionId:    "abc123",
+			wantErr:          false,
+		},
+		{
+			name:             "percent-encoded versionId",
+			copySourceHeader: "bucket/object?versionId=abc%2Edef",
+			wantBucket:       "bucket",
+			wantObject:       "object",
+			wantVersionId:    "abc.def",
+			wantErr:          false,
+		},
+		{
+			name:             "null versionId",
+			copySourceHeader: "/bucket/object?versionId=null",
+			wantBucket:       "bucket",
+			wantObject:       "object",
+			wantVersionId:    "null",
+			wantErr:          false,
+		},
+		{
+			name:             "empty versionId",
+			copySourceHeader: "bucket/object?versionId=",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, ""),
+		},
+		{
+			name:             "empty versionId with percent-encoded separator",
+			copySourceHeader: "bucket%2Fobject?versionId=",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, ""),
+		},
+		{
+			name:             "versionId without a value",
+			copySourceHeader: "bucket/object?versionId",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?versionId"),
+		},
+		{
+			name:             "lowercase versionid",
+			copySourceHeader: "bucket/object?versionid=abc123",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?versionid=abc123"),
+		},
+		{
+			name:             "unknown query parameter",
+			copySourceHeader: "/bucket/object?foo=bar",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "/bucket/object?foo=bar"),
+		},
+		{
+			name:             "versionId with another query parameter",
+			copySourceHeader: "bucket/object?versionId=abc123&foo=bar",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?versionId=abc123&foo=bar"),
+		},
+		{
+			name:             "versionId followed by an empty query parameter",
+			copySourceHeader: "bucket/object?versionId=&",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?versionId=&"),
+		},
+		{
+			name:             "second query",
+			copySourceHeader: "bucket/object?versionId=abc?versionId=def",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?versionId=abc?versionId=def"),
+		},
+		{
+			name:             "empty query",
+			copySourceHeader: "bucket/object?",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/object?"),
+		},
+		{
+			name:             "unencoded question mark in key",
+			copySourceHeader: "bucket/my?object",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/my?object"),
+		},
+		{
+			name:             "invalid versionId encoding",
+			copySourceHeader: "bucket/object?versionId=%",
+			wantErr:          true,
+			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEncoding, "bucket/object?versionId=%"),
 		},
 		{
 			name:             "invalid URL encoding - incomplete escape",
@@ -295,11 +427,10 @@ func TestParseCopySource(t *testing.T) {
 		{
 			name:             "missing object",
 			copySourceHeader: "mybucket",
-			wantBucket:       "",
+			wantBucket:       "mybucket",
 			wantObject:       "",
 			wantVersionId:    "",
-			wantErr:          true,
-			wantErrValue:     s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceBucket, "mybucket"),
+			wantErr:          false,
 		},
 	}
 
@@ -456,6 +587,59 @@ func TestEvaluatePreconditionsLastModified(t *testing.T) {
 	}
 }
 
+func TestEvaluatePreconditionsETagList(t *testing.T) {
+	const etag = "b1946ac92492d2347c6235b4d2611184"
+	modTime := time.Date(2026, 10, 7, 6, 20, 25, 0, time.UTC)
+	str := func(v string) *string { return &v }
+
+	errIfMatch := s3err.GetPreconditionFailedErr(s3err.ConditionIfMatch)
+
+	// the header values are passed with the outer quotes already trimmed,
+	// as utils.ParsePreconditionHeaders does
+	for _, tc := range []struct {
+		name string
+		pre  PreConditions
+		want error
+	}{
+		{"if-match single", PreConditions{IfMatch: str(etag)}, nil},
+		{"if-match list last", PreConditions{IfMatch: str(`abc", "` + etag)}, nil},
+		{"if-match list first", PreConditions{IfMatch: str(etag + `","abc`)}, nil},
+		{"if-match list no match", PreConditions{IfMatch: str(`abc", "def`)}, errIfMatch},
+		{"if-none-match single", PreConditions{IfNoneMatch: str(etag)}, errNotModified},
+		{"if-none-match list last", PreConditions{IfNoneMatch: str(`abc", "` + etag)}, errNotModified},
+		{"if-none-match list no match", PreConditions{IfNoneMatch: str(`abc", "def`)}, nil},
+		{"if-none-match star", PreConditions{IfNoneMatch: str("*")}, errNotModified},
+		{"if-match star in list", PreConditions{IfMatch: str(`abc", *`)}, nil},
+		{"if-none-match star in list", PreConditions{IfNoneMatch: str(`abc", *`)}, errNotModified},
+		{"if-match weak", PreConditions{IfMatch: str(`W/"` + etag + `"`)}, nil},
+		{"if-none-match weak", PreConditions{IfNoneMatch: str(`W/"` + etag + `"`)}, errNotModified},
+		{"if-none-match weak in list", PreConditions{IfNoneMatch: str(`abc", W/"` + etag)}, errNotModified},
+		{"if-match space separated", PreConditions{IfMatch: str(`abc" "` + etag)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluatePreconditions(`"`+etag+`"`, modTime, tc.pre)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluatePreconditionsEmptyETagElement(t *testing.T) {
+	// an empty list element doesn't match an empty ETag
+	list := `abc",,"def`
+	got := EvaluatePreconditions("", time.Now(), PreConditions{IfMatch: &list})
+	want := s3err.GetPreconditionFailedErr(s3err.ConditionIfMatch)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("if-match: got %v, want %v", got, want)
+	}
+
+	got = EvaluatePreconditions("", time.Now(), PreConditions{IfNoneMatch: &list})
+	if got != nil {
+		t.Fatalf("if-none-match: got %v, want nil", got)
+	}
+}
+
 func TestEvaluateCopySourcePreconditions(t *testing.T) {
 	const etag = "b1946ac92492d2347c6235b4d2611184"
 	modTime := time.Date(2026, 10, 7, 6, 20, 25, 746772327, time.UTC)
@@ -503,7 +687,7 @@ func TestEvaluateCopySourcePreconditions(t *testing.T) {
 	}
 
 	// a copy passes or fails exactly as a read does, but never with a 304
-	matches := []*string{nil, str(etag), str("invalid"), str("*")}
+	matches := []*string{nil, str(etag), str("invalid"), str("*"), str(`abc", "` + etag), str(`abc", "def`)}
 	dates := []*time.Time{nil, tm(before), tm(lastModified), tm(after)}
 	for _, ifMatch := range matches {
 		for _, ifNoneMatch := range matches {
@@ -530,5 +714,76 @@ func TestEvaluateCopySourcePreconditions(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestIsValidRange(t *testing.T) {
+	for _, rng := range []string{
+		"bytes=0-9",
+		"bytes=0-0",
+		"bytes=10-",
+		"bytes=-5",
+		"bytes=-0",
+		"bytes=00-09",
+		"bytes=5-5",
+		"bytes=0-9223372036854775807",
+	} {
+		if !IsValidRange(rng) {
+			t.Errorf("expected %q to be a valid range", rng)
+		}
+	}
+
+	for _, rng := range []string{
+		"",
+		"bytes=",
+		"bytes=-",
+		"bytes=5-2",
+		"bytes=abc",
+		"bytes=a-b",
+		"bytes=0-1,3-4",
+		"bytes=0-9,",
+		"bytes=+0-9",
+		"bytes=0-+9",
+		"bytes=-+5",
+		"bytes=--5",
+		"bytes= 0-9",
+		"bytes=0 - 9",
+		"bytes=0-9 ",
+		"bytes 0-9",
+		"BYTES=0-9",
+		"bites=0-9",
+		"0-9",
+		"bytes=9223372036854775808-",
+		"bytes=0-9223372036854775808",
+	} {
+		if IsValidRange(rng) {
+			t.Errorf("expected %q to be an invalid range", rng)
+		}
+	}
+}
+
+func TestParseObjectTags(t *testing.T) {
+	tests := []struct {
+		tagging string
+		want    map[string]string
+		wantErr error
+	}{
+		{"AWS:x=v", map[string]string{"AWS:x": "v"}, nil},
+		{"aws=v", map[string]string{"aws": "v"}, nil},
+		{"key=aws%3Ax", map[string]string{"key": "aws:x"}, nil},
+		{"aws:x=v", nil, s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", "")},
+		{"aws%3Ax=v", nil, s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", "")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.tagging, func(t *testing.T) {
+			got, err := ParseObjectTags(tt.tagging)
+			if !reflect.DeepEqual(err, tt.wantErr) {
+				t.Fatalf("expected error %v, instead got %v", tt.wantErr, err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("expected %v, instead got %v", tt.want, got)
+			}
+		})
 	}
 }

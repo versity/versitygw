@@ -22,9 +22,11 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -251,9 +253,106 @@ func SetResponseHeaders(ctx fiber.Ctx, headers []CustomHeader) {
 
 // Streams the response body by chunks
 func StreamResponseBody(ctx fiber.Ctx, rdr io.ReadCloser, bodysize int) {
+	if ctx.RequestCtx().IsTLS() {
+		if f, ok := rdr.(*os.File); ok && bodysize >= 0 {
+			// fasthttp gives a file to the write buffer's ReadFrom, which is
+			// the small copy, and never calls the file's WriteTo. So send
+			// the file as a plain reader. It stops at bodysize, as fasthttp
+			// does for a file, which may have grown since its size was
+			// measured.
+			rdr = &backend.FileSectionReadCloser{R: io.LimitReader(f, int64(bodysize)), F: f}
+		}
+		// A body with its own WriteTo already writes large chunks, but
+		// fasthttp only calls it when the size is known.
+		if _, ok := rdr.(io.WriterTo); !ok || bodysize < 0 {
+			rdr = &tlsBody{rdr}
+		}
+	}
 	// SetBodyStream will call Close() on the reader when the stream is done
 	// since rdr is a ReadCloser
 	ctx.RequestCtx().SetBodyStream(rdr, bodysize)
+}
+
+// DefaultTLSBodyBufferSize is the default size in bytes of the buffer a
+// response body is copied through over TLS. Reads from a filesystem with an
+// empty page cache, and most of all from NFS, are faster in 1 MiB reads than
+// in smaller ones; larger buffers gained no more and used more memory.
+const DefaultTLSBodyBufferSize = 1024 * 1024
+
+// bodyBufPool holds the copy buffers of one size.
+type bodyBufPool struct {
+	size int
+	pool sync.Pool
+}
+
+func newBodyBufPool(size int) *bodyBufPool {
+	p := &bodyBufPool{size: size}
+	p.pool.New = func() any {
+		b := make([]byte, size)
+		return &b
+	}
+	return p
+}
+
+var tlsBodyBufs atomic.Pointer[bodyBufPool]
+
+func init() {
+	tlsBodyBufs.Store(newBodyBufPool(DefaultTLSBodyBufferSize))
+}
+
+// SetTLSBodyBufferSize sets the size in bytes of the buffer each response body
+// sent over TLS is copied through: the size of each read from the body and of
+// each write to the TLS connection. Each body being sent holds one buffer. A
+// size of zero or less restores DefaultTLSBodyBufferSize. A body already being
+// sent keeps the buffer it has.
+func SetTLSBodyBufferSize(size int) {
+	if size <= 0 {
+		size = DefaultTLSBodyBufferSize
+	}
+	if tlsBodyBufs.Load().size != size {
+		tlsBodyBufs.Store(newBodyBufPool(size))
+	}
+}
+
+// tlsBody is a response body sent over TLS. A TLS connection has no ReadFrom,
+// so fasthttp copies the body through the connection's write buffer, 8 KiB at
+// a time by default. fasthttp calls WriteTo instead when a body has one, and
+// a write larger than that buffer goes straight to the connection.
+type tlsBody struct {
+	io.ReadCloser
+}
+
+// SupportsBodyWriteTo lets fasthttp use WriteTo for a body of unknown size
+// too, which it only does for a body that says WriteTo reads as Read does.
+func (*tlsBody) SupportsBodyWriteTo() bool { return true }
+
+// WriteTo is a plain read/write loop because io.CopyBuffer would hand the copy
+// to w's ReadFrom, which is the write buffer's small copy again.
+func (b *tlsBody) WriteTo(w io.Writer) (int64, error) {
+	bufs := tlsBodyBufs.Load()
+	bufp := bufs.pool.Get().(*[]byte)
+	defer bufs.pool.Put(bufp)
+
+	var written int64
+	for {
+		n, err := b.Read(*bufp)
+		if n > 0 {
+			nw, werr := w.Write((*bufp)[:n])
+			written += int64(nw)
+			if werr != nil {
+				return written, werr
+			}
+			if nw != n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if err == io.EOF {
+			return written, nil
+		}
+		if err != nil {
+			return written, err
+		}
+	}
 }
 
 func IsValidBucketName(bucket string) bool {
@@ -851,18 +950,8 @@ func ParseCreateMpChecksumHeaders(ctx fiber.Ctx) (types.ChecksumAlgorithm, types
 	return algo, chType, nil
 }
 
-// TagLimit specifies the allowed tag count in a tag set
-type TagLimit int
-
-const (
-	// Tag limit for bucket tagging
-	TagLimitBucket TagLimit = 50
-	// Tag limit for object tagging
-	TagLimitObject TagLimit = 10
-)
-
 // Parses and validates tagging
-func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
+func ParseTagging(data []byte, kind backend.TagSetKind) (map[string]string, error) {
 	// the tags are decoded as pointers to tell a missing
 	// Key or Value element from an empty one
 	var tagging struct {
@@ -874,12 +963,7 @@ func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
 		return nil, s3err.GetAPIError(s3err.ErrMalformedXML)
 	}
 
-	limitErr := s3err.ErrBucketTaggingLimited
-	if limit == TagLimitObject {
-		limitErr = s3err.ErrObjectTaggingLimited
-	}
-
-	tagSet, err := backend.ParseTagSet(tagging.Tags, int(limit), limitErr)
+	tagSet, err := backend.ParseTagSet(tagging.Tags, kind)
 	if err != nil {
 		debuglogger.Logf("invalid tagging: %v", err)
 		return nil, err
@@ -891,7 +975,7 @@ func ParseTagging(data []byte, limit TagLimit) (map[string]string, error) {
 // ConvertTaggingXMLToQueryString parses object tagging XML and converts it into the
 // x-amz-tagging query-string form expected by PutObject requests.
 func ConvertTaggingXMLToQueryString(data []byte) (string, error) {
-	tags, err := ParseTagging(data, TagLimitObject)
+	tags, err := ParseTagging(data, backend.ObjectTagSet)
 	if err != nil {
 		return "", err
 	}
@@ -973,21 +1057,16 @@ func GetInt64(n *int64) int64 {
 
 // ValidateCopySource parses and validates the copy-source of be
 func ValidateCopySource(input string, be backend.Backend) error {
-	copysource, err := url.QueryUnescape(input)
+	bucket, object, _, err := backend.ParseCopySource(input)
 	if err != nil {
-		debuglogger.Logf("invalid copy source encoding: %s", input)
-		return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEncoding, input)
+		debuglogger.Logf("invalid copy source %q: %v", input, err)
+		return err
 	}
 
-	bucket, rest, _ := strings.Cut(copysource, "/")
 	if !IsValidBucketName(bucket) {
 		debuglogger.Logf("invalid copy source bucket: %s", bucket)
 		return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceBucket, input)
 	}
-
-	// cut till the versionId as it's the only query param
-	// that is recognized in copy source
-	object, _, _ := strings.Cut(rest, "?versionId=")
 
 	if !IsObjectNameValid(object, be) {
 		debuglogger.Logf("invalid copy source object: %s", object)
@@ -1046,6 +1125,85 @@ func ValidateVersionId(ctx fiber.Ctx) error {
 		}
 	}
 
+	return nil
+}
+
+// getPartUnsupportedHeaders are the request headers GetPart rejects: it
+// takes no preconditions and no encryption parameters
+var getPartUnsupportedHeaders = []string{
+	"if-match",
+	"if-modified-since",
+	"if-none-match",
+	"if-unmodified-since",
+	"if-range",
+	"x-amz-server-side-encryption",
+	"x-amz-server-side-encryption-aws-kms-key-id",
+	"x-amz-server-side-encryption-bucket-key-enabled",
+	"x-amz-server-side-encryption-context",
+	"x-amz-server-side-encryption-customer-algorithm",
+	"x-amz-server-side-encryption-customer-key",
+	"x-amz-server-side-encryption-customer-key-md5",
+	"x-amz-copy-source",
+}
+
+// getPartUnsupportedQueryParams are the query parameters GetPart rejects: a
+// part is addressed by its upload, and its response headers can't be
+// overridden
+var getPartUnsupportedQueryParams = []string{
+	"response-cache-control",
+	"response-content-disposition",
+	"response-content-encoding",
+	"response-content-language",
+	"response-content-type",
+	"response-expires",
+	"versionId",
+}
+
+// ValidateGetPartParams rejects the request headers and the query
+// parameters GetPart doesn't take, sent with an empty value too. A header is
+// reported before a query parameter.
+func ValidateGetPartParams(ctx fiber.Ctx) error {
+	for _, header := range getPartUnsupportedHeaders {
+		// fasthttp may hold an empty value as a nil slice, so whether the
+		// header is sent is told by the values sent with its name
+		values := ctx.Request().Header.PeekAll(header)
+		if len(values) != 0 {
+			debuglogger.Logf("unsupported request header: %v", header)
+			return s3err.GetUnsupportedHeaderErr(header, string(values[0]))
+		}
+	}
+
+	queryArgs := ctx.Request().URI().QueryArgs()
+	for _, param := range getPartUnsupportedQueryParams {
+		if queryArgs.Has(param) {
+			debuglogger.Logf("unsupported query parameter: %v", param)
+			return s3err.GetUnsupportedQueryParamErr(param, ctx.Query(param))
+		}
+	}
+
+	return nil
+}
+
+// ValidateCopyObjectRangeHeaders returns the error S3 gives a CopyObject
+// sent with a range header, an empty one included: CopyObject copies a whole
+// object, and a part of an object is copied with UploadPartCopy.
+// x-amz-copy-source-range is reported before Range, with the first value sent.
+func ValidateCopyObjectRangeHeaders(ctx fiber.Ctx) error {
+	for _, hdr := range []struct {
+		name string
+		code s3err.InvalidArgErrorCode
+	}{
+		{"X-Amz-Copy-Source-Range", s3err.InvalidArgCopyObjectCopySourceRangeHeader},
+		{"Range", s3err.InvalidArgCopyObjectRangeHeader},
+	} {
+		// fasthttp may hold an empty value as a nil slice, so whether the
+		// header is sent is told by the values sent with its name
+		values := ctx.Request().Header.PeekAll(hdr.name)
+		if len(values) != 0 {
+			debuglogger.Logf("copy object with a %v header: %s", hdr.name, values[0])
+			return s3err.GetInvalidArgumentErr(hdr.code, string(values[0]))
+		}
+	}
 	return nil
 }
 

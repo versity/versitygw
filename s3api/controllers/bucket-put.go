@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
@@ -54,7 +55,7 @@ func (c S3ApiController) PutBucketTagging(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	tagging, err := utils.ParseTagging(ctx.BodyRaw(), utils.TagLimitBucket)
+	tagging, err := utils.ParseTagging(ctx.BodyRaw(), backend.BucketTagSet)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -302,14 +303,6 @@ func (c S3ApiController) PutBucketWebsite(ctx fiber.Ctx) (*Response, error) {
 	}
 
 	body := ctx.BodyRaw()
-	if len(body) > maxWebsiteConfigurationBytes {
-		debuglogger.Logf("the request size exceeded the 128KB limit: %d", len(body))
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, s3err.GetMaxMessageLengthExceeded(maxWebsiteConfigurationBytes)
-	}
 
 	var websiteConfig s3response.WebsiteConfiguration
 	err = xml.Unmarshal(body, &websiteConfig)

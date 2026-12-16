@@ -57,7 +57,7 @@ get_endpoint() {
 }
 
 head_bucket_get_endpoint() {
-  if ! check_param_count_gt "bucket name, params (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket name, params (optional)" 1 $#; then
     return 1
   fi
   local bucket="$1"

@@ -30,11 +30,11 @@ import (
 // while one naming only the account hands the decision to the account's own
 // IAM:
 //
-//   - A session whose role no longer exists, deleted or deleted and
-//     recreated, is refused before either policy is read. It still
-//     authenticates, but nothing else is meant to succeed for it, and a
-//     trust policy naming every principal would otherwise let it mint fresh
-//     credentials and outlive the deletion of its role.
+//   - A session without its role is refused before either policy is read.
+//     Authentication never produces one — a session whose role is gone does
+//     not authenticate at all (iamutil.SessionRole) — so this only fails
+//     closed: a trust policy naming every principal would otherwise let such
+//     a session mint fresh credentials and outlive its role.
 //   - A Deny on either side ends it.
 //   - A trust Allow naming the caller's user ARN, its session ARN, or every
 //     principal is sufficient alone.
@@ -48,8 +48,6 @@ import (
 // externalID and roleSessionName are the request's own values, visible to
 // both sides as sts:ExternalId and sts:RoleSessionName.
 func AuthorizeAssumeRole(ctx fiber.Ctx, identity types.Identity, role *types.Role, externalID, roleSessionName string) bool {
-	// identity.Role is set for a session only while the role it was minted
-	// against still exists.
 	if identity.Session != nil && identity.Role == nil {
 		return false
 	}
@@ -88,8 +86,8 @@ func AuthorizeAssumeRole(ctx fiber.Ctx, identity types.Identity, role *types.Rol
 }
 
 // assumeRoleCaller describes identity in the forms a trust policy's AWS
-// principal can name. AuthorizeAssumeRole has already refused a session that
-// outlived its role. Checking identity.Role again here still keeps such a
+// principal can name. AuthorizeAssumeRole has already refused a session
+// without its role. Checking identity.Role again here still keeps such a
 // session from being named by its old ARNs, so it can never pick up trust
 // granted to a later role of the same name.
 func assumeRoleCaller(identity types.Identity) policy.AssumeRoleCaller {

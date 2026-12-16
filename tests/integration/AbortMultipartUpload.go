@@ -265,8 +265,10 @@ func AbortMultipartUpload_if_match_initiated_time(s *S3Conf) error {
 			{nil, nil},
 			// match: success case
 			{initiated, nil},
-			// should ignore future dates
-			{getPtr(initiated.AddDate(1, 0, 0)), nil},
+			// a future date can't match
+			{getPtr(initiated.AddDate(1, 0, 0)), s3err.GetAPIError(s3err.ErrPreconditionFailed)},
+			// nor can a year-0001 date
+			{getPtr(time.Time{}), s3err.GetAPIError(s3err.ErrPreconditionFailed)},
 			// should fail if the initiated date doesn't match
 			{getPtr(initiated.AddDate(-1, 0, 1)), s3err.GetAPIError(s3err.ErrPreconditionFailed)},
 		} {
@@ -286,5 +288,113 @@ func AbortMultipartUpload_if_match_initiated_time(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+func AbortMultipartUpload_if_match_initiated_time_date_formats(s *S3Conf) error {
+	testName := "AbortMultipartUpload_if_match_initiated_time_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		header := "X-Amz-If-Match-Initiated-Time"
+		for _, format := range ifMatchTimeDateFormats {
+			mp, err := createMp(s3client, bucket, obj)
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			res, err := s3client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+				Bucket: &bucket,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+
+			var initiated *time.Time
+			for _, up := range res.Uploads {
+				if getString(up.UploadId) == getString(mp.UploadId) {
+					initiated = up.Initiated
+					break
+				}
+			}
+			if initiated == nil {
+				return fmt.Errorf("%s: the multipart upload is not listed", format.name)
+			}
+
+			if format.result != ifMatchTimeExact {
+				expected := s3err.GetAPIError(s3err.ErrInvalidDate)
+				if format.result == ifMatchTimeYearAsWritten {
+					expected = s3err.GetAPIError(s3err.ErrPreconditionFailed)
+				}
+				value := format.format(*initiated)
+				ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+				_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+					Bucket:   &bucket,
+					Key:      &obj,
+					UploadId: mp.UploadId,
+				}, withRequestHeader(header, value))
+				cancel()
+				if err := checkApiErr(err, expected); err != nil {
+					return fmt.Errorf("%s %q: %w", format.name, value, err)
+				}
+
+				// the upload is kept, so an unconditional abort succeeds
+				ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+				_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+					Bucket:   &bucket,
+					Key:      &obj,
+					UploadId: mp.UploadId,
+				})
+				cancel()
+				if err != nil {
+					return fmt.Errorf("%s %q: expected the upload to be kept: %w", format.name, value, err)
+				}
+				continue
+			}
+
+			// a date a second before the initiated time fails the
+			// precondition, and the initiated time itself aborts the upload
+			value := format.format(initiated.Add(-time.Second))
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+				Bucket:   &bucket,
+				Key:      &obj,
+				UploadId: mp.UploadId,
+			}, withRequestHeader(header, value))
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrPreconditionFailed)); err != nil {
+				return fmt.Errorf("%s %q: %w", format.name, value, err)
+			}
+
+			value = format.format(*initiated)
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+				Bucket:   &bucket,
+				Key:      &obj,
+				UploadId: mp.UploadId,
+			}, withRequestHeader(header, value))
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s %q: expected the upload to be aborted, instead got %w", format.name, value, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func AbortMultipartUpload_if_match_initiated_time_invalid_date_first(s *S3Conf) error {
+	testName := "AbortMultipartUpload_if_match_initiated_time_invalid_date_first"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// an invalid date fails the request ahead of a malformed upload ID
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+			Bucket:   &bucket,
+			Key:      getPtr("my-obj"),
+			UploadId: getPtr("invalid-upload-id"),
+		}, withRequestHeader("X-Amz-If-Match-Initiated-Time", "not-a-date"))
+		cancel()
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidDate))
 	})
 }

@@ -42,6 +42,7 @@ type XattrMeta struct {
 }
 
 var _ RootDirSetter = XattrMeta{}
+var _ TmpFileTester = XattrMeta{}
 
 // WithRootDir returns a copy of x that resolves bucket names against rootdir.
 func (x XattrMeta) WithRootDir(rootdir string) MetadataStorer {
@@ -70,7 +71,7 @@ func (x XattrMeta) path(bucket, object string) (string, error) {
 // RetrieveAttribute retrieves the value of a specific attribute for an object in a bucket.
 func (x XattrMeta) RetrieveAttribute(f *os.File, bucket, object, attribute string) ([]byte, error) {
 	if f != nil {
-		b, err := xattr.FGet(f, xattrPrefix+attribute)
+		b, err := fgetxattr(f, xattrPrefix+attribute)
 		if errors.Is(err, xattr.ENOATTR) {
 			return nil, ErrNoSuchKey
 		}
@@ -91,7 +92,7 @@ func (x XattrMeta) RetrieveAttribute(f *os.File, bucket, object, attribute strin
 // StoreAttribute stores the value of a specific attribute for an object in a bucket.
 func (x XattrMeta) StoreAttribute(f *os.File, bucket, object, attribute string, value []byte) error {
 	if f != nil {
-		err := xattr.FSet(f, xattrPrefix+attribute, value)
+		err := fsetxattr(f, xattrPrefix+attribute, value)
 		if errors.Is(err, syscall.EROFS) {
 			return s3err.GetAPIError(s3err.ErrMethodNotAllowed)
 		}
@@ -194,4 +195,11 @@ func (x XattrMeta) Test(path string) error {
 	}
 
 	return nil
+}
+
+// TestFile checks that an attribute can be set on f, which is discarded
+// afterwards: the probe attribute is not removed. The value is not empty,
+// like the ones set on objects.
+func (x XattrMeta) TestFile(f *os.File) error {
+	return fsetxattr(f, xattrPrefix+"probe", []byte("1"))
 }

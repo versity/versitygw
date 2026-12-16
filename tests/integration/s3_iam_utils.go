@@ -34,6 +34,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	iamtypes "github.com/versity/versitygw/iamapi/types"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -502,7 +504,7 @@ func newRoleSession(root *iam.Client, s *S3Conf, rolePolicies map[string]string,
 		return nil, nil, err
 	}
 	// The role may already have been deleted by the test itself
-	// (S3IAMSession_deleted_role_denies); cleanup tolerates that.
+	// (S3IAMSession_deleted_role_invalidates_session); cleanup tolerates that.
 	cleanup := func() {
 		cleanupRole()
 		cleanupAssumer()
@@ -820,4 +822,267 @@ func getCallerIdentityWithSessionCreds(cfg S3Conf, access, secret, token string)
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 	defer cancel()
 	return sts.NewFromConfig(stsCfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+}
+
+// AWS revokes a role's existing sessions, as the IAM console's "Revoke
+// active sessions" does, with an inline policy named AWSRevokeOlderSessions
+// that denies everything under DateLessThan on aws:TokenIssueTime, the
+// moment a session's credentials were issued. A session's issue time is a
+// whole second, read back as AWS documents it: the session's Expiration less
+// its DurationSeconds. The revocation helpers below always put the cutoff a
+// whole second past the issue time of the sessions it revokes, so the
+// timestamps a test compares are never closer than that.
+
+// revokeSessionDurationSeconds is how long the sessions
+// assumeRoleSessionWithIssueTime mints last.
+const revokeSessionDurationSeconds = 900
+
+// revokeOlderSessionsPolicyName is the name the IAM console gives the policy.
+const revokeOlderSessionsPolicyName = "AWSRevokeOlderSessions"
+
+// revokeOlderSessionsDoc is the policy the IAM console attaches to revoke
+// the sessions issued before cutoff.
+func revokeOlderSessionsDoc(cutoff time.Time) string {
+	return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["*"],"Resource":["*"],` +
+		`"Condition":{"DateLessThan":{"aws:TokenIssueTime":"` + cutoff.UTC().Format(time.RFC3339) + `"}}}]}`
+}
+
+// assumeRoleSessionWithIssueTime has assumer assume roleName for
+// revokeSessionDurationSeconds, and returns the session along with its issue
+// time.
+func assumeRoleSessionWithIssueTime(s *S3Conf, assumer *s3IAMPrincipal, roleName string) (*s3IAMPrincipal, time.Time, error) {
+	out, err := assumeRoleAs(assumer, &sts.AssumeRoleInput{
+		RoleArn:         aws.String(roleArnFor(roleName)),
+		RoleSessionName: aws.String("revoke-" + genRandString(8)),
+		DurationSeconds: aws.Int32(revokeSessionDurationSeconds),
+	})
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("caller=%s: AssumeRole %s: %w", assumer.arn, roleName, err)
+	}
+	session := roleSession(s, roleName, out)
+	session.assumedBy = assumer
+	issued := aws.ToTime(out.Credentials.Expiration).Add(-revokeSessionDurationSeconds * time.Second)
+	return session, issued, nil
+}
+
+// revokeRoleSessionsIssuedBy attaches AWSRevokeOlderSessions to roleName
+// with a cutoff a second past issued, so it revokes every session issued up
+// to that second, and returns the cutoff once the clock has passed it: a
+// session minted from then on is issued at or after the cutoff.
+func revokeRoleSessionsIssuedBy(root *iam.Client, roleName string, issued time.Time) (time.Time, error) {
+	cutoff := issued.Add(time.Second)
+	if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+		RoleName:       aws.String(roleName),
+		PolicyName:     aws.String(revokeOlderSessionsPolicyName),
+		PolicyDocument: aws.String(revokeOlderSessionsDoc(cutoff)),
+	}); err != nil {
+		return time.Time{}, fmt.Errorf("attach %s to role %s: %w", revokeOlderSessionsPolicyName, roleName, err)
+	}
+	waitUntilPast(cutoff)
+	return cutoff, nil
+}
+
+// requireIssuedSince reports an error unless the session named name was
+// issued at or after cutoff. A failure means the gateway's clock and the
+// test's disagree, and the rest of the test would not show anything.
+func requireIssuedSince(name string, issued, cutoff time.Time) error {
+	if issued.Before(cutoff) {
+		return fmt.Errorf("%s was issued at %s, before the cutoff %s it was minted after: the gateway's clock lags the test's",
+			name, issued.UTC().Format(time.RFC3339), cutoff.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// requireS3Access checks principal's GetObject of "obj" in bucket, signed in
+// the request's header and presigned, and its browser POST upload of
+// "posted". With a nil deny each must succeed. Otherwise each must be
+// refused with the error deny builds from the request's action and resource.
+func requireS3Access(s *S3Conf, bucket string, principal *s3IAMPrincipal, deny func(action, resource string) s3err.S3Error) error {
+	getArn := objectArn(bucket, "obj")
+
+	if deny == nil {
+		if err := getObjectAllowed(principal, bucket, "obj"); err != nil {
+			return err
+		}
+	} else if err := getObjectDenied(principal, bucket, "obj", deny(actS3GetObject, getArn)); err != nil {
+		return fmt.Errorf("%s: GetObject: %w", principal.arn, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	presigned, err := s3.NewPresignClient(principal.client).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+	cancel()
+	if err != nil {
+		return fmt.Errorf("presign: %w", err)
+	}
+	resp, err := sendPresigned(s, presigned.Method, presigned.URL)
+	if err != nil {
+		return err
+	}
+	if deny == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s: presigned GetObject: expected status 200, got %d", principal.arn, resp.StatusCode)
+		}
+	} else if err := checkHTTPResponseApiErr(resp, deny(actS3GetObject, getArn)); err != nil {
+		return fmt.Errorf("%s: presigned GetObject: %w", principal.arn, err)
+	}
+
+	post := PostRequestConfig{bucket: bucket, key: "posted", s3Conf: &principal.conf, fileContent: []byte("data")}
+	if principal.sessionToken != "" {
+		post.extraFields = map[string]string{"x-amz-security-token": principal.sessionToken}
+		post.policyConditions = []any{map[string]string{"x-amz-security-token": principal.sessionToken}}
+	}
+	resp, err = sendPostObject(post)
+	if err != nil {
+		return err
+	}
+	if deny == nil {
+		if err := checkPostObjectSuccess(resp); err != nil {
+			return fmt.Errorf("%s: POST upload: %w", principal.arn, err)
+		}
+		return nil
+	}
+	if err := checkHTTPResponseApiErr(resp, deny(actS3PutObject, objectArn(bucket, "posted"))); err != nil {
+		return fmt.Errorf("%s: POST upload: %w", principal.arn, err)
+	}
+	return nil
+}
+
+// The helpers below serve the tests of stateless sessions, in
+// iam_stateless_sessions.go and s3_iam_stateless_sessions.go.
+
+const statelessSessionSkipReason = "needs an IAM service that issues stateless sessions, and its key file given as --iam-session-token-keys"
+
+// statelessSessions reports whether the tests were told that the IAM service
+// under test issues stateless sessions.
+func (c *S3Conf) statelessSessions() bool {
+	return c.sessionTokenKeyFile != ""
+}
+
+// sessionTokenKeys loads the session token keys of the IAM service under
+// test, with which a test seals session tokens of its own.
+func (c *S3Conf) sessionTokenKeys() (*sessiontoken.Keyring, error) {
+	keys, err := sessiontoken.NewKeyring(sessiontoken.FileSource(c.sessionTokenKeyFile))
+	if err != nil {
+		return nil, fmt.Errorf("load the session token keys of the IAM service: %w", err)
+	}
+	return keys, nil
+}
+
+// iamStatelessActionHandler is iamActionHandler for a test of stateless
+// sessions: it skips the test unless the IAM service issues them, and hands
+// the test the service's session token keys.
+func iamStatelessActionHandler(s *S3Conf, testName string, handler func(root *iam.Client, keys *sessiontoken.Keyring) error) error {
+	if !s.statelessSessions() {
+		skipF("%v: %v", testName, statelessSessionSkipReason)
+		return nil
+	}
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		keys, err := s.sessionTokenKeys()
+		if err != nil {
+			return err
+		}
+		return handler(root, keys)
+	})
+}
+
+// foreignSessionTokenKeys returns session token keys the IAM service under
+// test does not hold, as anyone could make.
+func foreignSessionTokenKeys() (*sessiontoken.Keyring, error) {
+	key, err := sessiontoken.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	return sessiontoken.NewKeyring(func() ([]byte, error) { return []byte(key), nil })
+}
+
+// sealedSessionOf seals a session of role with keys, as the IAM service
+// seals one, and returns the principal its credentials would authenticate
+// as. The session was issued at issued and expires at expiration, which
+// the service cannot be asked for: it issues no session shorter than 15
+// minutes, and none in the past.
+func sealedSessionOf(s *S3Conf, keys *sessiontoken.Keyring, role *iamRoleRef, issued, expiration time.Time) (*s3IAMPrincipal, error) {
+	sessionName := "sealed-" + genRandString(8)
+	session := iamtypes.Session{
+		AccessKeyId:     "ASIA" + strings.ToUpper(genRandString(16)),
+		SecretAccessKey: genRandString(40),
+		RoleArn:         role.arn,
+		RoleName:        role.name,
+		RoleID:          role.id,
+		RoleSessionName: sessionName,
+		CreateDate:      issued.UTC().Truncate(time.Second),
+		Expiration:      expiration.UTC().Truncate(time.Second),
+	}
+	token, err := keys.Seal(session, 0)
+	if err != nil {
+		return nil, fmt.Errorf("seal a session token: %w", err)
+	}
+
+	conf := *s
+	conf.awsID = session.AccessKeyId
+	conf.awsSecret = session.SecretAccessKey
+	return &s3IAMPrincipal{
+		name:         role.name,
+		arn:          assumedRoleArnFor(role.name, sessionName),
+		conf:         conf,
+		client:       s3ClientWithSessionCreds(s, session.AccessKeyId, session.SecretAccessKey, token),
+		sessionToken: token,
+	}, nil
+}
+
+// iamRoleRef is what a session records of its role.
+type iamRoleRef struct {
+	name, arn, id string
+}
+
+// newStatelessTestRole creates a role caller may assume, carrying policy
+// as its inline permission policy when policy is not empty.
+func newStatelessTestRole(root *iam.Client, caller *s3IAMPrincipal, policy string) (*iamRoleRef, func(), error) {
+	roleName := newIAMRoleName()
+	out, err := createIAMRole(root, &iam.CreateRoleInput{
+		RoleName:                 aws.String(roleName),
+		AssumeRolePolicyDocument: aws.String(trustAllowingAWS(caller.arn)),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("create role: %w", err)
+	}
+	cleanup := func() { deleteIAMRoleAndPolicies(root, roleName) }
+	if policy != "" {
+		if _, err := putIAMRolePolicy(root, &iam.PutRolePolicyInput{
+			RoleName: aws.String(roleName), PolicyName: aws.String("p"), PolicyDocument: aws.String(policy),
+		}); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("attach role policy: %w", err)
+		}
+	}
+	return &iamRoleRef{name: roleName, arn: aws.ToString(out.Role.Arn), id: aws.ToString(out.Role.RoleId)}, cleanup, nil
+}
+
+// changedSessionToken returns token with one character in its middle
+// replaced, which leaves it well-formed and no longer what the key sealed.
+func changedSessionToken(token string) string {
+	changed := []byte(token)
+	if i := len(changed) / 2; changed[i] == 'A' {
+		changed[i] = 'B'
+	} else {
+		changed[i] = 'A'
+	}
+	return string(changed)
+}
+
+// getCallerIdentityAs calls STS GetCallerIdentity signed with principal's
+// credentials.
+func getCallerIdentityAs(s *S3Conf, principal *s3IAMPrincipal) (*sts.GetCallerIdentityOutput, error) {
+	return getCallerIdentityWithSessionCreds(*s, principal.conf.awsID, principal.conf.awsSecret, principal.sessionToken)
+}
+
+// getRoleAs calls IAM GetRole on roleName signed with principal's
+// credentials.
+func getRoleAs(principal *s3IAMPrincipal, roleName string) error {
+	cfg := principal.conf.iamConfig()
+	cfg.Credentials = credentials.NewStaticCredentialsProvider(principal.conf.awsID, principal.conf.awsSecret, principal.sessionToken)
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	_, err := iam.NewFromConfig(cfg).GetRole(ctx, &iam.GetRoleInput{RoleName: &roleName})
+	return err
 }

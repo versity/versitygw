@@ -144,6 +144,27 @@ func TestS3ApiController_AbortMultipartUpload(t *testing.T) {
 		output testOutput
 	}{
 		{
+			name: "invalid x-amz-if-match-initiated-time ahead of a malformed upload id",
+			input: testInput{
+				locals:       accessDeniedLocals,
+				extraMockErr: s3err.GetNoSuchUploadErr("bad"),
+				queries: map[string]string{
+					"uploadId": "bad",
+				},
+				headers: map[string]string{
+					"X-Amz-If-Match-Initiated-Time": "2026-12-03T09:25:13Z",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetAPIError(s3err.ErrInvalidDate),
+			},
+		},
+		{
 			name: "malformed upload id",
 			input: testInput{
 				locals:       accessDeniedLocals,
@@ -232,6 +253,7 @@ func TestS3ApiController_AbortMultipartUpload(t *testing.T) {
 				ctxInputs{
 					locals:  tt.input.locals,
 					queries: tt.input.queries,
+					headers: tt.input.headers,
 				})
 		})
 	}
@@ -261,6 +283,58 @@ func TestS3ApiController_DeleteObject(t *testing.T) {
 					},
 				},
 				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgEmptyVersionId, ""),
+			},
+		},
+		{
+			name: "invalid x-amz-if-match-last-modified-time ahead of authorization",
+			input: testInput{
+				locals: accessDeniedLocals,
+				headers: map[string]string{
+					"X-Amz-If-Match-Last-Modified-Time": "not-a-date",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetAPIError(s3err.ErrInvalidDate),
+			},
+		},
+		{
+			name: "invalid x-amz-if-match-last-modified-time ahead of an invalid x-amz-if-match-size",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-If-Match-Last-Modified-Time": "Thu, 03 Dec 2026 09:25:13 UTC",
+					"X-Amz-If-Match-Size":               "abc",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetAPIError(s3err.ErrInvalidDate),
+			},
+		},
+		{
+			name: "invalid x-amz-if-match-size",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-If-Match-Size": "-1",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetAPIError(s3err.ErrInvalidSize),
 			},
 		},
 		{

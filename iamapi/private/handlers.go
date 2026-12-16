@@ -50,7 +50,7 @@ func (p *PrivateAPI) handleDeriveSigningKey(ctx fiber.Ctx) error {
 		return errMalformedRequestBody
 	}
 
-	identity, secret, err := resolvePrivateIdentity(ctx.Context(), p.store, req.AccessKeyID, req.SessionToken)
+	identity, secret, err := resolvePrivateIdentity(ctx.Context(), p.store, p.sessionKeys, req.AccessKeyID, req.SessionToken)
 	if err != nil {
 		return mapResolveError(err)
 	}
@@ -61,12 +61,12 @@ func (p *PrivateAPI) handleDeriveSigningKey(ctx fiber.Ctx) error {
 		DerivedKey:   derivedKey,
 		PrincipalArn: iammiddleware.CallerArn(*identity),
 	}
-	// The role ARN comes from the session rather than from the role the
-	// store holds now: a session outliving its role keeps authenticating,
-	// and it still belongs to the role it was minted against.
+	// A session resolves only while the role it was minted against exists,
+	// so the role ARN it captured is that role's current ARN.
 	if identity.Session != nil {
 		resp.RoleArn = identity.Session.RoleArn
 		resp.Expiration = identity.Session.Expiration
+		resp.TokenIssueTime = identity.Session.CreateDate
 	}
 
 	return ctx.JSON(resp)
@@ -97,10 +97,9 @@ func (p *PrivateAPI) recordDataPlaneUsage(ctx fiber.Ctx, identity types.Identity
 			debuglogger.Logf("failed to record access key last-used metadata for %q: %v", req.AccessKeyID, err)
 		}
 	}
-	// identity.Role is set only when the session's role still exists and is
-	// still the one the session was minted against, so a session outliving
-	// its role records nothing rather than attributing its use to a
-	// same-named replacement — same rule as the control plane.
+	// A session resolves only while the very role it was minted against
+	// exists, so its use is never attributed to a same-named replacement —
+	// same rule as the control plane.
 	if identity.Role != nil {
 		if err := p.store.RecordRoleUsage(ctx.Context(), identity.Role.RoleName, req.Region, now); err != nil {
 			debuglogger.Logf("failed to record role last-used metadata for %q: %v", identity.Role.RoleName, err)
@@ -178,7 +177,7 @@ func (p *PrivateAPI) handleEvaluatePolicy(ctx fiber.Ctx) error {
 		return errMalformedRequestBody
 	}
 
-	identity, _, err := resolvePrivateIdentity(ctx.Context(), p.store, req.AccessKeyID, req.SessionToken)
+	identity, _, err := resolvePrivateIdentity(ctx.Context(), p.store, p.sessionKeys, req.AccessKeyID, req.SessionToken)
 	if err != nil {
 		return mapResolveError(err)
 	}

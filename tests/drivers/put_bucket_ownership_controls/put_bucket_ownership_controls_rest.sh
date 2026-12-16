@@ -19,7 +19,7 @@ source ./tests/drivers/head_bucket/head_bucket_rest.sh
 # params:  client, bucket name(s)
 # return 0 for success, 1 for failure
 setup_buckets() {
-  if ! check_param_count_gt "minimum of 1 bucket name" 1 $#; then
+  if ! check_param_count_ge "minimum of 1 bucket name" 1 $#; then
     return 1
   fi
   for name in "$@"; do

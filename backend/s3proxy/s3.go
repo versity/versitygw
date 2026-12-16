@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/internal/novaluesclient"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -102,14 +105,21 @@ func New(ctx context.Context, access, secret, endpoint, region, metaBucket strin
 }
 
 func (s *S3Proxy) validate(ctx context.Context) error {
-	if s.metaBucket != "" && !s.bucketExists(ctx, s.metaBucket) {
+	if s.metaBucket == "" {
+		return nil
+	}
+	exists, err := s.bucketExists(ctx, s.metaBucket)
+	if err != nil {
+		return fmt.Errorf("check the provided meta bucket: %w", err)
+	}
+	if !exists {
 		return fmt.Errorf("the provided meta bucket doesn't exist")
 	}
 	return nil
 }
 
-// StoresDotSegmentKeys reports true: the keys are passed on to the S3 service.
-func (s *S3Proxy) StoresDotSegmentKeys() bool {
+// StoresKeysVerbatim reports true: the keys are passed on to the S3 service.
+func (s *S3Proxy) StoresKeysVerbatim() bool {
 	return true
 }
 
@@ -214,16 +224,83 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 
 	if s.metaBucket != "" {
 		data, err := s.getMetaBucketObjData(ctx, *input.Bucket, metaPrefixAcl, true)
-		if err == nil {
-			acl, err := auth.ParseACL(data)
-			if err != nil {
-				return err
+		hasAcl := err == nil
+		if !hasAcl && !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			// only a missing acl means the name may be free, any other
+			// error leaves it unknown
+			return handleError(err)
+		}
+
+		// When the upstream bucket exists, the name is taken, with or
+		// without an acl: a bucket without one (created directly on the
+		// upstream, or whose acl was removed by the race below) is root
+		// owned. Otherwise any meta objects outlived the bucket (the
+		// cleanup after DeleteBucket was missed, or the bucket was
+		// deleted upstream): remove them so the name can be reused.
+		//
+		// With several gateways sharing the meta bucket this is racy:
+		// nothing ties the HeadBucket 404 to the deletes that follow,
+		// so another gateway can create the same name in between, and
+		// this cleanup (or the one in DeleteBucket) removes the new
+		// bucket's acl. A live bucket without an acl is treated as
+		// root owned, so these acl deletes fail closed: its creator
+		// loses access rather than someone else gaining it. A config
+		// write authorized against the old acl that lands after the
+		// name is recreated is not covered by this. Closing the
+		// window fully needs a lock shared by the gateways.
+		exists, err := s.bucketExists(ctx, *input.Bucket)
+		// a bucket the backend's upstream account can use
+		reachable := exists
+		if err != nil {
+			// HEAD errors have no body. A 403 (the bucket is
+			// owned by another upstream account) or a 301 (it is
+			// in another region) means the bucket exists. Any
+			// other error (throttling, 5xx, transport) leaves it
+			// unknown: it is an upstream fault, so it is not
+			// passed through with a code derived from the status.
+			var re *awshttp.ResponseError
+			if !errors.As(err, &re) {
+				debuglogger.Logf("create bucket %q: head bucket: %v", *input.Bucket, err)
+				return s3err.GetAPIError(s3err.ErrInternalError)
+			}
+			switch re.HTTPStatusCode() {
+			case http.StatusForbidden, http.StatusMovedPermanently:
+				exists = true
+			case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+				debuglogger.Logf("create bucket %q: head bucket status %d: %v", *input.Bucket, re.HTTPStatusCode(), err)
+				return s3err.GetAPIError(s3err.ErrServiceUnavailable)
+			default:
+				debuglogger.Logf("create bucket %q: head bucket status %d: %v", *input.Bucket, re.HTTPStatusCode(), err)
+				return s3err.GetAPIError(s3err.ErrInternalError)
+			}
+		}
+		if exists {
+			var owner string
+			if hasAcl {
+				existing, err := auth.ParseACL(data)
+				if err != nil {
+					return err
+				}
+				owner = existing.Owner
+			}
+			// root owns an existing bucket without an acl only when
+			// its upstream account can use it: a 403 or 301 is a
+			// bucket of another upstream account or region
+			if owner == "" && (hasAcl || reachable) {
+				owner, _ = ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string)
 			}
 
-			if acl.Owner == acct.Access {
+			if owner != "" && owner == acct.Access {
 				return s3err.GetBucketErr(s3err.ErrBucketAlreadyOwnedByYou, *input.Bucket)
 			}
 			return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, *input.Bucket)
+		}
+
+		if hasAcl {
+			err = s.deleteBucketMeta(ctx, *input.Bucket)
+			if err != nil {
+				return handleError(err)
+			}
 		}
 	}
 
@@ -251,9 +328,15 @@ func (s *S3Proxy) CreateBucket(ctx context.Context, input *s3.CreateBucketInput,
 		return handleError(err)
 	}
 
-	// Store bucket default acl
 	if s.metaBucket != "" {
-		err = s.putMetaBucketObj(ctx, *input.Bucket, acl, metaPrefixAcl)
+		// a policy, cors or website object can exist without an acl
+		// beside it (a partly failed cleanup, or a write racing a delete):
+		// clear them so the new bucket doesn't inherit them
+		err = s.deleteMetaObjs(ctx, *input.Bucket, metaPrefixPolicy, metaPrefixCors, metaPrefixWebsite)
+		if err == nil {
+			// Store bucket default acl
+			err = s.putMetaBucketObj(ctx, *input.Bucket, acl, metaPrefixAcl)
+		}
 		if err != nil {
 			// attempt to cleanup
 			_ = s.DeleteBucket(ctx, *input.Bucket)
@@ -271,7 +354,20 @@ func (s *S3Proxy) DeleteBucket(ctx context.Context, bucket string) error {
 	_, err := s.client.DeleteBucket(ctx, &s3.DeleteBucketInput{
 		Bucket: &bucket,
 	})
-	return handleError(err)
+	if err != nil {
+		return handleError(err)
+	}
+	// only after the upstream delete succeeded, so a failed delete
+	// (e.g. BucketNotEmpty) keeps the bucket's acl and configuration.
+	// The bucket is gone at this point, so a cleanup failure is only
+	// logged: returning it would tell the client the bucket still exists.
+	// The acl is deleted last, so whatever is left behind is removed by
+	// the next CreateBucket for the name.
+	err = s.deleteBucketMeta(ctx, bucket)
+	if err != nil {
+		debuglogger.Logf("delete bucket %q meta objects: %v", bucket, err)
+	}
+	return nil
 }
 
 func (s *S3Proxy) PutBucketOwnershipControls(ctx context.Context, bucket string, ownership types.ObjectOwnership) error {
@@ -368,9 +464,6 @@ func (s *S3Proxy) ListObjectVersions(ctx context.Context, input *s3.ListObjectVe
 	}
 	if input.VersionIdMarker != nil && *input.VersionIdMarker == "" {
 		input.VersionIdMarker = nil
-	}
-	if input.MaxKeys != nil && *input.MaxKeys == 0 {
-		input.MaxKeys = nil
 	}
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
@@ -561,9 +654,6 @@ func (s *S3Proxy) CompleteMultipartUpload(ctx context.Context, input *s3.Complet
 	if input.IfNoneMatch != nil && *input.IfNoneMatch == "" {
 		input.IfNoneMatch = nil
 	}
-	if input.MpuObjectSize != nil && *input.MpuObjectSize == 0 {
-		input.MpuObjectSize = nil
-	}
 	if input.SSECustomerAlgorithm != nil && *input.SSECustomerAlgorithm == "" {
 		input.SSECustomerAlgorithm = nil
 	}
@@ -620,9 +710,6 @@ func (s *S3Proxy) AbortMultipartUpload(ctx context.Context, input *s3.AbortMulti
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
 	}
-	if input.IfMatchInitiatedTime != nil && (*input.IfMatchInitiatedTime).Equal(defTime) {
-		input.IfMatchInitiatedTime = nil
-	}
 	_, err := s.client.AbortMultipartUpload(ctx, input)
 	return handleError(err)
 }
@@ -664,9 +751,6 @@ func (s *S3Proxy) ListMultipartUploads(ctx context.Context, input *s3.ListMultip
 	}
 	if input.KeyMarker != nil && *input.KeyMarker == "" {
 		input.KeyMarker = nil
-	}
-	if input.MaxUploads != nil && *input.MaxUploads == 0 {
-		input.MaxUploads = nil
 	}
 	if input.Prefix != nil && *input.Prefix == "" {
 		input.Prefix = nil
@@ -723,9 +807,6 @@ func (s *S3Proxy) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3re
 	}
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
-	}
-	if input.MaxParts != nil && *input.MaxParts == 0 {
-		input.MaxParts = nil
 	}
 	if input.PartNumberMarker != nil && *input.PartNumberMarker == "" {
 		input.PartNumberMarker = nil
@@ -804,6 +885,21 @@ func (s *S3Proxy) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3re
 	}, nil
 }
 
+// upstreamUploadOptions streams the unseekable body with an unsigned payload.
+// When the client sent no checksum, it also keeps the SDK from adding its
+// default CRC32, so the upstream answers as it would answer the client directly.
+func upstreamUploadOptions(algo types.ChecksumAlgorithm) []func(*s3.Options) {
+	optFns := []func(*s3.Options){
+		s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
+	}
+	if algo == "" {
+		optFns = append(optFns, func(o *s3.Options) {
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		})
+	}
+	return optFns
+}
+
 func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s3.UploadPartOutput, error) {
 	if *input.Bucket == s.metaBucket {
 		return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -854,12 +950,44 @@ func (s *S3Proxy) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s
 		input.SSECustomerKeyMD5 = nil
 	}
 
-	// streaming backend is not seekable,
-	// use unsigned payload for streaming ops
-	output, err := s.client.UploadPart(ctx, input, s3.WithAPIOptions(
-		v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware,
-	))
+	output, err := s.client.UploadPart(ctx, input, upstreamUploadOptions(input.ChecksumAlgorithm)...)
 	return output, handleError(err)
+}
+
+// checkSourceBucketOwner verifies x-amz-source-expected-bucket-owner against the
+// gateway ACL of the copy source bucket. The value names a gateway account, which
+// means nothing to the upstream service, so callers must not forward it.
+// Unlike POSIX, this check runs before the upstream sees the request, so a wrong
+// owner returns AccessDenied where POSIX would report NoSuchBucket (or, for
+// UploadPartCopy, NoSuchUpload).
+func (s *S3Proxy) checkSourceBucketOwner(ctx context.Context, copySource, expected *string) error {
+	if expected == nil || *expected == "" {
+		return nil
+	}
+
+	srcBucket, _, _, err := backend.ParseCopySource(backend.GetStringFromPtr(copySource))
+	if err != nil {
+		return err
+	}
+
+	data, err := s.getMetaBucketObjData(ctx, srcBucket, metaPrefixAcl, false)
+	if err != nil {
+		return handleError(err)
+	}
+	acl, err := auth.ParseACL(data)
+	if err != nil {
+		return err
+	}
+	if acl.Owner == "" {
+		if rootAccessKey, ok := ctx.Value(string(httpctx.ContextKeyRootAccessKey)).(string); ok {
+			acl.Owner = rootAccessKey
+		}
+	}
+	if acl.Owner != *expected {
+		return s3err.GetAPIError(s3err.ErrAccessDenied)
+	}
+
+	return nil
 }
 
 func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInput) (s3response.CopyPartResult, error) {
@@ -893,9 +1021,6 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
 	}
-	if input.ExpectedSourceBucketOwner != nil && *input.ExpectedSourceBucketOwner == "" {
-		input.ExpectedSourceBucketOwner = nil
-	}
 	if input.SSECustomerAlgorithm != nil && *input.SSECustomerAlgorithm == "" {
 		input.SSECustomerAlgorithm = nil
 	}
@@ -905,6 +1030,11 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 	if input.SSECustomerKeyMD5 != nil && *input.SSECustomerKeyMD5 == "" {
 		input.SSECustomerKeyMD5 = nil
 	}
+
+	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	input.ExpectedSourceBucketOwner = nil
 
 	output, err := s.client.UploadPartCopy(ctx, input)
 	if err != nil {
@@ -1041,8 +1171,6 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		}
 	}
 
-	// streaming backend is not seekable,
-	// use unsigned payload for streaming ops
 	output, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:                    input.Bucket,
 		Key:                       input.Key,
@@ -1084,9 +1212,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		SSEKMSEncryptionContext:   input.SSEKMSEncryptionContext,
 		SSEKMSKeyId:               input.SSEKMSKeyId,
 		WebsiteRedirectLocation:   input.WebsiteRedirectLocation,
-	}, s3.WithAPIOptions(
-		v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware,
-	))
+	}, upstreamUploadOptions(input.ChecksumAlgorithm)...)
 	if err != nil {
 		return s3response.PutObjectOutput{}, handleError(err)
 	}
@@ -1109,6 +1235,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		ChecksumXXHASH64:  output.ChecksumXXHASH64,
 		ChecksumXXHASH3:   output.ChecksumXXHASH3,
 		ChecksumXXHASH128: output.ChecksumXXHASH128,
+		ChecksumType:      output.ChecksumType,
 		Size:              output.Size,
 
 		SSECustomerAlgorithm: output.SSECustomerAlgorithm,
@@ -1173,6 +1300,13 @@ func (s *S3Proxy) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s
 	}
 
 	out, err := s.client.HeadObject(ctx, input)
+	if dm, ok := getUpstreamDeleteMarker(err, http.MethodHead); ok {
+		return &s3.HeadObjectOutput{
+			DeleteMarker: aws.Bool(true),
+			VersionId:    dm.versionId,
+			LastModified: dm.lastModified,
+		}, dm.err
+	}
 	return out, handleError(err)
 }
 
@@ -1233,8 +1367,60 @@ func (s *S3Proxy) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 	}
 
 	output, err := s.client.GetObject(ctx, input)
+	if dm, ok := getUpstreamDeleteMarker(err, http.MethodGet); ok {
+		return &s3.GetObjectOutput{
+			DeleteMarker: aws.Bool(true),
+			VersionId:    dm.versionId,
+			LastModified: dm.lastModified,
+		}, dm.err
+	}
 	if err != nil {
 		return nil, handleError(err)
+	}
+
+	return output, nil
+}
+
+func (s *S3Proxy) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	if *input.Bucket == s.metaBucket {
+		return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
+	}
+	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
+		input.ExpectedBucketOwner = nil
+	}
+	if input.Range != nil && *input.Range == "" {
+		input.Range = nil
+	}
+
+	output, err := s.client.GetPart(ctx, input)
+	if err != nil {
+		err = handleError(err)
+		apiErr, ok := err.(s3err.APIError)
+		if !ok {
+			return nil, err
+		}
+
+		// An error about a part of an upload that exists comes with an empty
+		// output, which has the caller authorize the request before it
+		// reports the error. S3 sends neither the upload's status nor its
+		// version ID with an error, so the request is authorized as for an
+		// upload in progress without a version ID.
+		switch apiErr.Code {
+		case "NoSuchUpload":
+			return nil, s3err.NoSuchUploadError{
+				APIError: apiErr,
+				UploadId: aws.ToString(input.UploadId),
+			}
+		case "NoSuchPart":
+			return &s3.GetPartOutput{}, s3err.NoSuchPartError{
+				APIError:   apiErr,
+				UploadId:   aws.ToString(input.UploadId),
+				PartNumber: aws.ToInt32(input.PartNumber),
+			}
+		case "InvalidRange", "UnsupportedOperation", "InvalidObjectState":
+			return &s3.GetPartOutput{}, apiErr
+		}
+		return nil, apiErr
 	}
 
 	return output, nil
@@ -1246,9 +1432,6 @@ func (s *S3Proxy) GetObjectAttributes(ctx context.Context, input *s3.GetObjectAt
 	}
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
-	}
-	if input.MaxParts != nil && *input.MaxParts == 0 {
-		input.MaxParts = nil
 	}
 	if input.PartNumberMarker != nil && *input.PartNumberMarker == "" {
 		input.PartNumberMarker = nil
@@ -1343,12 +1526,6 @@ func (s *S3Proxy) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 	if input.CopySourceSSECustomerKeyMD5 != nil && *input.CopySourceSSECustomerKeyMD5 == "" {
 		input.CopySourceSSECustomerKeyMD5 = nil
 	}
-	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
-		input.ExpectedBucketOwner = nil
-	}
-	if input.ExpectedSourceBucketOwner != nil && *input.ExpectedSourceBucketOwner == "" {
-		input.ExpectedSourceBucketOwner = nil
-	}
 	if input.Expires != nil && *input.Expires == "" {
 		input.Expires = nil
 	}
@@ -1395,6 +1572,10 @@ func (s *S3Proxy) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 		input.WebsiteRedirectLocation = nil
 	}
 
+	if err := s.checkSourceBucketOwner(ctx, input.CopySource, input.ExpectedSourceBucketOwner); err != nil {
+		return s3response.CopyObjectOutput{}, err
+	}
+
 	var expires *time.Time
 	if input.Expires != nil {
 		exp, err := time.Parse(time.RFC1123, *input.Expires)
@@ -1419,8 +1600,6 @@ func (s *S3Proxy) CopyObject(ctx context.Context, input s3response.CopyObjectInp
 			CopySourceSSECustomerAlgorithm: input.CopySourceSSECustomerAlgorithm,
 			CopySourceSSECustomerKey:       input.CopySourceSSECustomerKey,
 			CopySourceSSECustomerKeyMD5:    input.CopySourceSSECustomerKeyMD5,
-			ExpectedBucketOwner:            input.ExpectedBucketOwner,
-			ExpectedSourceBucketOwner:      input.ExpectedSourceBucketOwner,
 			Expires:                        expires,
 			GrantFullControl:               input.GrantFullControl,
 			GrantRead:                      input.GrantRead,
@@ -1496,9 +1675,6 @@ func (s *S3Proxy) ListObjects(ctx context.Context, input *s3.ListObjectsInput) (
 	if input.Marker != nil && *input.Marker == "" {
 		input.Marker = nil
 	}
-	if input.MaxKeys != nil && *input.MaxKeys == 0 {
-		input.MaxKeys = nil
-	}
 	if input.Prefix != nil && *input.Prefix == "" {
 		input.Prefix = nil
 	}
@@ -1535,9 +1711,6 @@ func (s *S3Proxy) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Inpu
 	}
 	if input.ExpectedBucketOwner != nil && *input.ExpectedBucketOwner == "" {
 		input.ExpectedBucketOwner = nil
-	}
-	if input.MaxKeys != nil && *input.MaxKeys == 0 {
-		input.MaxKeys = nil
 	}
 	if input.Prefix != nil && *input.Prefix == "" {
 		input.Prefix = nil
@@ -1576,12 +1749,6 @@ func (s *S3Proxy) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput)
 	}
 	if input.IfMatch != nil && *input.IfMatch == "" {
 		input.IfMatch = nil
-	}
-	if input.IfMatchLastModifiedTime != nil && (*input.IfMatchLastModifiedTime).Equal(defTime) {
-		input.IfMatchLastModifiedTime = nil
-	}
-	if input.IfMatchSize != nil && *input.IfMatchSize == 0 {
-		input.IfMatchSize = nil
 	}
 	if input.MFA != nil && *input.MFA == "" {
 		input.MFA = nil
@@ -1830,11 +1997,50 @@ func (s *S3Proxy) ListBucketsAndOwners(ctx context.Context) ([]s3response.Bucket
 	return buckets, nil
 }
 
-func (s *S3Proxy) bucketExists(ctx context.Context, bucket string) bool {
+// bucketExists reports whether the upstream bucket exists: HeadBucket
+// succeeding means it does, a 404 means it doesn't, and any other error is
+// returned.
+func (s *S3Proxy) bucketExists(ctx context.Context, bucket string) (bool, error) {
 	_, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: &bucket,
 	})
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	var re *awshttp.ResponseError
+	if errors.As(err, &re) && re.HTTPStatusCode() == http.StatusNotFound {
+		return false, nil
+	}
+	return false, err
+}
+
+// deleteBucketMeta removes all of the bucket's objects from the meta bucket,
+// ignoring the ones that don't exist. The acl goes last: CreateBucket only
+// looks for stale objects when the acl exists, so after a partial failure
+// the remaining objects are still found and removed.
+func (s *S3Proxy) deleteBucketMeta(ctx context.Context, bucket string) error {
+	return s.deleteMetaObjs(ctx, bucket, metaPrefixPolicy, metaPrefixCors, metaPrefixWebsite, metaPrefixAcl)
+}
+
+// deleteMetaObjs deletes the bucket's meta objects with the given prefixes,
+// in order, ignoring the ones that don't exist
+func (s *S3Proxy) deleteMetaObjs(ctx context.Context, bucket string, prefixes ...metaPrefix) error {
+	if s.metaBucket == "" {
+		return nil
+	}
+
+	for _, prefix := range prefixes {
+		key := getMetaKey(bucket, prefix)
+		_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: &s.metaBucket,
+			Key:    &key,
+		})
+		if err != nil && !areErrSame(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (s *S3Proxy) putMetaBucketObj(ctx context.Context, bucket string, data []byte, prefix metaPrefix) error {
@@ -1952,6 +2158,43 @@ func handleError(err error) error {
 		return apiErr
 	}
 	return err
+}
+
+// upstreamDeleteMarker is the delete marker that S3 reports in the headers
+// of a GET or HEAD error: a 404 when the current version of the key is a
+// delete marker, a 405 when the request names a delete marker version.
+type upstreamDeleteMarker struct {
+	versionId    *string
+	lastModified *time.Time
+	err          error
+}
+
+// getUpstreamDeleteMarker returns the delete marker reported with err, and
+// false when err doesn't report one. The SDK returns no output with the
+// error, so the marker is read from the response headers.
+func getUpstreamDeleteMarker(err error, method string) (upstreamDeleteMarker, bool) {
+	var re *awshttp.ResponseError
+	if !errors.As(err, &re) || re.Response == nil || re.Response.Response == nil {
+		return upstreamDeleteMarker{}, false
+	}
+	header := re.Response.Header
+	if header.Get("x-amz-delete-marker") != "true" {
+		return upstreamDeleteMarker{}, false
+	}
+
+	dm := upstreamDeleteMarker{err: handleError(err)}
+	if vId := header.Get("x-amz-version-id"); vId != "" {
+		dm.versionId = &vId
+	}
+	if lm, err := http.ParseTime(header.Get("Last-Modified")); err == nil {
+		dm.lastModified = &lm
+	}
+	if re.Response.StatusCode == http.StatusMethodNotAllowed {
+		// keep the resource type and the Allow header of the delete marker
+		dm.err = s3err.GetMethodNotAllowedErr(method, s3err.ResourceTypeDeleteMarker, []string{http.MethodDelete})
+	}
+
+	return dm, true
 }
 
 func convertObjects(objs []types.Object) []s3response.Object {

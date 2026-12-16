@@ -63,6 +63,26 @@ const MaxOIDCProvidersPerAccount = 100
 // the cost of actually creating 1000 sessions to exercise the cap.
 var MaxActiveSessionsPerRole = 1000
 
+// ExpiredSessionRetention is how long a store keeps a session's record after
+// the session expires. An expired session never authenticates, but while its
+// record is kept, a request made with it can be answered the way AWS answers
+// one, with ExpiredToken, rather than as a credential that never existed.
+// AWS can say so for as long as anyone presents the token, since its tokens
+// carry their own expiry, whereas every record kept here costs storage, so
+// this bound is a trade-off. It is long enough to cover a client that is
+// still using its credentials when they run out, and short enough that a
+// role minting the shortest (900-second) sessions as fast as
+// MaxActiveSessionsPerRole allows keeps at most five times that many
+// records.
+const ExpiredSessionRetention = time.Hour
+
+// sessionRetained reports whether a store still keeps session at now. A
+// session it keeps may have expired already; GetSession returns it all the
+// same, and leaves checking its Expiration to the caller.
+func sessionRetained(session types.Session, now time.Time) bool {
+	return now.Before(session.Expiration.Add(ExpiredSessionRetention))
+}
+
 var (
 	ErrUserIDAlreadyExists      = errors.New("iamapi: user id already exists")
 	ErrAccessKeyIDAlreadyExists = errors.New("iamapi: access key id already exists")

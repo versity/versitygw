@@ -72,3 +72,43 @@ func TestAuthorizePublicBucketAccess_GetObjectAttributes(t *testing.T) {
 		})
 	}
 }
+
+// TestAuthorizePublicBucketAccess_GetPart checks that an anonymous GetPart
+// request, authorized before its upload is looked up, needs every action a
+// part can be read with.
+func TestAuthorizePublicBucketAccess_GetPart(t *testing.T) {
+	tests := []struct {
+		name    string
+		actions string
+		allowed bool
+	}{
+		{name: "s3:GetObject alone", actions: `"s3:GetObject"`},
+		{name: "s3:GetObject and s3:GetObjectVersion", actions: `["s3:GetObject","s3:GetObjectVersion"]`},
+		{name: "s3:GetObject and s3:GetIncompleteUpload", actions: `["s3:GetObject","s3:GetIncompleteUpload"]`},
+		{name: "s3:GetObjectVersion and s3:GetIncompleteUpload", actions: `["s3:GetObjectVersion","s3:GetIncompleteUpload"]`},
+		{name: "all three actions", actions: `["s3:GetObject","s3:GetObjectVersion","s3:GetIncompleteUpload"]`, allowed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			be := backendWithBucketPolicy{
+				policy: []byte(`{"Statement":[{"Effect":"Allow","Principal":"*","Action":` + tt.actions + `,"Resource":"arn:aws:s3:::bucket/*"}]}`),
+			}
+
+			var authErr error
+			app := fiber.New()
+			app.Get("/:bucket/*", func(ctx fiber.Ctx) error {
+				authErr = AuthorizePublicBucketAccess(be, metrics.ActionGetPart, auth.GetObjectAction, auth.PermissionRead, "us-east-1", false)(ctx)
+				return nil
+			})
+
+			target := "/bucket/object?part&partNumber=1&uploadId=3c4d1b1e-5c5b-4d6f-9f55-0d3a2b1c4e5f"
+			_, err := app.Test(httptest.NewRequest(http.MethodGet, target, nil))
+			assert.NoError(t, err)
+			if tt.allowed {
+				assert.NoError(t, authErr)
+				return
+			}
+			assert.Equal(t, s3err.GetAPIError(s3err.ErrAccessDenied), authErr)
+		})
+	}
+}

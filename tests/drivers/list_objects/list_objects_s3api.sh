@@ -15,7 +15,7 @@
 # under the License.
 
 list_check_objects_v1() {
-  if ! check_param_count_gt "bucket, expected keys" 1 $#; then
+  if ! check_param_count_ge "bucket, expected keys" 1 $#; then
     return 1
   fi
   if ! response=$(list_objects_s3api_v1 "$1" 2>&1); then
@@ -33,7 +33,7 @@ list_check_objects_v1() {
 }
 
 check_listed_objects() {
-  if ! check_param_count_gt "JSON data, expected keys (if any)" 1 $#; then
+  if ! check_param_count_ge "JSON data, expected keys (if any)" 1 $#; then
     return 1
   fi
   expected_key_count="$(($#-1))"
@@ -84,7 +84,7 @@ check_listed_objects() {
 }
 
 list_check_objects_v2() {
-  if ! check_param_count_gt "bucket, expected keys" 1 $#; then
+  if ! check_param_count_ge "bucket, expected keys" 1 $#; then
     return 1
   fi
   if ! response=$(list_objects_v2 "$1" 2>&1); then

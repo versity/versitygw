@@ -68,7 +68,7 @@ get_object_lock_configuration_rest() {
 }
 
 get_object_lock_configuration_rest_go() {
-  if ! check_param_count_gt "bucket, callback, additional params" 2 $#; then
+  if ! check_param_count_ge "bucket, callback, additional params" 2 $#; then
     return 1
   fi
   local bucket="$1" callback="$2"

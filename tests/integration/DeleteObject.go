@@ -187,6 +187,11 @@ func DeleteObject_conditional_writes(s *S3Conf) error {
 			{getPtr("incorrect_etag"), nil, nil, errPrecond},
 			{nil, getPtr(int64(23234)), nil, errPrecond},
 			{nil, nil, getPtr(time.Now().AddDate(-1, -1, -1)), errPrecond},
+			// a future date can't match
+			{nil, nil, getPtr(time.Now().AddDate(1, 0, 0)), errPrecond},
+			// a zero size and a year-0001 date are conditions too
+			{nil, getPtr(int64(0)), nil, errPrecond},
+			{nil, nil, getPtr(time.Time{}), errPrecond},
 			{getPtr("incorrect_etag"), getPtr(int64(23234)), nil, errPrecond},
 			{getPtr("incorrect_etag"), getPtr(int64(23234)), getPtr(time.Now().AddDate(-1, -1, -1)), errPrecond},
 			// quoted incorrect etag
@@ -299,6 +304,205 @@ func DeleteObject_conditional_with_version_id(s *S3Conf) error {
 			}
 		}
 
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+		})
+		cancel()
+		return err
+	})
+}
+
+func DeleteObject_conditional_date_formats(s *S3Conf) error {
+	testName := "DeleteObject_conditional_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		header := "X-Amz-If-Match-Last-Modified-Time"
+		for _, format := range ifMatchTimeDateFormats {
+			_, err := putObjects(s3client, []string{obj}, bucket)
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			head, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			lastModified := *head.LastModified
+
+			if format.result != ifMatchTimeExact {
+				expected := s3err.GetAPIError(s3err.ErrInvalidDate)
+				if format.result == ifMatchTimeYearAsWritten {
+					expected = s3err.GetAPIError(s3err.ErrPreconditionFailed)
+				}
+				value := format.format(lastModified)
+				ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+				_, err = s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket: &bucket,
+					Key:    &obj,
+				}, withRequestHeader(header, value))
+				cancel()
+				if err := checkApiErr(err, expected); err != nil {
+					return fmt.Errorf("%s %q: %w", format.name, value, err)
+				}
+
+				ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+				_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+					Bucket: &bucket,
+					Key:    &obj,
+				})
+				cancel()
+				if err != nil {
+					return fmt.Errorf("%s %q: expected the object to be kept: %w", format.name, value, err)
+				}
+				continue
+			}
+
+			// a date a second before Last-Modified fails the precondition,
+			// and Last-Modified itself deletes the object
+			value := format.format(lastModified.Add(-time.Second))
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			}, withRequestHeader(header, value))
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrPreconditionFailed)); err != nil {
+				return fmt.Errorf("%s %q: %w", format.name, value, err)
+			}
+
+			value = format.format(lastModified)
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			}, withRequestHeader(header, value))
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s %q: expected the object to be deleted, instead got %w", format.name, value, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func DeleteObject_conditional_size_formats(s *S3Conf) error {
+	testName := "DeleteObject_conditional_size_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		header := "X-Amz-If-Match-Size"
+		// the object is 5 bytes long: a size with a leading '+' or leading
+		// zeros is read as written, and one too large for an int64 can't
+		// match
+		for _, test := range []struct {
+			value   string
+			matches bool
+		}{
+			{"+5", true},
+			{"0005", true},
+			{"+005", true},
+			{"+4", false},
+			{"+0", false},
+			{"9223372036854775808", false},
+			{"18446744073709551615", false},
+		} {
+			_, err := putObjectWithData(5, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			}, s3client)
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			}, withRequestHeader(header, test.value))
+			cancel()
+			if test.matches {
+				if err != nil {
+					return fmt.Errorf("%q: expected the object to be deleted, instead got %w", test.value, err)
+				}
+				continue
+			}
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrPreconditionFailed)); err != nil {
+				return fmt.Errorf("%q: %w", test.value, err)
+			}
+
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%q: expected the object to be kept: %w", test.value, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func DeleteObject_conditional_invalid_values(s *S3Conf) error {
+	testName := "DeleteObject_conditional_invalid_values"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		_, err := putObjects(s3client, []string{obj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		errDate := s3err.GetAPIError(s3err.ErrInvalidDate)
+		errSize := s3err.GetAPIError(s3err.ErrInvalidSize)
+
+		for i, test := range []struct {
+			headers map[string]string
+			err     s3err.APIError
+		}{
+			{map[string]string{"X-Amz-If-Match-Size": "abc"}, errSize},
+			{map[string]string{"X-Amz-If-Match-Size": "-1"}, errSize},
+			{map[string]string{"X-Amz-If-Match-Size": "-0"}, errSize},
+			{map[string]string{"X-Amz-If-Match-Size": "++5"}, errSize},
+			{map[string]string{"X-Amz-If-Match-Size": "5.0"}, errSize},
+			{map[string]string{"X-Amz-If-Match-Size": "18446744073709551616"}, errSize},
+			{map[string]string{"X-Amz-If-Match-Size": ""}, errSize},
+			// an invalid date fails the request ahead of an invalid size
+			// and of a failing If-Match
+			{map[string]string{
+				"X-Amz-If-Match-Last-Modified-Time": "not-a-date",
+				"X-Amz-If-Match-Size":               "abc",
+			}, errDate},
+			{map[string]string{
+				"X-Amz-If-Match-Last-Modified-Time": "not-a-date",
+				"If-Match":                          `"incorrect_etag"`,
+			}, errDate},
+		} {
+			var opts []func(*s3.Options)
+			for key, value := range test.headers {
+				opts = append(opts, withRequestHeader(key, value))
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			}, opts...)
+			cancel()
+			if err := checkApiErr(err, test.err); err != nil {
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+		}
+
+		// none of the requests deleted the object
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 		_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: &bucket,

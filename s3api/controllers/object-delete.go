@@ -87,14 +87,23 @@ func (c S3ApiController) AbortMultipartUpload(ctx fiber.Ctx) (*Response, error) 
 	bucket := ctx.Params("bucket")
 	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
 	uploadId := ctx.Query("uploadId")
-	ifMatchInitiatedTime := utils.ParsePreconditionDateHeader(ctx.Get("X-Amz-If-Match-Initiated-Time"))
 	acct := utils.ContextKeyAccount.Get(ctx).(auth.Account)
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	isBucketPublic := utils.ContextKeyPublicBucket.IsSet(ctx)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
 
+	// A date that doesn't parse fails the request ahead of every other check.
+	ifMatchInitiatedTime, err := utils.ParseIfMatchTimeHeader(ctx, "X-Amz-If-Match-Initiated-Time")
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
 	// A malformed upload ID is rejected before access is verified.
-	err := c.be.ValidateUploadID(uploadId)
+	err = c.be.ValidateUploadID(uploadId)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -143,8 +152,6 @@ func (c S3ApiController) DeleteObject(ctx fiber.Ctx) (*Response, error) {
 	versionId := ctx.Query("versionId")
 	bypass := auth.BypassModeForRequest(strings.EqualFold(ctx.Get("X-Amz-Bypass-Governance-Retention"), "true"))
 	ifMatch := utils.GetStringPtr(strings.Trim(ctx.Get("If-Match"), `"`))
-	ifMatchLastModTime := utils.ParsePreconditionDateHeader(ctx.Get("X-Amz-If-Match-Last-Modified-Time"))
-	ifMatchSize := utils.ParseIfMatchSize(ctx)
 	// context locals
 	acct := utils.ContextKeyAccount.Get(ctx).(auth.Account)
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
@@ -152,6 +159,26 @@ func (c S3ApiController) DeleteObject(ctx fiber.Ctx) (*Response, error) {
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
 
 	if err := utils.ValidateVersionId(ctx); err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	// An x-amz-if-match-last-modified-time or x-amz-if-match-size that
+	// doesn't parse fails the request ahead of the preconditions, the date
+	// first
+	ifMatchLastModTime, err := utils.ParseIfMatchTimeHeader(ctx, "X-Amz-If-Match-Last-Modified-Time")
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+	ifMatchSize, err := utils.ParseIfMatchSize(ctx)
+	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
 				BucketOwner: parsedAcl.Owner,
@@ -175,7 +202,7 @@ func (c S3ApiController) DeleteObject(ctx fiber.Ctx) (*Response, error) {
 		action = auth.DeleteObjectVersionAction
 	}
 
-	err := c.verifyAccess(ctx,
+	err = c.verifyAccess(ctx,
 		auth.AccessOptions{
 			Acl:             parsedAcl,
 			AclPermission:   auth.PermissionWrite,

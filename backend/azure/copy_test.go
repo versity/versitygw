@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"net/url"
 	"strings"
 	"testing"
@@ -158,5 +159,28 @@ func TestCopySourceURLSharedKeySAS(t *testing.T) {
 				t.Errorf("expected service version %q, got %q", tc.version, sv)
 			}
 		})
+	}
+}
+
+// A copy with the COPY metadata directive keeps the user metadata and the
+// Expires of its source, and none of the keys that only describe the source.
+func TestDeleteUncopiedMetadata(t *testing.T) {
+	meta := map[string]string{
+		"Mykey":                    "my value",
+		string(keyExpires):         "Thu, 01 Dec 2094 16:00:00 GMT",
+		string(keyWebsiteRedirect): "/other-object",
+		string(keyObjRetention):    `{"Mode":"GOVERNANCE"}`,
+		string(keyObjLegalHold):    "1",
+		string(keyMpMetadata):      "multipart metadata",
+	}
+
+	deleteUncopiedMetadata(meta)
+
+	want := map[string]string{
+		"Mykey":            "my value",
+		string(keyExpires): "Thu, 01 Dec 2094 16:00:00 GMT",
+	}
+	if !maps.Equal(meta, want) {
+		t.Fatalf("copied metadata = %v, want %v", meta, want)
 	}
 }

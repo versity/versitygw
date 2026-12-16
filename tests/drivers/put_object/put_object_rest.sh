@@ -52,7 +52,7 @@ setup_bucket_and_add_file() {
 }
 
 setup_bucket_and_add_files() {
-  if ! check_param_count_gt "bucket, filenames" 2 $#; then
+  if ! check_param_count_ge "bucket, filenames" 2 $#; then
     return 1
   fi
   if ! setup_bucket_v2 "$1"; then
@@ -131,7 +131,7 @@ setup_bucket_and_add_files_v3() {
 }
 
 send_openssl_go_command_chunked_no_content_length() {
-  if ! check_param_count_gt "bucket name, key" 2 $#; then
+  if ! check_param_count_ge "bucket name, key" 2 $#; then
     return 1
   fi
   run send_openssl_go_command_expect_error_code "400" "IncompleteBody" \
@@ -141,7 +141,7 @@ send_openssl_go_command_chunked_no_content_length() {
 }
 
 put_bucket_object_run_command() {
-  if ! check_param_count_gt "bucket, key, expected success val, params" 3 $#; then
+  if ! check_param_count_ge "bucket, key, expected success val, params" 3 $#; then
     return 1
   fi
   if ! setup_bucket_and_add_file "$1" "$2"; then
@@ -156,7 +156,7 @@ put_bucket_object_run_command() {
 }
 
 put_bucket_object_run_command_expect_error() {
-  if ! check_param_count_gt "bucket, key, expected response code, error code, message, params" 5 $#; then
+  if ! check_param_count_ge "bucket, key, expected response code, error code, message, params" 5 $#; then
     return 1
   fi
   if ! setup_bucket_and_add_file "$1" "$2"; then
@@ -541,7 +541,7 @@ attempt_put_object_with_specific_acl() {
 }
 
 put_objects() {
-  if ! check_param_count_gt "bucket name, file names" 2 $#; then
+  if ! check_param_count_ge "bucket name, file names" 2 $#; then
     return 1
   fi
   for file_name in "${@:2}"; do

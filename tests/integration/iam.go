@@ -19,6 +19,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 )
@@ -180,6 +182,77 @@ func IAM_ListBuckets(s *S3Conf) error {
 	})
 }
 
+// IAM_ListUsers checks that list-users returns a created account with its
+// role and IDs, and no account without an access key.
+func IAM_ListUsers(s *S3Conf) error {
+	testName := "IAM_ListUsers"
+	return actionHandlerNoSetup(s, testName, func(_ *s3.Client, _ string) (err error) {
+		usr := getUser("userplus")
+		out, err := execCommand(s.getAdminCommand("-a", s.awsID, "-s", s.awsSecret, "-er", s.endpoint,
+			"create-user", "-a", usr.access, "-s", usr.secret, "-r", usr.role,
+			"--user-id", "1001", "--group-id", "2001", "--project-id", "3001")...)
+		if err != nil {
+			return fmt.Errorf("create user: %w: %s", err, out)
+		}
+		if strings.Contains(string(out), adminErrorPrefix) {
+			return fmt.Errorf("failed to create user account: %s", out)
+		}
+		defer func() {
+			out, delErr := execCommand(s.getAdminCommand("-a", s.awsID, "-s", s.awsSecret, "-er", s.endpoint, "delete-user", "-a", usr.access)...)
+			if delErr == nil && strings.Contains(string(out), adminErrorPrefix) {
+				delErr = errors.New(string(out))
+			}
+			if delErr != nil {
+				err = errors.Join(err, fmt.Errorf("delete user: %w", delErr))
+			}
+		}()
+
+		req, err := createSignedReq(http.MethodPatch, s.endpoint, "list-users", s.awsID, s.awsSecret,
+			"s3", s.awsRegion, "", nil, time.Now(), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected the response status code to be %v, instead got %v: %s",
+				http.StatusOK, resp.StatusCode, body)
+		}
+
+		var result auth.ListUserAccountsResult
+		if err := xml.Unmarshal(body, &result); err != nil {
+			return fmt.Errorf("parse list-users response: %w", err)
+		}
+
+		var found bool
+		for _, acc := range result.Accounts {
+			if acc.Access == "" {
+				return fmt.Errorf("list-users returned an account without an access key: %v", acc)
+			}
+			if acc.Access != usr.access {
+				continue
+			}
+			found = true
+			if acc.Role != auth.RoleUserPlus || acc.UserID != 1001 || acc.GroupID != 2001 || acc.ProjectID != 3001 {
+				return fmt.Errorf("expected user %v to have role %v and user/group/project IDs 1001/2001/3001, instead got %v/%v/%v/%v",
+					usr.access, auth.RoleUserPlus, acc.Role, acc.UserID, acc.GroupID, acc.ProjectID)
+			}
+		}
+		if !found {
+			return fmt.Errorf("expected list-users to return user %v", usr.access)
+		}
+
+		return nil
+	})
+}
+
 func IAM_CreateBucket_empty_owner_header(s *S3Conf) error {
 	testName := "IAM_CreateBucket_empty_owner_header"
 	return actionHandlerNoSetup(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -330,38 +403,61 @@ func IAM_CreateBucket_success(s *S3Conf) error {
 			return err
 		}
 
-		if len(acl.Grants) != 2 {
-			return fmt.Errorf("expected the length of acl grants to be 2, instead got %v", len(acl.Grants))
+		if getString(acl.Owner.ID) != testUser1.access {
+			return fmt.Errorf("expected the bucket owner to be %v, instead got %v", testUser1.access, getString(acl.Owner.ID))
 		}
 
-		var granteeChecked bool
-		var ownerChecked bool
-		for _, grant := range acl.Grants {
-			// owner
-			if getString(grant.Grantee.ID) == testUser1.access {
-				ownerChecked = true
-				if grant.Permission != types.PermissionFullControl {
-					return fmt.Errorf("expected the owner '%s' to have %s permission, instead got %s", testUser1.access, types.PermissionFullControl, grant.Permission)
-				}
-
-				continue
-			}
-
-			if getString(grant.Grantee.ID) != testUser2.access {
-				return fmt.Errorf("expected the grantee ID to be %v, instaed got %v", testUser2.access, getString(grant.Grantee.ID))
-			}
-			if grant.Permission != types.PermissionRead {
-				return fmt.Errorf("expected the %v user permission to be %s, instead got %s", testUser2.access, types.PermissionRead, grant.Permission)
-			}
-
-			granteeChecked = true
+		// the grant header replaces the acl, so the owner gets no FULL_CONTROL grant
+		if len(acl.Grants) != 1 {
+			return fmt.Errorf("expected the length of acl grants to be 1, instead got %v", len(acl.Grants))
 		}
 
-		if !ownerChecked {
-			return fmt.Errorf("missing the owner '%s' full control acl", testUser1.access)
+		grant := acl.Grants[0]
+		if getString(grant.Grantee.ID) != testUser2.access {
+			return fmt.Errorf("expected the grantee ID to be %v, instaed got %v", testUser2.access, getString(grant.Grantee.ID))
 		}
-		if !granteeChecked {
-			return fmt.Errorf("missing the user %s in read grantees acl", testUser2.access)
+		if grant.Permission != types.PermissionRead {
+			return fmt.Errorf("expected the %v user permission to be %s, instead got %s", testUser2.access, types.PermissionRead, grant.Permission)
+		}
+
+		// unlike on AWS, the owner keeps full access without its own grant
+		ownerClient := s.getUserClient(testUser1)
+
+		obj := "my-obj"
+		_, err = putObjects(ownerClient, []string{obj}, bucket)
+		if err != nil {
+			return fmt.Errorf("owner PutObject: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		objs, err := ownerClient.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("owner ListObjectsV2: %w", err)
+		}
+		if len(objs.Contents) != 1 || getString(objs.Contents[0].Key) != obj {
+			return fmt.Errorf("expected the owner to list only the object %v, instead got %v", obj, objs.Contents)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = ownerClient.GetBucketAcl(ctx, &s3.GetBucketAclInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("owner GetBucketAcl: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = ownerClient.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket:    &bucket,
+			GrantRead: &testUser2.access,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("owner PutBucketAcl: %w", err)
 		}
 
 		return teardown(s, bucket)

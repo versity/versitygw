@@ -51,6 +51,50 @@ func CopyObject_non_existing_dst_bucket(s *S3Conf) error {
 	})
 }
 
+func CopyObject_incorrect_expected_bucket_owner(s *S3Conf) error {
+	testName := "CopyObject_incorrect_expected_bucket_owner"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj := "my-obj"
+		_, err := putObjects(s3client, []string{srcObj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:              &bucket,
+			Key:                 getPtr("obj-copy"),
+			CopySource:          getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
+			ExpectedBucketOwner: getPtr(s.awsID + "something"),
+		})
+		cancel()
+
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
+	})
+}
+
+func CopyObject_expected_bucket_owner(s *S3Conf) error {
+	testName := "CopyObject_expected_bucket_owner"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj := "my-obj"
+		_, err := putObjects(s3client, []string{srcObj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:              &bucket,
+			Key:                 getPtr("obj-copy"),
+			CopySource:          getPtr(fmt.Sprintf("%v/%v", bucket, srcObj)),
+			ExpectedBucketOwner: &s.awsID,
+		})
+		cancel()
+
+		return err
+	})
+}
+
 func CopyObject_not_owned_source_bucket(s *S3Conf) error {
 	testName := "CopyObject_not_owned_source_bucket"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -163,6 +207,85 @@ func CopyObject_invalid_tagging_directive(s *S3Conf) error {
 		if err := checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgTaggingDirective, "invalid")); err != nil {
 			return err
 		}
+		return nil
+	})
+}
+
+func CopyObject_range_headers(s *S3Conf) error {
+	testName := "CopyObject_range_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, dstObj := "source-object", "destination-object"
+		_, err := putObjects(s3client, []string{srcObj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		testuser := getUser("user")
+		err = createUsers(s, []user{testuser})
+		if err != nil {
+			return err
+		}
+
+		copySource := fmt.Sprintf("%v/%v", bucket, srcObj)
+		rangeErr := func(value string) s3err.S3Error {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, value)
+		}
+		copySourceRangeErr := func(value string) s3err.S3Error {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, value)
+		}
+
+		for i, test := range []struct {
+			headers    map[string]string
+			asTestUser bool
+			err        s3err.S3Error
+		}{
+			{map[string]string{"Range": "bytes=0-3"}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"X-Amz-Copy-Source-Range": "bytes=0-3"}, false, copySourceRangeErr("bytes=0-3")},
+			// a header sent with an empty value is refused too
+			{map[string]string{"Range": ""}, false, rangeErr("")},
+			{map[string]string{"X-Amz-Copy-Source-Range": ""}, false, copySourceRangeErr("")},
+			// x-amz-copy-source-range is reported before Range
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Copy-Source-Range": "bytes=4-7"}, false, copySourceRangeErr("bytes=4-7")},
+			// the range is refused before any other check of the request
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Metadata-Directive": "invalid"}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"Range": "bytes=0-3", "X-Amz-Copy-Source": bucket}, false, rangeErr("bytes=0-3")},
+			{map[string]string{"Range": "bytes=0-3"}, true, rangeErr("bytes=0-3")},
+		} {
+			if _, ok := test.headers["X-Amz-Copy-Source"]; !ok {
+				test.headers["X-Amz-Copy-Source"] = copySource
+			}
+			access, secret := s.awsID, s.awsSecret
+			if test.asTestUser {
+				access, secret = testuser.access, testuser.secret
+			}
+			req, err := createSignedReq(http.MethodPut, s.endpoint, fmt.Sprintf("%s/%s", bucket, dstObj),
+				access, secret, "s3", s.awsRegion, "", nil, time.Now(), test.headers)
+			if err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+
+			// nothing is copied
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &dstObj,
+			})
+			cancel()
+			if err == nil {
+				return fmt.Errorf("test case %v: expected the destination object not to exist", i)
+			}
+			if err := checkSdkApiErr(err, "NotFound"); err != nil {
+				return fmt.Errorf("test case %v: %w", i, err)
+			}
+		}
+
 		return nil
 	})
 }
@@ -291,6 +414,9 @@ func CopyObject_should_replace_tagging(s *S3Conf) error {
 			expectedErr error
 		}{
 			// success cases
+			{"AWS:x=value", map[string]string{"AWS:x": "value"}, nil},
+			{"aws=value", map[string]string{"aws": "value"}, nil},
+			{"key=aws:x", map[string]string{"key": "aws:x"}, nil},
 			{"&", map[string]string{}, nil},
 			{"&&&", map[string]string{}, nil},
 			{"key", map[string]string{"key": ""}, nil},
@@ -305,6 +431,9 @@ func CopyObject_should_replace_tagging(s *S3Conf) error {
 			{"key%", nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgURLEncodedTagging, "")},
 			// duplicate keys
 			{"key=val&key=val", nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgURLEncodedTagging, "")},
+			// reserved prefix
+			{"aws:x=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
+			{"aws%3Ax=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
 			// invalid tag keys
 			{"key?=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
 			{"key(=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
@@ -587,6 +716,32 @@ func CopyObject_invalid_copy_source(s *S3Conf) error {
 				copySource:  "bucket/",
 				expectedErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, ""),
 			},
+			// invalid query
+			{
+				// empty versionId
+				copySource:  "bucket/obj?versionId=",
+				expectedErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceEmptyVersionId, ""),
+			},
+			{
+				// versionId without a value
+				copySource:  "bucket/obj?versionId",
+				expectedErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/obj?versionId"),
+			},
+			{
+				// a query parameter other than versionId
+				copySource:  "bucket/obj?foo=bar",
+				expectedErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/obj?foo=bar"),
+			},
+			{
+				// versionId with another query parameter
+				copySource:  "bucket/obj?versionId=id&foo=bar",
+				expectedErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/obj?versionId=id&foo=bar"),
+			},
+			{
+				// an unencoded '?' in the key starts the query
+				copySource:  "bucket/my?obj",
+				expectedErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceURI, "bucket/my?obj"),
+			},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
@@ -598,6 +753,64 @@ func CopyObject_invalid_copy_source(s *S3Conf) error {
 			if err := checkApiErr(err, test.expectedErr); err != nil {
 				return err
 			}
+		}
+
+		return nil
+	})
+}
+
+// An encoded "?versionId=" in the copy source is part of the source key: the
+// copy reads the object whose key ends with it, not the object named by the
+// key before it.
+func CopyObject_copy_source_encoded_version_id_separator(s *S3Conf) error {
+	testName := "CopyObject_copy_source_encoded_version_id_separator"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj, dstObj := "my-obj", "dst-obj"
+		literalObj := obj + "?versionId="
+
+		_, err := putObjectWithData(100, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+		r, err := putObjectWithData(200, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &literalObj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:     &bucket,
+			Key:        &dstObj,
+			CopySource: getPtr(fmt.Sprintf("%s/%s%%3FversionId%%3D", bucket, obj)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: &bucket,
+			Key:    &dstObj,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		defer out.Body.Close()
+
+		body, err := io.ReadAll(out.Body)
+		if err != nil {
+			return err
+		}
+		if sha256.Sum256(body) != r.csum {
+			return fmt.Errorf("expected the copy of %q, instead got another object's data", literalObj)
 		}
 
 		return nil
@@ -1193,6 +1406,14 @@ func CopyObject_conditional_reads(s *S3Conf) error {
 	testName := "CopyObject_conditional_reads"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		return testCopySourcePreconditions(s, s3client, bucket,
+			fmt.Sprintf("%s/dst-obj", bucket))
+	})
+}
+
+func CopyObject_conditional_reads_date_formats(s *S3Conf) error {
+	testName := "CopyObject_conditional_reads_date_formats"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return testCopySourceDateFormats(s, s3client, bucket,
 			fmt.Sprintf("%s/dst-obj", bucket))
 	})
 }
@@ -2020,8 +2241,15 @@ func CopyObject_object_acl_not_supported(s *S3Conf) error {
 	})
 }
 
+func CopyObject_source_bucket_expected_owner(s *S3Conf) error {
+	return copyObjectSourceBucketExpectedOwner(s, "CopyObject_source_bucket_expected_owner", s.awsID, nil)
+}
+
 func CopyObject_incorrect_source_bucket_expected_owner(s *S3Conf) error {
-	testName := "CopyObject_incorrect_source_bucket_expected_owner"
+	return copyObjectSourceBucketExpectedOwner(s, "CopyObject_incorrect_source_bucket_expected_owner", "incorrect-owner", s3err.GetAPIError(s3err.ErrAccessDenied))
+}
+
+func copyObjectSourceBucketExpectedOwner(s *S3Conf, testName, owner string, expectedErr s3err.S3Error) error {
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcBucket := getBucketName()
 		err := setup(s, srcBucket)
@@ -2043,9 +2271,25 @@ func CopyObject_incorrect_source_bucket_expected_owner(s *S3Conf) error {
 			Bucket:                    &bucket,
 			Key:                       getPtr("dst-obj"),
 			CopySource:                getPtr(fmt.Sprintf("%v/%v", srcBucket, srcObj)),
-			ExpectedSourceBucketOwner: getPtr("incorrect-owner"),
+			ExpectedSourceBucketOwner: &owner,
 		})
 		cancel()
-		return checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
+		if expectedErr == nil {
+			return err
+		}
+		return checkApiErr(err, expectedErr)
+	})
+}
+
+// The action takes no body, and refuses any.
+func CopyObject_non_empty_body(s *S3Conf) error {
+	testName := "CopyObject_non_empty_body"
+	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {
+		return checkRequestBodyRefused(s, bucket, requestBodyLimit{
+			method:  http.MethodPut,
+			object:  true,
+			headers: map[string]string{"X-Amz-Copy-Source": bucket + "/source-obj"},
+			err:     s3err.GetAPIError(s3err.ErrNonEmptyRequestBody),
+		})
 	})
 }

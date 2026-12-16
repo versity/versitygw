@@ -83,6 +83,12 @@ move interfaces as well as support for tiered filesystems.`,
 				EnvVars:     []string{"VGW_BUCKET_LINKS"},
 				Destination: &bucketlinks,
 			},
+			&cli.BoolFlag{
+				Name:        "allow-outside-symlinks",
+				Usage:       "follow symlinks in a bucket that lead outside of the bucket directory, instead of rejecting the object keys through them (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
+				EnvVars:     []string{"VGW_ALLOW_OUTSIDE_SYMLINKS"},
+				Destination: &allowOutsideSymlinks,
+			},
 			&cli.StringFlag{
 				Name:        "versioning-dir",
 				Usage:       "the directory path to enable bucket versioning",
@@ -140,6 +146,12 @@ move interfaces as well as support for tiered filesystems.`,
 				Destination: &defaultEtag,
 			},
 			&cli.BoolFlag{
+				Name:        "detect-stale-etag",
+				Usage:       "record the size and modification time of objects with their ETag, and do not return the stored ETag, checksums and part sizes of objects changed outside of versitygw (e.g. over NFS or SMB)",
+				EnvVars:     []string{"VGW_DETECT_STALE_ETAG"},
+				Destination: &detectStaleEtag,
+			},
+			&cli.BoolFlag{
 				Name:        "data-integrity-etag",
 				Usage:       "use data-integrity checksum-derived ETags instead of MD5-based ETags (PUT object ETag, multipart part ETags, and completed multipart object ETag)",
 				EnvVars:     []string{"VGW_DATA_INTEGRITY_ETAG"},
@@ -181,6 +193,7 @@ func runScoutfs(ctx *cli.Context) error {
 	opts.ChownUID = chownuid
 	opts.ChownGID = chowngid
 	opts.BucketLinks = bucketlinks
+	opts.AllowOutsideSymlinks = allowOutsideSymlinks
 	opts.DisableNoArchive = disableNoArchive
 	opts.VersioningDir = versioningDir
 	opts.ValidateBucketNames = DisableStrictBucketNames
@@ -190,6 +203,7 @@ func runScoutfs(ctx *cli.Context) error {
 	opts.CopyObjectThreshold = CopyObjectThreshold
 	opts.ObjectLockMode = posix.ObjectLockMode(scoutfsLockMode)
 	opts.DefaultEtag = defaultEtag
+	opts.DetectStaleEtag = detectStaleEtag
 	opts.DataIntegrityEtag = dataIntegrityEtag
 	opts.EnableODirect = enableODirect
 	opts.SetNewDirPerm(fs.FileMode(dirPerms))

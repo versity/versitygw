@@ -31,7 +31,12 @@ type Backend interface {
 	fmt.Stringer
 	Shutdown()
 	NormalizeObjectKey(bucket, object string) string
-	StoresDotSegmentKeys() bool
+	// StoresKeysVerbatim reports whether an object key is stored as given.
+	// A backend storing objects at the path of their key resolves its "."
+	// and ".." segments, and the empty segments of repeated or leading
+	// slashes, so such a key would name another object or a path outside
+	// the bucket, and the gateway rejects it.
+	StoresKeysVerbatim() bool
 	ValidateUploadID(uploadID string) error
 
 	// bucket operations
@@ -64,6 +69,7 @@ type Backend interface {
 	ListParts(context.Context, *s3.ListPartsInput) (s3response.ListPartsResult, error)
 	UploadPart(context.Context, *s3.UploadPartInput) (*s3.UploadPartOutput, error)
 	UploadPartCopy(context.Context, *s3.UploadPartCopyInput) (s3response.CopyPartResult, error)
+	GetPart(context.Context, *s3.GetPartInput) (*s3.GetPartOutput, error)
 
 	// standard object operations
 	PutObject(context.Context, s3response.PutObjectInput) (s3response.PutObjectOutput, error)
@@ -120,7 +126,7 @@ func (BackendUnsupported) String() string {
 func (BackendUnsupported) NormalizeObjectKey(_, object string) string {
 	return object
 }
-func (BackendUnsupported) StoresDotSegmentKeys() bool {
+func (BackendUnsupported) StoresKeysVerbatim() bool {
 	return false
 }
 func (BackendUnsupported) ValidateUploadID(string) error {
@@ -207,6 +213,9 @@ func (BackendUnsupported) UploadPart(context.Context, *s3.UploadPartInput) (*s3.
 }
 func (BackendUnsupported) UploadPartCopy(context.Context, *s3.UploadPartCopyInput) (s3response.CopyPartResult, error) {
 	return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
+}
+func (BackendUnsupported) GetPart(context.Context, *s3.GetPartInput) (*s3.GetPartOutput, error) {
+	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 
 func (BackendUnsupported) PutObject(context.Context, s3response.PutObjectInput) (s3response.PutObjectOutput, error) {

@@ -237,10 +237,10 @@ func TestCopyObjectSelfChecksumChangedUnderLock(t *testing.T) {
 				putSelfCopySource(t, p, bucket, key, oldData)
 
 				path := p.ObjectPath(bucket, key)
-				p.meta = &changeUnderLockMeta{
-					MetadataStorer: p.meta,
+				p.meta = partETagsMeta{&changeUnderLockMeta{
+					MetadataStorer: p.meta.Unwrap(),
 					change:         func() { c.change(t, path, newData) },
-				}
+				}}
 
 				res, err := p.CopyObject(ctx, s3response.CopyObjectInput{
 					Bucket:              &bucket,
@@ -336,11 +336,11 @@ func TestCopyObjectSelfDeleted(t *testing.T) {
 				createTestBucket(t, p, bucket)
 				putSelfCopySource(t, p, bucket, key, []byte("data"))
 
-				storer := p.meta
-				p.meta = &deleteOnceMeta{
+				storer := p.meta.Unwrap()
+				p.meta = partETagsMeta{&deleteOnceMeta{
 					MetadataStorer: storer, t: t, p: p,
 					bucket: bucket, key: key, at: tc.at,
-				}
+				}}
 
 				input := s3response.CopyObjectInput{
 					Bucket:              &bucket,

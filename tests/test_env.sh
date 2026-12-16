@@ -23,6 +23,51 @@ source ./tests/env.sh
 source ./tests/setup_unit.sh
 
 # tags: unit
+@test "docker host log path - translates only a guest directory prefix" {
+  TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER="/container/logs/"
+  HOST_LOG_FOLDER="/host/logs/"
+  TEST_LOG_FILE="/container/logs/nested/test.log"
+
+  run print_correct_docker_host_log_path_on_failure
+  unset TEST_LOG_FILE
+
+  assert_success
+  assert_output "Failure log info written to '/host/logs/nested/test.log'"
+}
+
+# tags: unit
+@test "docker host log path - rejects embedded and lookalike prefixes" {
+  local path
+  TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER="/container/logs"
+  HOST_LOG_FOLDER="/host/logs"
+
+  for path in /other/container/logs/test.log /container/logs-other/test.log; do
+    TEST_LOG_FILE="$path"
+    run print_correct_docker_host_log_path_on_failure
+    unset TEST_LOG_FILE
+
+    assert_success
+    assert_output -p "is not inside guest log mount"
+    assert_output -p "Failure log info written to '$path'"
+    refute_output -p "/host/logs/"
+  done
+}
+
+# tags: unit
+@test "docker host log path - defaults to the standard container mount" {
+  unset TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER
+  HOST_LOG_FOLDER="/host/logs"
+  TEST_LOG_FILE="/home/tester/log/test.log"
+
+  run print_correct_docker_host_log_path_on_failure
+  unset TEST_LOG_FILE
+
+  assert_success
+  assert_output -p "will assume /home/tester/log"
+  assert_output -p "Failure log info written to '/host/logs/test.log'"
+}
+
+# tags: unit
 @test "teardown time log - elapsed time written" {
   local duration log_line
 
