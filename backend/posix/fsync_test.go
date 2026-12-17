@@ -639,3 +639,170 @@ func testFsyncSelfCopyInPlace(t *testing.T, replaceTags bool) {
 		t.Fatalf("at the last flush: tags stored %v, metadata stored %v", tagAtSync, metaAtSync)
 	}
 }
+
+// TestFsyncDeleteObjectVersion checks that with Fsync set, DeleteObject with
+// a versionId flushes restored attributes before publishing/removing the
+// source version, and flushes the surviving parent directory after unlinks.
+func TestFsyncDeleteObjectVersion(t *testing.T) {
+	newVersioned := func(t *testing.T) (*Posix, string, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		vdir := t.TempDir()
+		p, err := New(root, meta.XattrMeta{}, PosixOpts{
+			AbsolutePaths: true,
+			Fsync:         true,
+			VersioningDir: vdir,
+		})
+		if err != nil {
+			t.Fatalf("new posix: %v", err)
+		}
+		bucket := "ver"
+		createTestBucket(t, p, bucket)
+		err = p.PutBucketVersioning(context.Background(), bucket, types.BucketVersioningStatusEnabled)
+		if err != nil {
+			t.Fatalf("enable versioning: %v", err)
+		}
+		return p, root, vdir, bucket
+	}
+
+	putWithMeta := func(t *testing.T, p *Posix, bucket, key, body, seq string) string {
+		t.Helper()
+		out, err := p.PutObject(context.Background(), s3response.PutObjectInput{
+			Bucket:        &bucket,
+			Key:           &key,
+			Body:          strings.NewReader(body),
+			ContentLength: aws.Int64(int64(len(body))),
+			Metadata:      map[string]string{"seq": seq},
+		})
+		if err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+		return out.VersionID
+	}
+
+	t.Run("restore_latest", func(t *testing.T) {
+		p, _, vdir, bucket := newVersioned(t)
+		key := "a/b/k"
+		v1 := putWithMeta(t, p, bucket, key, "v1", "1")
+		v2 := putWithMeta(t, p, bucket, key, "v2", "2")
+
+		origFile, origDir := syncFile, syncDir
+		t.Cleanup(func() { syncFile, syncDir = origFile, origDir })
+		var files int
+		var vidAtSync, metaAtSync bool
+		var syncedDirs []string
+		syncFile = func(f *os.File) error {
+			files++
+			if b, err := p.meta.RetrieveAttribute(f, bucket, key, versionIdKey); err == nil && string(b) == v1 {
+				vidAtSync = true
+			}
+			if _, err := p.meta.RetrieveAttribute(f, bucket, key, metadataHdr); err == nil {
+				metaAtSync = true
+			}
+			return origFile(f)
+		}
+		syncDir = func(dir string, d *os.File) error {
+			syncedDirs = append(syncedDirs, dir)
+			return origDir(dir, d)
+		}
+
+		_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket:    &bucket,
+			Key:       &key,
+			VersionId: &v2,
+		})
+		if err != nil {
+			t.Fatalf("delete latest version: %v", err)
+		}
+		if files < 1 {
+			t.Fatal("restored object was not flushed")
+		}
+		if !vidAtSync || !metaAtSync {
+			t.Fatalf("at file flush: versionId stored=%v, metadata stored=%v (want both true)", vidAtSync, metaAtSync)
+		}
+		vBucket := filepath.Join(vdir, bucket)
+		if !slices.Contains(syncedDirs, vBucket) {
+			t.Fatalf("versioning dir %q not synced after unlink; synced=%v", vBucket, syncedDirs)
+		}
+	})
+
+	t.Run("delete_noncurrent", func(t *testing.T) {
+		p, _, vdir, bucket := newVersioned(t)
+		key := "a/b/k"
+		v1 := putWithMeta(t, p, bucket, key, "v1", "1")
+		_ = putWithMeta(t, p, bucket, key, "v2", "2")
+
+		_, dirs := recordSyncs(t)
+		_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket:    &bucket,
+			Key:       &key,
+			VersionId: &v1,
+		})
+		if err != nil {
+			t.Fatalf("delete noncurrent version: %v", err)
+		}
+		vBucket := filepath.Join(vdir, bucket)
+		if !slices.Contains(*dirs, vBucket) {
+			t.Fatalf("versioning dir %q not synced after noncurrent delete; synced=%v", vBucket, *dirs)
+		}
+	})
+
+	t.Run("delete_only_version", func(t *testing.T) {
+		p, root, _, bucket := newVersioned(t)
+		key := "a/b/k"
+		v1 := putWithMeta(t, p, bucket, key, "v1", "1")
+
+		_, dirs := recordSyncs(t)
+		_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket:    &bucket,
+			Key:       &key,
+			VersionId: &v1,
+		})
+		if err != nil {
+			t.Fatalf("delete only version: %v", err)
+		}
+		bDir := filepath.Join(root, bucket)
+		if !slices.Contains(*dirs, bDir) {
+			t.Fatalf("bucket dir %q not synced after deleting only version; synced=%v", bDir, *dirs)
+		}
+	})
+
+	t.Run("restore_dir_object", func(t *testing.T) {
+		p, root, vdir, bucket := newVersioned(t)
+		key := "a/b/"
+		v1 := putWithMeta(t, p, bucket, key, "", "1")
+		v2 := putWithMeta(t, p, bucket, key, "", "2")
+		srcVersionFile := filepath.Join(p.genObjVersionPath(bucket, key), v1)
+
+		origDir := syncDir
+		t.Cleanup(func() { syncDir = origDir })
+		var syncedDirs []string
+		var objDirSyncedBeforeUnlink bool
+		objDir := filepath.Clean(filepath.Join(root, bucket, key))
+		syncDir = func(dir string, d *os.File) error {
+			syncedDirs = append(syncedDirs, dir)
+			if dir == objDir {
+				if _, err := os.Stat(srcVersionFile); err == nil {
+					objDirSyncedBeforeUnlink = true
+				}
+			}
+			return origDir(dir, d)
+		}
+
+		_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket:    &bucket,
+			Key:       &key,
+			VersionId: &v2,
+		})
+		if err != nil {
+			t.Fatalf("delete dir latest version: %v", err)
+		}
+		if !objDirSyncedBeforeUnlink {
+			t.Fatalf("restored dir object %q was not synced before source version unlink; synced=%v", objDir, syncedDirs)
+		}
+		vBucket := filepath.Join(vdir, bucket)
+		if !slices.Contains(syncedDirs, vBucket) {
+			t.Fatalf("versioning dir %q not synced after dir restore unlink; synced=%v", vBucket, syncedDirs)
+		}
+	})
+}

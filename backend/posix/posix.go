@@ -6657,6 +6657,9 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 						return nil, fmt.Errorf("delete object attributes: %w", err)
 					}
 					p.removeParents(bucket, object)
+					if err := p.syncRemoveParent(objpath, p.BucketPath(bucket)); err != nil {
+						return nil, err
+					}
 					return &s3.DeleteObjectOutput{
 						DeleteMarker: &isDelMarker,
 						VersionId:    input.VersionId,
@@ -6721,21 +6724,6 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 					return nil, fmt.Errorf("list object attributes: %w", err)
 				}
 
-				// the restored version gets its own etag-stat, unless it
-				// was changed outside of the gateway and keeps the one
-				// recorded for it. The deleted version is removed by
-				// now, so the restore is completed even when etag-stat
-				// can't be stored, and that error is returned after.
-				recordStat := p.detectStaleEtag && !versionStale && slices.Contains(attrs, etagStatKey)
-				var etagfi fs.FileInfo
-				var recordErr error
-				if recordStat {
-					etagfi, recordErr = p.reserveEtagStat(f, bucket, object)
-				}
-				if err := f.link(); err != nil {
-					return nil, fmt.Errorf("link tmp file: %w", err)
-				}
-
 				// the restored version has only its own attributes: the
 				// ones of the deleted version it doesn't have are removed
 				err = p.meta.ReplaceObject(bucket, object, attrs)
@@ -6757,23 +6745,43 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 						return nil, fmt.Errorf("load %v attribute", attr)
 					}
 
-					err = p.meta.StoreAttribute(nil, bucket, object, attr, data)
+					err = p.meta.StoreAttribute(f.File(), bucket, object, attr, data)
 					if err != nil {
 						return nil, fmt.Errorf("store %v attribute", attr)
 					}
+				}
+
+				// the restored version gets its own etag-stat, unless it
+				// was changed outside of the gateway and keeps the one
+				// recorded for it. The deleted version is removed by
+				// now, so the restore is completed even when etag-stat
+				// can't be stored, and that error is returned after.
+				recordStat := p.detectStaleEtag && !versionStale && slices.Contains(attrs, etagStatKey)
+				var etagfi fs.FileInfo
+				var recordErr error
+				if recordStat {
+					etagfi, recordErr = p.reserveEtagStat(f, bucket, object)
+				}
+				if err := f.link(); err != nil {
+					return nil, fmt.Errorf("link tmp file: %w", err)
 				}
 
 				if recordStat && recordErr == nil {
 					recordErr = p.recordEtagStat(etagfi, p.ObjectPath(bucket, object), bucket, object)
 				}
 
-				err = os.Remove(filepath.Join(versionPath, srcVersionId))
+				srcVersionPath := filepath.Join(versionPath, srcVersionId)
+				err = os.Remove(srcVersionPath)
 				if err != nil {
 					return nil, fmt.Errorf("remove obj version %w", err)
 				}
 
 				_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
-				p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), *input.VersionId))
+				versionBucketDir := filepath.Join(p.versioningDir, bucket)
+				p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(object), *input.VersionId))
+				if err := p.syncRemoveParent(srcVersionPath, versionBucketDir); err != nil {
+					return nil, err
+				}
 
 				if recordErr != nil {
 					return nil, recordErr
@@ -6792,7 +6800,8 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 			isDelMarker, _ := p.isObjDeleteMarker(versionPath, *input.VersionId)
 
-			gone, err := removeVersionFile(filepath.Join(versionPath, *input.VersionId))
+			versionFile := filepath.Join(versionPath, *input.VersionId)
+			gone, err := removeVersionFile(versionFile)
 			if isErrNameTooLong(err) {
 				return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
 			}
@@ -6808,7 +6817,11 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 			}
 
 			_ = p.meta.DeleteAttributes(versionPath, *input.VersionId)
-			p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), *input.VersionId))
+			versionBucketDir := filepath.Join(p.versioningDir, bucket)
+			p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(object), *input.VersionId))
+			if err := p.syncRemoveParent(versionFile, versionBucketDir); err != nil {
+				return nil, err
+			}
 
 			return &s3.DeleteObjectOutput{
 				DeleteMarker: &isDelMarker,
@@ -7186,7 +7199,7 @@ func (p *Posix) deleteDirObjectLatestVersion(bucket, key string) error {
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 				return fmt.Errorf("remove etag attribute: %w", err)
 			}
-			return nil
+			return p.syncObjectMeta(bucket, key)
 		}
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("remove dir object: %w", err)
@@ -7196,7 +7209,7 @@ func (p *Posix) deleteDirObjectLatestVersion(bucket, key string) error {
 			return fmt.Errorf("delete object attributes: %w", err)
 		}
 		p.removeParents(bucket, key)
-		return nil
+		return p.syncRemoveParent(objpath, p.BucketPath(bucket))
 	}
 
 	srcInfo, err := p.latestObjVersion(versionPath, ents)
@@ -7225,13 +7238,22 @@ func (p *Posix) deleteDirObjectLatestVersion(bucket, key string) error {
 		}
 	}
 
-	err = os.Remove(filepath.Join(versionPath, srcVersionId))
+	if err := p.syncObjectMeta(bucket, key); err != nil {
+		return err
+	}
+
+	srcVersionPath := filepath.Join(versionPath, srcVersionId)
+	err = os.Remove(srcVersionPath)
 	if err != nil {
 		return fmt.Errorf("remove obj version: %w", err)
 	}
 
 	_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
-	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), srcVersionId))
+	versionBucketDir := filepath.Join(p.versioningDir, bucket)
+	p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(key), srcVersionId))
+	if err := p.syncRemoveParent(srcVersionPath, versionBucketDir); err != nil {
+		return err
+	}
 
 	// The restored version keeps its last modified time. Setting it needs
 	// the directory to be owned by the gateway, otherwise it's left as is.
