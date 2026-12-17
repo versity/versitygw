@@ -17,6 +17,7 @@ package posix
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -167,4 +168,29 @@ func syncDirPath(dir string) error {
 	}
 	defer d.Close()
 	return syncDir(dir, d)
+}
+
+// syncRemoveParent flushes the directory that held path, or the first
+// surviving ancestor up to stop when removeParents removed it. Missing
+// directories are skipped because a concurrent delete can remove them too.
+func (p *Posix) syncRemoveParent(path, stop string) error {
+	if !p.fsync || runtime.GOOS == "windows" {
+		return nil
+	}
+	stop = filepath.Clean(stop)
+	dir := filepath.Dir(filepath.Clean(path))
+	for {
+		err := syncDirPath(dir)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("fsync directory %q: %w", dir, err)
+		}
+		parent := filepath.Dir(dir)
+		if dir == stop || parent == dir {
+			return nil
+		}
+		dir = parent
+	}
 }
