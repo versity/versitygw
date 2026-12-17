@@ -98,6 +98,7 @@ type IAMApiServer struct {
 	maxConnections int
 	maxRequests    int
 	socketPerm     os.FileMode
+	tlsPolicy      netutil.TLSPolicy
 	wrapListener   func(net.Listener) net.Listener
 	onListen       func()
 	// oidc holds the OIDC provider settings threaded into the router,
@@ -301,6 +302,12 @@ func WithTLS(cs *CertStorage) Option {
 	return func(s *IAMApiServer) { s.CertStorage = cs }
 }
 
+// WithTLSPolicy restricts the TLS versions and key exchanges negotiated when
+// TLS is enabled with WithTLS.
+func WithTLSPolicy(p netutil.TLSPolicy) Option {
+	return func(s *IAMApiServer) { s.tlsPolicy = p }
+}
+
 func WithQuiet() Option {
 	return func(s *IAMApiServer) { s.quiet = true }
 }
@@ -435,7 +442,7 @@ func (s *IAMApiServer) ServeMultiPort(ports []string) error {
 		var err error
 
 		if s.CertStorage != nil {
-			ln, err = netutil.NewMultiAddrTLSListener(fiber.NetworkTCP, portSpec, s.CertStorage.GetCertificate, netutil.ListenerOptions{SocketPerm: s.socketPerm, WrapListener: s.wrapListener})
+			ln, err = netutil.NewMultiAddrTLSListenerWithOptions(fiber.NetworkTCP, portSpec, netutil.TLSOptions{GetCertificate: s.CertStorage.GetCertificate, Policy: s.tlsPolicy}, netutil.ListenerOptions{SocketPerm: s.socketPerm, WrapListener: s.wrapListener})
 		} else {
 			ln, err = netutil.NewMultiAddrListener(fiber.NetworkTCP, portSpec, netutil.ListenerOptions{SocketPerm: s.socketPerm, WrapListener: s.wrapListener})
 		}

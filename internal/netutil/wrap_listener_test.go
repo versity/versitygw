@@ -53,13 +53,13 @@ func (c countingConn) Read(p []byte) (int, error) {
 func TestWrapListenerSeesTLSWireBytes(t *testing.T) {
 	var wire atomic.Int64
 	cert := issueTestCert(t, generateTestCA(t), "localhost")
-	ln, err := NewMultiAddrTLSListener("tcp", "127.0.0.1:0", func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		return &cert, nil
+	ln, err := NewMultiAddrTLSListenerWithOptions("tcp", "127.0.0.1:0", TLSOptions{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
 	}, ListenerOptions{WrapListener: func(ln net.Listener) net.Listener {
 		return countingListener{Listener: ln, read: &wire}
 	}})
 	if err != nil {
-		t.Fatalf("NewMultiAddrTLSListener() error = %v", err)
+		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 

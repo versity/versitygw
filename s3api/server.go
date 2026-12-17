@@ -73,6 +73,7 @@ type S3ApiServer struct {
 	routes           []routeMount
 	middlewares      []middlewareMount
 	socketPerm       os.FileMode
+	tlsPolicy        netutil.TLSPolicy
 	wrapListener     func(net.Listener) net.Listener
 	onListen         func()
 	onListenAddrs    func(addrs []net.Addr)
@@ -298,6 +299,12 @@ type Option func(*S3ApiServer)
 // WithTLS sets TLS Credentials
 func WithTLS(cs *netutil.CertStorage) Option {
 	return func(s *S3ApiServer) { s.CertStorage = cs }
+}
+
+// WithTLSPolicy restricts the TLS versions and key exchanges negotiated when
+// TLS is enabled with WithTLS.
+func WithTLSPolicy(p netutil.TLSPolicy) Option {
+	return func(s *S3ApiServer) { s.tlsPolicy = p }
 }
 
 // WithAdminServer runs admin endpoints with the gateway in the same network
@@ -557,7 +564,7 @@ func (sa *S3ApiServer) ServeMultiPort(ports []string) error {
 		var err error
 
 		if sa.CertStorage != nil {
-			ln, err = netutil.NewMultiAddrTLSListener(fiber.NetworkTCP, portSpec, sa.CertStorage.GetCertificate, lnOpts)
+			ln, err = netutil.NewMultiAddrTLSListenerWithOptions(fiber.NetworkTCP, portSpec, netutil.TLSOptions{GetCertificate: sa.CertStorage.GetCertificate, Policy: sa.tlsPolicy}, lnOpts)
 		} else {
 			ln, err = netutil.NewMultiAddrListener(fiber.NetworkTCP, portSpec, lnOpts)
 		}

@@ -1131,6 +1131,9 @@ func TestIAMServiceStandaloneReloadCerts(t *testing.T) {
 			return serverCert.Load(), nil
 		},
 		ClientAuth: tls.RequireAnyClientCert,
+		// Go clients omit MLKEM1024 by default, so this also checks that
+		// the gateway's client reaches an IAM service restricted to it.
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 	})
 	if err != nil {
 		t.Fatalf("listen: %v", err)

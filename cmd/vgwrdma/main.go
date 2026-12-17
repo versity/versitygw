@@ -22,6 +22,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
@@ -119,6 +120,8 @@ var (
 	listBucketsScope                       string
 	mpMaxParts                             int
 	socketPerm                             string
+	tlsMinVersion                          string
+	tlsGroups                              []string
 	rdmaIP                                 string
 	rcGidHint                              string
 	rcDevice                               string
@@ -243,6 +246,7 @@ documentation can be found in the GitHub wiki.`,
 			webuiAdminGateways = ctx.StringSlice("webui-admin-gateways")
 			webuiPathPrefix = ctx.String("webui-path-prefix")
 			websitePorts = ctx.StringSlice("website")
+			tlsGroups = ctx.StringSlice("tls-groups")
 
 			// Resolve relative UNIX socket paths to absolute before any backend
 			// (e.g. posix) can change the working directory via os.Chdir.
@@ -448,6 +452,18 @@ func initFlags() []cli.Flag {
 			Usage:       "TLS key file",
 			EnvVars:     []string{"VGW_KEY"},
 			Destination: &keyFile,
+		},
+		&cli.StringFlag{
+			Name:        "tls-min-version",
+			Usage:       "minimum TLS protocol version accepted by every HTTPS listener (S3, admin, WebUI, website): 1.2 or 1.3 (default 1.2)",
+			EnvVars:     []string{"VGW_TLS_MIN_VERSION"},
+			Destination: &tlsMinVersion,
+		},
+		&cli.StringSliceFlag{
+			Name: "tls-groups",
+			Usage: "restrict the TLS key exchange groups every HTTPS listener accepts; clients offering none of them are refused (comma-separated or repeated; order is ignored). Supported: " +
+				strings.Join(netutil.TLSGroupNames(), ", ") + "; ML-KEM groups require TLS 1.3. Unset uses Go's defaults (normally all listed groups except MLKEM1024)",
+			EnvVars: []string{"VGW_TLS_GROUPS"},
 		},
 		&cli.StringSliceFlag{
 			Name:    "admin-port",
@@ -1246,6 +1262,8 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		VirtualDomain:               virtualDomain,
 		HealthPath:                  healthPath,
 		SocketPerm:                  socketPerm,
+		TLSMinVersion:               tlsMinVersion,
+		TLSGroups:                   tlsGroups,
 		IAMDir:                      iamDir,
 		LDAPServerURL:               ldapURL,
 		LDAPBindDN:                  ldapBindDN,
