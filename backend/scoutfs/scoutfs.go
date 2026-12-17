@@ -35,6 +35,10 @@ type ScoutfsOpts struct {
 	// of the bucket directory, instead of rejecting the object keys through
 	// them
 	AllowOutsideSymlinks bool
+	// NoSymlinks rejects every symlink inside a bucket (including links whose
+	// target stays within the same bucket), excludes them from listings, and
+	// opens object data without following symlinks
+	NoSymlinks bool
 	//VersioningDir sets the version directory to enable object versioning
 	VersioningDir string
 	// NewDirPerm specifies the permission to set on newly created directories.

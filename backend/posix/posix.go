@@ -85,6 +85,11 @@ type Posix struct {
 	// bucket directory, instead of rejecting the object keys through them
 	outsideLinks bool
 
+	// noSymlinks rejects every symlink inside a bucket (including links whose
+	// target stays within the same bucket), excludes them from listings, and
+	// opens object data without following symlinks
+	noSymlinks bool
+
 	// bucket versioning directory path
 	versioningDir string
 
@@ -279,6 +284,14 @@ type PosixOpts struct {
 	// through the gateway any file the gateway process can, in another
 	// bucket or anywhere else on the host.
 	AllowOutsideSymlinks bool
+	// NoSymlinks rejects every symbolic link inside a bucket, including links
+	// whose target stays within the same bucket, and excludes all symlinks
+	// from object listings. On Linux it opens object data with openat2
+	// (RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH), and on other Unix systems with
+	// a component-by-component O_NOFOLLOW walk, so concurrent symlink swaps
+	// cannot bypass IAM prefix boundaries even when the filesystem mount does
+	// not enforce nosymfollow. Cannot be combined with AllowOutsideSymlinks.
+	NoSymlinks bool
 	// AbsolutePaths makes the backend address every bucket and object by an
 	// absolute path under the root directory instead of changing the
 	// process working directory to the root and using relative paths. Use it
@@ -442,6 +455,9 @@ func listingSkipDirs(excludeDirs []string) (backend.SkipDirs, error) {
 
 // New returns a Posix backend serving buckets from the directories under rootdir.
 func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error) {
+	if opts.NoSymlinks && opts.AllowOutsideSymlinks {
+		return nil, fmt.Errorf("cannot use both NoSymlinks and AllowOutsideSymlinks")
+	}
 	objectLockMode, err := resolveObjectLockMode(opts.ObjectLockMode, opts.ForceNoObjLockFile)
 	if err != nil {
 		return nil, err
@@ -578,6 +594,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		chowngid:             opts.ChownGID,
 		bucketlinks:          opts.BucketLinks,
 		outsideLinks:         opts.AllowOutsideSymlinks,
+		noSymlinks:           opts.NoSymlinks,
 		versioningDir:        versioningdirAbs,
 		newDirPerm:           newDirPerm,
 		newFilePerm:          newFilePerm,
@@ -831,6 +848,8 @@ func (p *Posix) ValidateObjectKey(bucket, key string) error {
 // outside of the bucket directory, unless PosixOpts.AllowOutsideSymlinks is
 // set. The file the key names is then not in the bucket: it may belong to
 // another bucket, or be any file on the host the gateway process can open.
+// When PosixOpts.NoSymlinks is set, it returns AccessDenied for any symlink
+// inside the bucket, including links whose target stays within the bucket.
 func (p *Posix) validateObjectName(bucket, object string) error {
 	rel, err := filepath.Rel(p.BucketPath(bucket), p.ObjectPath(bucket, object))
 	if err != nil {
@@ -844,10 +863,32 @@ func (p *Posix) validateObjectName(bucket, object string) error {
 	if p.inExcludedDir(rel, strings.HasSuffix(object, "/")) {
 		return s3err.GetAPIError(s3err.ErrExcludedObjectKey)
 	}
-	if !p.resolvesInBucket(bucket, rel) {
+	if p.noSymlinks {
+		if !hasNoSymlinks(p.BucketPath(bucket), rel) {
+			return s3err.GetAPIError(s3err.ErrSymlinkObjectKey)
+		}
+	} else if !p.resolvesInBucket(bucket, rel) {
 		return s3err.GetAPIError(s3err.ErrOutsideSymlinkObjectKey)
 	}
 	return nil
+}
+
+// openObjectRead opens an object under bucket for reading, using
+// openNoSymlinks when NoSymlinks is enabled so that symlink traversal is
+// rejected by the kernel even under concurrent filesystem modifications.
+func (p *Posix) openObjectRead(bucket, object string, useODirect bool) (*os.File, error) {
+	bucketPath := p.BucketPath(bucket)
+	if p.noSymlinks {
+		rel, err := filepath.Rel(bucketPath, p.ObjectPath(bucket, object))
+		if err != nil {
+			return nil, fmt.Errorf("resolve object path: %w", err)
+		}
+		if strings.HasSuffix(object, "/") && !strings.HasSuffix(rel, "/") {
+			rel += "/"
+		}
+		return openNoSymlinks(bucketPath, rel, useODirect)
+	}
+	return openForRead(joinPathWithTrailer(bucketPath, object), useODirect)
 }
 
 // inExcludedDir reports whether a directory in rel, a slash-separated path
@@ -1744,7 +1785,7 @@ func (p *Posix) clearDirObjectAttrs(bucket, key string) error {
 
 // Creates a new copy(version) of an object in the versioning directory
 func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account) (versionPath string, err error) {
-	sf, err := os.Open(p.ObjectPath(bucket, key))
+	sf, err := p.openObjectRead(bucket, key, false)
 	if err != nil {
 		return "", err
 	}
@@ -2004,7 +2045,10 @@ func (p *Posix) currentDeleteMarkerVersionId(ctx context.Context, bucket, object
 	var f *os.File
 	if !strings.HasSuffix(object, "/") {
 		var err error
-		f, err = openForRead(p.ObjectPath(bucket, object), false)
+		f, err = p.openObjectRead(bucket, object, false)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+			return "", err
+		}
 		if IsEntryGone(err) {
 			return "", s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
@@ -4681,7 +4725,10 @@ func (p *Posix) openObjectOfUpload(bucket, object, uploadID string) (_ *uploadOb
 
 	// The part may have to be hashed before it's sent, which takes buffered
 	// reads: the file isn't opened with O_DIRECT.
-	f, err := openForRead(path, false)
+	f, err := p.openObjectRead(bucket, object, false)
+	if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+		return nil, err
+	}
 	if IsEntryGone(err) || isErrNameTooLong(err) {
 		return nil, errNoUploadObject
 	}
@@ -5397,7 +5444,10 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
 	}
 
-	srcf, err := os.Open(objPath)
+	srcf, err := p.openObjectRead(srcBucket, srcObject, false)
+	if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+		return s3response.CopyPartResult{}, err
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
@@ -7535,8 +7585,12 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 	if !fid.IsDir() {
 		// openForRead opens with FILE_SHARE_DELETE on Windows so that a concurrent
 		// DeleteObject can call os.Remove on this file while the GET response body
-		// is still being streamed. On POSIX, os.Open is sufficient.
-		f, err = openForRead(objPath, p.enableODirect)
+		// is still being streamed. On POSIX, os.Open is sufficient (or openNoSymlinks
+		// when NoSymlinks is set).
+		f, err = p.openObjectRead(bucket, object, p.enableODirect)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+			return nil, err
+		}
 		if IsEntryGone(err) {
 			// the object was removed after the stat above, or its directory
 			// was, which a shared filesystem can report as ENOTDIR or ESTALE.
@@ -7566,7 +7620,10 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 				bucket = filepath.Join(p.versioningDir, bucket)
 				object = filepath.Join(genObjVersionKey(object), requestedVersionId)
 				objPath = p.ObjectPath(bucket, object)
-				f, err = openForRead(objPath, p.enableODirect)
+				f, err = p.openObjectRead(bucket, object, p.enableODirect)
+				if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+					return nil, err
+				}
 				if IsEntryGone(err) {
 					return nil, goneErr()
 				}
@@ -8356,7 +8413,10 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	}
 
 	objPath := joinPathWithTrailer(p.BucketPath(srcBucket), srcObject)
-	f, err := os.Open(objPath)
+	f, err := p.openObjectRead(srcBucket, srcObject, false)
+	if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+		return s3response.CopyObjectOutput{}, err
+	}
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 		if p.versioningEnabled() && vEnabled {
 			return s3response.CopyObjectOutput{}, s3err.GetNoSuchVersionErr(origSrcObject, srcVersionId)
@@ -8525,7 +8585,10 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			// If a different checksum algorith is specified
 			// first caclculate and store the checksum
 			if checksums.Algorithm != input.ChecksumAlgorithm {
-				f, err := os.Open(dstObjdPath)
+				f, err := p.openObjectRead(dstBucket, dstObject, false)
+				if errors.Is(err, s3err.GetAPIError(s3err.ErrSymlinkObjectKey)) {
+					return s3response.CopyObjectOutput{}, err
+				}
 				if err != nil {
 					return s3response.CopyObjectOutput{}, fmt.Errorf("open obj file: %w", err)
 				}
