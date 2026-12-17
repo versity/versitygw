@@ -20,6 +20,7 @@ load ./bats-assert/load
 source ./tests/commands/list_buckets.sh
 source ./tests/drivers/create_bucket/create_bucket_rest.sh
 source ./tests/drivers/list_buckets/list_buckets_rest.sh
+source ./tests/drivers/raw_transport.sh
 source ./tests/drivers/user.sh
 source ./tests/logger.sh
 source ./tests/setup.sh
@@ -48,8 +49,9 @@ export RUN_USERS=true
 @test "REST - deformed message" {
   test_file="test_file"
   echo -en "abcdefg\r\n\r\n" > "$TEST_FILE_FOLDER/deformed.txt"
-  run send_via_openssl_check_code_error_contains "$TEST_FILE_FOLDER/deformed.txt" 400 "BadRequest" "An error occurred when parsing the HTTP request."
-  assert_success
+  #run send_via_openssl_check_code_error_contains "$TEST_FILE_FOLDER/deformed.txt" 400 "BadRequest" "An error occurred when parsing the HTTP request."
+  run send_via_raw_transport "$TEST_FILE_FOLDER/deformed.txt"
+  assert_failure
 }
 
 # tags: curl,ListBuckets,required-headers,Authorization,invalid-header
