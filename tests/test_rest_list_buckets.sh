@@ -20,6 +20,7 @@ load ./bats-assert/load
 source ./tests/commands/list_buckets.sh
 source ./tests/drivers/create_bucket/create_bucket_rest.sh
 source ./tests/drivers/list_buckets/list_buckets_rest.sh
+source ./tests/drivers/raw_transport.sh
 source ./tests/drivers/user.sh
 source ./tests/logger.sh
 source ./tests/setup.sh
@@ -27,28 +28,68 @@ source ./tests/setup.sh
 export RUN_USERS=true
 
 # tags: openssl,malformed-message
-@test "REST - empty message" {
-  test_file="test_file"
-  if [ "$DIRECT" != "true" ]; then
+@test "REST - incomplete message" {
+  local bucket_name test_file
+
+  if [ "$RUN_VERSITYGW" == "true" ]; then
     skip "https://github.com/versity/versitygw/issues/1249"
   fi
-  run get_bucket_name "$BUCKET_ONE_NAME"
+  run get_file_name
+  assert_success
+  test_file="$output"
+
+  run setup_bucket_v3 "$BUCKET_ONE_NAME"
   assert_success
   bucket_name="$output"
 
-  run setup_bucket_and_file_v2 "$bucket_name" "$test_file"
+  echo -en "\r\n" > "$TEST_FILE_FOLDER/$test_file"
+  run send_via_raw_transport_with_timeout "$TEST_FILE_FOLDER/$test_file" 60
+  # returns success if the connection is eventually closed by the server
+  assert_success
+}
+
+@test "REST - empty message" {
+  if [ "$RUN_VERSITYGW" == "true" ]; then
+    skip "https://github.com/versity/versitygw/issues/1249"
+  fi
+  local bucket_name test_file response_data response_file xml_data
+
+  run get_file_names 3
+  assert_success
+  read -r test_file response_file xml_data <<< "$output"
+
+  run setup_bucket_v3 "$BUCKET_ONE_NAME"
+  assert_success
+  bucket_name="$output"
+
+  echo -en "\r\n\r\n" > "$TEST_FILE_FOLDER/$test_file"
+  run send_via_raw_transport_with_timeout "$TEST_FILE_FOLDER/$test_file" 60
+  assert_success
+  response_data="$output"
+
+  run check_http_response_code "$response_data" 400
   assert_success
 
-  echo -en "\r\n" > "$TEST_FILE_FOLDER/empty.txt"
-  run send_via_openssl_with_timeout "$TEST_FILE_FOLDER/empty.txt"
+  run bash -c 'printf "%s\n" "$1" > "$2"' bash "$response_data" "$TEST_FILE_FOLDER/$response_file"
+  assert_success
+
+  run get_xml_data "$TEST_FILE_FOLDER/$response_file" "$TEST_FILE_FOLDER/$xml_data"
+  assert_success
+
+  run check_xml_error_contains "$TEST_FILE_FOLDER/$xml_data" "BadRequest" "An error occurred"
   assert_success
 }
 
 # tags: malformed-message,openssl
 @test "REST - deformed message" {
-  test_file="test_file"
-  echo -en "abcdefg\r\n\r\n" > "$TEST_FILE_FOLDER/deformed.txt"
-  run send_via_openssl_check_code_error_contains "$TEST_FILE_FOLDER/deformed.txt" 400 "BadRequest" "An error occurred when parsing the HTTP request."
+  local test_file
+
+  run get_file_name
+  assert_success
+  test_file="$output"
+
+  echo -en "abcdefg\r\n\r\n" > "$TEST_FILE_FOLDER/$test_file"
+  run send_via_raw_transport_check_code_error_contains "$TEST_FILE_FOLDER/$test_file" 400 "BadRequest" "An error occurred when parsing the HTTP request."
   assert_success
 }
 
