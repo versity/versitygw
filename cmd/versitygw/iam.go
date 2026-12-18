@@ -15,6 +15,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 
@@ -36,6 +37,13 @@ func runIAM(ctx *cli.Context) error {
 	logLvl, err := parseLogLevel()
 	if err != nil {
 		return err
+	}
+
+	// These encrypt the accounts file of the gateway's internal IAM service.
+	// This command reads the same VGW_IAM_DIR for its own --dir, which they
+	// do not encrypt, so they are refused instead of ignored.
+	if iamEncryptionKeys != "" || iamEncryptionMigrate {
+		return fmt.Errorf("IAM encryption (--iam-encryption-keys, --iam-encryption-migrate) is only supported with the gateway's internal IAM service (--iam-dir), not with the standalone IAM service")
 	}
 
 	return embedgw.RunIAMAPI(ctx.Context, &embedgw.IAMConfig{

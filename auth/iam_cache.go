@@ -33,7 +33,10 @@ type IAMCache struct {
 	cancel   context.CancelFunc
 }
 
-var _ IAMService = &IAMCache{}
+var (
+	_ IAMService            = &IAMCache{}
+	_ EncryptionKeyReloader = &IAMCache{}
+)
 
 type item struct {
 	value Account
@@ -202,6 +205,24 @@ func (c *IAMCache) UpdateUserAccount(access string, props MutableProps) error {
 // does not make use of the cache
 func (c *IAMCache) ListUserAccounts() ([]Account, error) {
 	return c.service.ListUserAccounts()
+}
+
+// EncryptsAccounts implements EncryptionKeyReloader for the service the
+// cache is in front of.
+func (c *IAMCache) EncryptsAccounts() bool {
+	enc, ok := c.service.(EncryptionKeyReloader)
+	return ok && enc.EncryptsAccounts()
+}
+
+// ReloadEncryptionKeys implements EncryptionKeyReloader for the service the
+// cache is in front of. The accounts do not change with the keys they are
+// encrypted with, so the cache keeps what it holds.
+func (c *IAMCache) ReloadEncryptionKeys() (string, error) {
+	reloader, ok := c.service.(EncryptionKeyReloader)
+	if !ok {
+		return "", nil
+	}
+	return reloader.ReloadEncryptionKeys()
 }
 
 // Shutdown graceful termination of service

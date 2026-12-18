@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/versity/versitygw/internal/keyring"
 )
 
 // keyLine returns the key made of 32 bytes counting up from first, as a key
@@ -367,10 +369,10 @@ func TestFileSource(t *testing.T) {
 	if err := ring.Reload(); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("Reload of a missing file: %v", err)
 	}
-	if err := os.WriteFile(path, make([]byte, maxKeyFileSize+1), 0o600); err != nil {
+	if err := os.WriteFile(path, make([]byte, keyring.MaxKeyFileSize+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ring.Reload(); err == nil || !strings.Contains(err.Error(), "not a session token key file") {
+	if err := ring.Reload(); err == nil || !strings.Contains(err.Error(), "not a key file") {
 		t.Errorf("Reload of an oversized file: %v", err)
 	}
 	if _, err := ring.Open(token); err != nil {

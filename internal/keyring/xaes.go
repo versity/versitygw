@@ -12,7 +12,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package sessiontoken
+package keyring
 
 import (
 	"crypto/aes"
@@ -29,10 +29,10 @@ import (
 //
 // Plain AES-GCM takes a 96-bit nonce, which may be drawn at random for only
 // 2^32 messages under one key before a repeat becomes likely enough to
-// matter, and a repeated nonce lets an attacker forge messages. A sealing
-// key here seals one token for every session issued, with no counter shared
-// between the service's instances, so the nonce has to be random. With 192
-// bits it can be, for any number of tokens.
+// matter, and a repeated nonce lets an attacker forge messages. A key here
+// seals a message every time its owner writes one, with no counter shared
+// between the processes that hold the key, so the nonce has to be random.
+// With 192 bits it can be, for any number of messages.
 //
 // The construction uses nothing but AES, so it is built here from the
 // standard library alone. The Go toolchain tests the same composition
