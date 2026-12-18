@@ -17,6 +17,7 @@ package posix
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -106,6 +107,33 @@ func moveInto(tempname, objPath string, perm os.FileMode, dirs syncDirs, fsync b
 		}
 	}
 	return backend.MoveFile(tempname, objPath, perm, fsync)
+}
+
+// linkInto publishes tempname as objPath like moveInto, unless an entry is
+// already at objPath: that is reported with an error matching fs.ErrExist,
+// and tempname is left for the caller to clean up. A hard link is what
+// publishes the file without replacing anything, relative to the parent
+// handle when there is one (linkInDir is available where renameInDir is). On
+// a filesystem without hard links the file is renamed into place after a
+// check that objPath is free, which a concurrent publish can still overtake.
+func linkInto(tempname, objPath string, perm os.FileMode, dirs syncDirs, fsync bool) error {
+	var err error
+	if renameInDirSupported && len(dirs) > 0 {
+		err = linkInDir(tempname, int(dirs[0].Fd()), objPath)
+	} else {
+		err = os.Link(tempname, objPath)
+	}
+	if err == nil {
+		_ = os.Remove(tempname)
+		return nil
+	}
+	if errors.Is(err, fs.ErrExist) || isParentDirGone(err) {
+		return err
+	}
+	if _, serr := os.Lstat(objPath); serr == nil {
+		return &os.LinkError{Op: "link", Old: tempname, New: objPath, Err: fs.ErrExist}
+	}
+	return moveInto(tempname, objPath, perm, dirs, fsync)
 }
 
 // syncObjectMeta flushes the attributes written to an object that is already

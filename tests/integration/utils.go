@@ -5538,6 +5538,48 @@ func raceWorkers(workers, iterations int, fn func(worker, iteration int) error) 
 	return eg.Wait()
 }
 
+// deleteKeyVersions deletes every version and delete marker of key
+func deleteKeyVersions(s3client *s3.Client, bucket, key string) error {
+	for range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket: &bucket,
+			Prefix: &key,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("list object versions %v: %w", key, err)
+		}
+		var versionIds []*string
+		for _, v := range out.Versions {
+			if getString(v.Key) == key {
+				versionIds = append(versionIds, v.VersionId)
+			}
+		}
+		for _, v := range out.DeleteMarkers {
+			if getString(v.Key) == key {
+				versionIds = append(versionIds, v.VersionId)
+			}
+		}
+		if len(versionIds) == 0 {
+			return nil
+		}
+		for _, versionId := range versionIds {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket:    &bucket,
+				Key:       &key,
+				VersionId: versionId,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("delete %v version %v: %w", key, getString(versionId), err)
+			}
+		}
+	}
+	return fmt.Errorf("versions of %v are still listed after their deletes", key)
+}
+
 // siblingRaceData returns the data uploaded at key: it differs per key, so
 // that reading back another object is told apart.
 func siblingRaceData(key string) []byte {

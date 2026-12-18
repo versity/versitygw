@@ -206,6 +206,27 @@ func (tmp *tmpfile) setNoRecreateDir() {
 	tmp.noRecreateDir = true
 }
 
+// setNoReplace tells link() not to replace an entry that is already at the
+// object's path: link() then fails with an error matching fs.ErrExist and
+// publishes nothing. Restoring a version as the current version of an object
+// uses this, so that it never replaces a version that another request made
+// current meanwhile.
+func (tmp *tmpfile) setNoReplace() {
+	tmp.noReplace = true
+}
+
+// clearNoReplace makes link replace an entry at the object path again
+func (tmp *tmpfile) clearNoReplace() {
+	tmp.noReplace = false
+}
+
+// linkRetryable reports whether err, returned by link, is an entry at the
+// object path that link didn't replace, as setNoReplace asked: the file is
+// left as it was then, and link publishes it when called again.
+func (tmp *tmpfile) linkRetryable(err error) bool {
+	return tmp.noReplace && errors.Is(err, fs.ErrExist)
+}
+
 // applyModTime sets the modification time requested with setModTime on the
 // file at path. Windows updates the last write time when a handle the file
 // was written through is closed, so it has to be set after that handle is

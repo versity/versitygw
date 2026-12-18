@@ -53,6 +53,11 @@ type tmpfile struct {
 	newFilePerm   fs.FileMode
 	fsync         bool
 	noRecreateDir bool
+	noReplace     bool
+	// closed reports that a named file was flushed and closed by a link
+	// that didn't publish it, so that it's published as it is when link is
+	// called again
+	closed bool
 	// modTime is the modification time the file is published with,
 	// the time it was last written if zero
 	modTime time.Time
@@ -446,10 +451,11 @@ const (
 )
 
 // linkatOTmpfile links the O_TMPFILE identified by procdir/fdName into dir/basename.
-// Handles EEXIST by linking to a temporary name and atomically renaming it into place.
-func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string) error {
+// Handles EEXIST by linking to a temporary name and atomically renaming it into place,
+// unless noReplace is set: EEXIST is returned then.
+func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string, noReplace bool) error {
 	err := unix.Linkat(procdirFd, fdName, dirFd, basename, unix.AT_SYMLINK_FOLLOW)
-	if !errors.Is(err, syscall.EEXIST) {
+	if noReplace || !errors.Is(err, syscall.EEXIST) {
 		return err
 	}
 	// Linkat cannot overwrite an existing file; link to a temp name then rename atomically.
@@ -472,9 +478,14 @@ func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string) error {
 	}
 }
 
-func (tmp *tmpfile) link() error {
-	// make sure this is cleaned up in all error cases
-	defer tmp.f.Close()
+func (tmp *tmpfile) link() (err error) {
+	// make sure this is cleaned up in all error cases, but the one that
+	// leaves the file to be published again
+	defer func() {
+		if !tmp.linkRetryable(err) {
+			tmp.f.Close()
+		}
+	}()
 
 	// We use Linkat/Rename as the atomic operation for object puts. The
 	// upload is written to a temp (or unnamed/O_TMPFILE) file to not conflict
@@ -492,7 +503,7 @@ func (tmp *tmpfile) link() error {
 	}
 
 	// the unnamed file has no path until it's linked
-	err := tmp.applyModTime(filepath.Join(procfddir, tmp.procFDName))
+	err = tmp.applyModTime(filepath.Join(procfddir, tmp.procFDName))
 	if err != nil {
 		return fmt.Errorf("set tmpfile modification time: %w", err)
 	}
@@ -533,7 +544,7 @@ func (tmp *tmpfile) link() error {
 		}
 
 		err = linkatOTmpfile(int(procdir.Fd()), dirfd,
-			srcFDName, filepath.Base(objPath))
+			srcFDName, filepath.Base(objPath), tmp.noReplace)
 		if err != nil {
 			if d != nil {
 				d.Close()
@@ -562,36 +573,43 @@ func (tmp *tmpfile) link() error {
 func (tmp *tmpfile) fallbackLink() error {
 	tempname := tmp.f.Name()
 
-	// reset default file mode because CreateTemp uses 0600
-	tmp.f.Chmod(tmp.newFilePerm)
+	if !tmp.closed {
+		// reset default file mode because CreateTemp uses 0600
+		tmp.f.Chmod(tmp.newFilePerm)
 
-	err := tmp.applyModTime(tempname)
-	if err != nil {
-		tmp.f.Close()
-		return fmt.Errorf("set tmpfile modification time: %w", err)
-	}
+		err := tmp.applyModTime(tempname)
+		if err != nil {
+			tmp.f.Close()
+			return fmt.Errorf("set tmpfile modification time: %w", err)
+		}
 
-	err = tmp.syncData()
-	if err != nil {
-		tmp.f.Close()
-		return err
-	}
+		err = tmp.syncData()
+		if err != nil {
+			tmp.f.Close()
+			return err
+		}
 
-	err = tmp.f.Close()
-	if err != nil {
-		return fmt.Errorf("close tmpfile: %w", err)
+		tmp.closed = true
+		err = tmp.f.Close()
+		if err != nil {
+			return fmt.Errorf("close tmpfile: %w", err)
+		}
 	}
 
 	objPath := filepath.Join(tmp.bucket, tmp.objname)
 	var syncd syncDirs
-	err = tmp.publishInDir(filepath.Dir(objPath), func() error {
+	err := tmp.publishInDir(filepath.Dir(objPath), func() error {
 		d, err := tmp.openDirForSync(filepath.Dir(objPath))
 		if err != nil {
 			return fmt.Errorf("open parent dir: %w", err)
 		}
 		// rename only works for files within the same filesystem,
 		// MoveFile falls back to copy otherwise
-		err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		if tmp.noReplace {
+			err = linkInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		} else {
+			err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		}
 		if err != nil {
 			if d != nil {
 				d.Close()
