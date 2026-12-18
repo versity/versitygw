@@ -88,7 +88,7 @@ ECHO "Running the sdk test over https"
 # The gateway closes the connection after every response unless keep-alive
 # is enabled, and over TLS each new connection costs a full handshake. The
 # http stages keep the default, the https ones run with keep-alive.
-GOCOVERDIR=/tmp/https.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" --keep-alive -p :7071 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG /tmp/gw &
+GOCOVERDIR=/tmp/https.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" --tls-min-version 1.3 --tls-groups secp256r1 --keep-alive -p :7071 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG /tmp/gw &
 GW_HTTPS_PID=$!
 
 sleep 1

@@ -479,6 +479,14 @@ spec:
               value: {{ $tlsBodyBufferSize | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.tls.minVersion }}
+            - name: VGW_TLS_MIN_VERSION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.tls.groups }}
+            - name: VGW_TLS_GROUPS
+              value: {{ join "," . | quote }}
+            {{- end }}
             # Extra user-provided environment variables
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
