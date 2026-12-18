@@ -129,12 +129,27 @@ send_via_raw_transport() {
   return 0
 }
 
+check_http_response_code() {
+  if ! check_param_count_v2 "raw data, expected code" 2 $#; then
+    return 1
+  fi
+  local raw_data="$1" expected_code="$2"
+  local response_code
+
+  response_code="$(echo "$raw_data" | grep "HTTP/" | awk '{print $2}')"
+  if [ "$response_code" != "$expected_code" ]; then
+    log 2 "expected '$expected_code', actual '$response_code' (error response:  '$http_response')"
+    return 1
+  fi
+  return 0
+}
+
 send_via_raw_transport_and_check_code() {
   if ! check_param_count_v2 "command file, expected code" 2 $#; then
     return 1
   fi
   local command_file="$1" expected_code="$2"
-  local response http_response response_code
+  local response http_response
 
   if ! response=$(send_via_raw_transport "$command_file" 2>&1); then
     log 2 "error sending command via raw transport: $response"
@@ -142,9 +157,8 @@ send_via_raw_transport_and_check_code() {
   fi
   http_response="$response"
 
-  response_code="$(echo "$http_response" | grep "HTTP/" | awk '{print $2}')"
-  if [ "$response_code" != "$expected_code" ]; then
-    log 2 "expected '$expected_code', actual '$response_code' (error response:  '$http_response')"
+  if ! check_http_response_code "$http_response" "$expected_code"; then
+    log 2 "error checking http response code"
     return 1
   fi
   echo "$http_response"

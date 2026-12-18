@@ -44,15 +44,19 @@ export RUN_USERS=true
 
   echo -en "\r\n" > "$TEST_FILE_FOLDER/$test_file"
   run send_via_raw_transport_with_timeout "$TEST_FILE_FOLDER/$test_file" 60
-  assert_failure
+  # returns success if the connection is eventually closed by the server
+  assert_success
 }
 
 @test "REST - empty message" {
-  local bucket_name test_file
+  if [ "$RUN_VERSITYGW" == "true" ]; then
+    skip "https://github.com/versity/versitygw/issues/1249"
+  fi
+  local bucket_name test_file response_data response_file xml_data
 
-  run get_file_name
+  run get_file_names 3
   assert_success
-  test_file="$output"
+  read -r test_file response_file xml_data <<< "$output"
 
   run setup_bucket_v3 "$BUCKET_ONE_NAME"
   assert_success
@@ -60,6 +64,19 @@ export RUN_USERS=true
 
   echo -en "\r\n\r\n" > "$TEST_FILE_FOLDER/$test_file"
   run send_via_raw_transport_with_timeout "$TEST_FILE_FOLDER/$test_file" 60
+  assert_success
+  response_data="$output"
+
+  run check_http_response_code "$response_data" 400
+  assert_success
+
+  run bash -c 'printf "%s\n" "$1" > "$2"' bash "$response_data" "$TEST_FILE_FOLDER/$response_file"
+  assert_success
+
+  run get_xml_data "$TEST_FILE_FOLDER/$response_file" "$TEST_FILE_FOLDER/$xml_data"
+  assert_success
+
+  run check_xml_error_contains "$TEST_FILE_FOLDER/$xml_data" "BadRequest" "An error occurred"
   assert_success
 }
 
