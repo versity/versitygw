@@ -17,108 +17,12 @@
 source ./tests/drivers/xml.sh
 source ./tests/report.sh
 
-#write_openssl_command_to_command_log() {
-#  if ! check_param_count_v2 "command file" 1 $#; then
-#    return 1
-#  fi
-#
-#  local max_chars=1024 response file_size log_data
-#
-#  if [ -n "$MAX_OPENSSL_COMMAND_LOG_BYTES" ]; then
-#    max_chars="$MAX_OPENSSL_COMMAND_LOG_BYTES"
-#  fi
-#
-#  if ! response=$(get_file_size "$1" 2>&1); then
-#    log 2 "error getting file size: $response"
-#    return 1
-#  fi
-#  file_size="$response"
-#
-#  if [ "$max_chars" -eq -1 ] || [ "$file_size" -lt "$max_chars" ]; then
-#    log_data=$(perl -pe 's/\x00/<NULL>/g' "$1" | perl -pe 's/\r/<CR>/g')
-#  else
-#    log_data=$(head -c "$max_chars" "$1" | perl -pe 's/\x00/<NULL>/g' | perl -pe 's/\r/<CR>/g')
-#    log_data+="<TRUNC>"
-#  fi
-#
-#  while IFS=$' ' read -r -a line_words; do
-#    if [ "${#line_words[@]}" -eq 0 ]; then
-#      masked_words=""
-#    elif ! response=$(mask_arg_array "${line_words[@]}" 2>&1); then
-#      echo "error masking args: $response"
-#      return 1
-#    else
-#      masked_words="$response"
-#    fi
-#    # shellcheck disable=SC2154
-#    echo "$masked_words" >> "$COMMAND_LOG"
-#  done <<< "$log_data"
-#  return 0
-#}
-
-send_openssl_command() {
-  if ! check_param_count_v2 "command file" 1 $#; then
-    return 1
-  fi
-  local command_file="$1"
-
-  if ! response=$(openssl s_client -connect "$host" -ign_eof < "$command_file" 2>&1); then
-    log 2 "error sending openssl command: $response"
-    return 1
-  fi
-  return 0
-}
-
-send_via_openssl() {
-  if ! check_param_count_v2 "command file" 1 $#; then
-    return 1
-  fi
-  local host response
-
-  host="${AWS_ENDPOINT_URL#http*://}"
-  if [[ "$host" =~ s3\..*amazonaws\.com ]]; then
-    host+=":443"
-  fi
-  log 5 "connecting to $host"
-  if [ -n "$COMMAND_LOG" ]; then
-    if ! response=$(write_openssl_command_to_command_log "$1" 2>&1); then
-      log 2 "error writing OpenSSL command to command log: $response"
-      return 1
-    fi
-  fi
-  if ! record_raw_transport_command "$1"; then
-    log 3 "error recording openssl command"
-  fi
-  log 5 "sending openssl command file '$1'"
-  if ! response=$(openssl s_client -connect "$host" -ign_eof < "$1" 2>&1); then
-    log 2 "error sending openssl command: $response"
-    return 1
-  fi
-  log 5 "response: $response"
-
-  echo "$response"
-  return 0
-}
-
 send_via_openssl_and_check_code() {
   if ! check_param_count_v2 "command file, expected code" 2 $#; then
     return 1
   fi
-
-  local response http_response response_code
-  if ! response=$(send_via_openssl "$1" 2>&1); then
-    log 2 "error sending command via openssl: $response"
-    return 1
-  fi
-  http_response="$response"
-
-  response_code="$(echo "$http_response" | grep "HTTP/" | awk '{print $2}')"
-  if [ "$response_code" != "$2" ]; then
-    log 2 "expected '$2', actual '$response_code' (error response:  '$http_response')"
-    return 1
-  fi
-  echo "$http_response"
-  return 0
+  local command_file="$1" expected_code="$2"
+  send_via_raw_transport_and_check_code "$command_file" "$expected_code"
 }
 
 send_via_openssl_and_check_code_header() {
@@ -151,25 +55,7 @@ send_via_openssl_get_xml_data() {
     return 1
   fi
   local command_file="$1" expected_http_code="$2"
-  local response response_file xml_file
-
-  if ! response=$(get_file_names 2 2>&1); then
-    log 2 "error getting file names: $response"
-    return 1
-  fi
-  read -r response_file xml_file <<< "$response"
-
-  if ! response=$(send_via_openssl_and_check_code "$command_file" "$expected_http_code" 2>&1); then
-    log 2 "error sending and checking code: $response"
-    return 1
-  fi
-  echo -n "$response" > "$TEST_FILE_FOLDER/$response_file"
-  if ! response=$(get_xml_data "$TEST_FILE_FOLDER/$response_file" "$TEST_FILE_FOLDER/$xml_file" 2>&1); then
-    log 2 "error parsing XML data from result: $response"
-    return 1
-  fi
-  printf '%s\n' "$TEST_FILE_FOLDER/$xml_file"
-  return 0
+  send_via_raw_transport_get_xml_data "$command_file" "$expected_http_code"
 }
 
 send_via_openssl_check_code_error() {
@@ -197,47 +83,15 @@ send_via_openssl_check_code_error_contains() {
     return 1
   fi
   local command_file="$1" expected_http_code="$2" expected_error="$3" message="$4"
-  local response xml_file
-
-  if ! response=$(send_via_openssl_get_xml_data "$command_file" "$expected_http_code" 2>&1); then
-    log 2 "error sending openssl command and getting XML data: $response"
-    return 1
-  fi
-  xml_file="$response"
-
-  if ! check_xml_error_contains "$xml_file" "$expected_error" "$message"; then
-    log 2 "error checking xml error, message"
-    return 1
-  fi
-  return 0
+  send_via_raw_transport_check_code_error_contains "$command_file" "$expected_http_code" "$expected_error" "$message"
 }
 
 send_via_openssl_with_timeout() {
   if ! check_param_count_v2 "command file" 1 $#; then
     return 1
   fi
-  local host response exit_code=0 http_response
-
-  host="${AWS_ENDPOINT_URL#http*://}"
-  if [[ "$host" =~ s3\..*amazonaws\.com ]]; then
-    host+=":443"
-  fi
-  log 5 "connecting to $host"
-  response=$(timeout 65 openssl s_client -connect "$host" -ign_eof < "$1" 2>&1) || exit_code=$?
-  if [ "$exit_code" == 124 ]; then
-    log 2 "error:  openssl command timed out"
-    return 1
-  elif [ "$exit_code" != 0 ]; then
-    log 2 "error sending openssl command: exit code $exit_code, response: $response"
-    return 1
-  fi
-  http_response="$response"
-
-  if ! [[ "$http_response" =~ .*$'\nclosed' ]]; then
-    log 2 "connection not closed properly: $result"
-    return 1
-  fi
-  return 0
+  local command_file="$1"
+  send_via_raw_transport_with_timeout "$command_file" 60
 }
 
 send_openssl_go_command_expect_error() {

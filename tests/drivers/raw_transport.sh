@@ -53,13 +53,8 @@ write_raw_transport_command_to_command_log() {
   return 0
 }
 
-send_via_raw_transport() {
-  if ! check_param_count_v2 "command file" 1 $#; then
-    return 1
-  fi
-  local command_file="$1"
-  local -a transport
-  local host port response ssl=false
+get_ssl_host_and_port() {
+  local ssl=false host port
 
   case "$AWS_ENDPOINT_URL" in
     https://*) ssl=true; port=443 ;;
@@ -73,9 +68,27 @@ send_via_raw_transport() {
     host="${host%:*}"
   fi
   if [ -z "$host" ] || ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-    log 2 "invalid raw transport host or port"
+    log 2 "invalid raw transport host or port (host: '$host', port: '$port')"
     return 1
   fi
+  printf '%s %s %s\n' "$ssl" "$host" "$port"
+  return 0
+}
+
+send_via_raw_transport_with_timeout() {
+  if ! check_param_count_v2 "command file, timeout" 2 $#; then
+    return 1
+  fi
+  local command_file="$1" timeout="$2"
+  local -a transport
+  local response ssl host port
+
+  if ! response=$(get_ssl_host_and_port 2>&1); then
+    log 2 "error getting SSL, host, and port: $response"
+    return 1
+  fi
+  read -r ssl host port <<< "$response"
+
   log 5 "connecting to $host:$port"
   if [ -n "$COMMAND_LOG" ]; then
     if ! response=$(write_raw_transport_command_to_command_log "$command_file" 2>&1); then
@@ -87,11 +100,11 @@ send_via_raw_transport() {
     log 3 "error recording raw transport command"
   fi
   if [ "$ssl" == "true" ]; then
-    transport=(openssl s_client -connect "$host:$port" -ign_eof)
+    transport=(timeout "$timeout" openssl s_client -connect "$host:$port" -ign_eof)
   else
     host="${host#\[}"
     host="${host%\]}"
-    transport=(nc -w 5 "$host" "$port")
+    transport=(timeout "$timeout" nc -w 5 "$host" "$port")
   fi
   if ! response=$("${transport[@]}" < "$command_file" 2>&1); then
     log 2 "error sending raw transport command: $response"
@@ -100,6 +113,19 @@ send_via_raw_transport() {
   log 5 "response: $response"
 
   echo "$response"
+  return 0
+}
+
+send_via_raw_transport() {
+  if ! check_param_count_v2 "command file" 1 $#; then
+    return 1
+  fi
+  local command_file="$1"
+
+  if ! send_via_raw_transport_with_timeout "$command_file" 0; then
+    log 2 "error sending command via raw transport"
+    return 1
+  fi
   return 0
 }
 
@@ -122,5 +148,51 @@ send_via_raw_transport_and_check_code() {
     return 1
   fi
   echo "$http_response"
+  return 0
+}
+
+send_via_raw_transport_get_xml_data() {
+  if ! check_param_count_v2 "command file, expected HTTP code" 2 $#; then
+    return 1
+  fi
+  local command_file="$1" expected_http_code="$2"
+  local response response_file xml_file
+
+  if ! response=$(get_file_names 2 2>&1); then
+    log 2 "error getting file names: $response"
+    return 1
+  fi
+  read -r response_file xml_file <<< "$response"
+
+  if ! response=$(send_via_raw_transport_and_check_code "$command_file" "$expected_http_code" 2>&1); then
+    log 2 "error sending and checking code: $response"
+    return 1
+  fi
+  echo -n "$response" > "$TEST_FILE_FOLDER/$response_file"
+  if ! response=$(get_xml_data "$TEST_FILE_FOLDER/$response_file" "$TEST_FILE_FOLDER/$xml_file" 2>&1); then
+    log 2 "error parsing XML data from result: $response"
+    return 1
+  fi
+  printf '%s\n' "$TEST_FILE_FOLDER/$xml_file"
+  return 0
+}
+
+send_via_raw_transport_check_code_error_contains() {
+  if ! check_param_count_v2 "command file, expected code, error, message" 4 $#; then
+    return 1
+  fi
+  local command_file="$1" expected_http_code="$2" expected_error="$3" message="$4"
+  local response xml_file
+
+  if ! response=$(send_via_raw_transport_get_xml_data "$command_file" "$expected_http_code" 2>&1); then
+    log 2 "error sending openssl command and getting XML data: $response"
+    return 1
+  fi
+  xml_file="$response"
+
+  if ! check_xml_error_contains "$xml_file" "$expected_error" "$message"; then
+    log 2 "error checking xml error, message"
+    return 1
+  fi
   return 0
 }
