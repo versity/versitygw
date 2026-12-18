@@ -83,14 +83,14 @@ source ./tests/setup_unit.sh
       return 1
     fi
     echo "${tests[$i]}" > "${TEST_FILE_FOLDER}/${file_name}"
-    run get_openssl_method_route_queries "${TEST_FILE_FOLDER}/${file_name}"
+    run get_raw_transport_method_route_queries "${TEST_FILE_FOLDER}/${file_name}"
     assert_output "${expected_output[$i]}"
   done
 }
 
 # tags:  unit
 @test "report - check for copy header value" {
-  test_clients=("OPENSSL" "OPENSSL" "CURL" "CURL" "CUR")
+  test_clients=("RAW" "RAW" "CURL" "CURL" "CUR")
   test_data=("GET / HTTP/1.1
             Authorization: AWS4-HMAC-SHA256 Credential=AKIAQJVWFRZQNI6LF3W7/20250911/us-east-1/s3/aws4_request,SignedHeaders=x-amz-content-sha256;x-amz-date,Signature=86ffbe2317caddcac569b25aa9b8e8db4a613a639b2a402cf4a9dc0e975ba997
             x-amz-content-sha256:UNSIGNED-PAYLOAD"

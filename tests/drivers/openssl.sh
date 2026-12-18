@@ -14,6 +14,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+source ./tests/drivers/raw_transport.sh
 source ./tests/drivers/xml.sh
 source ./tests/report.sh
 
