@@ -59,6 +59,14 @@ send_via_openssl_get_xml_data() {
   send_via_raw_transport_get_xml_data "$command_file" "$expected_http_code"
 }
 
+send_via_openssl() {
+  if ! check_param_count_v2 "command file" 1 $#; then
+    return 1
+  fi
+  local command_file="$1"
+  send_via_raw_transport "$command_file"
+}
+
 send_via_openssl_check_code_error() {
   if ! check_param_count_v2 "command file, expected code, error" 3 $#; then
     return 1
