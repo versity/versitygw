@@ -20,7 +20,6 @@ import (
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
-	"io"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -2263,18 +2262,11 @@ func marshalAndReadXMLText(t *testing.T, s string) string {
 	assert.NoError(t, err)
 	assert.False(t, strings.ContainsRune(string(raw), '\uFFFD'), "marshaled XML contains U+FFFD: %s", raw)
 
-	dec := xml.NewDecoder(bytes.NewReader(raw))
-	var text string
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			break
-		}
-		assert.NoError(t, err)
-		if data, ok := tok.(xml.CharData); ok {
-			text += string(data)
-		}
+	var v struct {
+		Text string `xml:",chardata"`
 	}
+	assert.NoError(t, xml.Unmarshal(raw, &v))
+	text := v.Text
 	assert.False(t, strings.ContainsRune(text, '\uFFFD'), "decoded XML text contains U+FFFD: %q", text)
 	return text
 }
@@ -2367,6 +2359,12 @@ func TestEncodeDecodeContinuationToken(t *testing.T) {
 			input:       xmlContinuationTokenPrefix + "not base64!!!",
 			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"not base64!!!")),
 			wantDecoded: xmlContinuationTokenPrefix + "not base64!!!",
+		},
+		{
+			name:        "prefix with non canonical trailing bits",
+			input:       xmlContinuationTokenPrefix + "YgF",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"YgF")),
+			wantDecoded: xmlContinuationTokenPrefix + "YgF",
 		},
 	}
 

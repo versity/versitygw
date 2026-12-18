@@ -1543,7 +1543,7 @@ func DecodeContinuationToken(token string) string {
 	if rest == "" {
 		return token
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(rest)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(rest)
 	if err != nil {
 		return token
 	}

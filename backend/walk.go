@@ -603,6 +603,11 @@ func processDir(
 			strings.HasPrefix(walkstate.marker, fullObjectName)) {
 			return entriesIndex
 		}
+		// every key under a directory rolled up into a common prefix that
+		// is not after the marker was listed on an earlier page
+		if cp, ok := dirCommonPrefix(fullObjectName, walkstate); ok && cp <= walkstate.marker {
+			return entriesIndex
+		}
 	}
 	if walkstate.pastMax {
 		walkstate.truncated = true
@@ -610,6 +615,18 @@ func processDir(
 	}
 	readDir(fullDirectoryName, walkstate)
 	return entriesIndex
+}
+
+// dirCommonPrefix returns the common prefix every key under dir rolls up into.
+func dirCommonPrefix(dir string, walkstate *walkState) (string, bool) {
+	if walkstate.delimiter == "" || !strings.HasPrefix(dir, walkstate.prefix) {
+		return "", false
+	}
+	before, _, found := strings.Cut(strings.TrimPrefix(dir, walkstate.prefix), walkstate.delimiter)
+	if !found {
+		return "", false
+	}
+	return walkstate.prefix + before + walkstate.delimiter, true
 }
 
 func makeFullObjectName(path string, entry string) string {

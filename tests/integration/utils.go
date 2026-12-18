@@ -136,9 +136,15 @@ func setup(s *S3Conf, bucket string, opts ...setupOpt) error {
 func teardown(s *S3Conf, bucket string) error {
 	s3client := s.GetClient()
 
-	deleteObject := func(bucket, key, versionId *string) error {
+	// keys are listed url encoded, as XML can't carry every key
+	deleteObject := func(bucket, encodedKey, versionId *string) error {
 		var attempts int
-		var err error
+
+		decoded, err := url.QueryUnescape(*encodedKey)
+		if err != nil {
+			return fmt.Errorf("decode object key %q: %w", *encodedKey, err)
+		}
+		key := &decoded
 		for attempts < maxRetryAttempts {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err = s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
@@ -160,7 +166,7 @@ func teardown(s *S3Conf, bucket string) error {
 	}
 
 	if s.versioningEnabled {
-		in := &s3.ListObjectVersionsInput{Bucket: &bucket}
+		in := &s3.ListObjectVersionsInput{Bucket: &bucket, EncodingType: types.EncodingTypeUrl}
 		for {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			out, err := s3client.ListObjectVersions(ctx, in)
@@ -193,7 +199,8 @@ func teardown(s *S3Conf, bucket string) error {
 		for {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			out, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-				Bucket: &bucket,
+				Bucket:       &bucket,
+				EncodingType: types.EncodingTypeUrl,
 			})
 			cancel()
 			if err != nil {
