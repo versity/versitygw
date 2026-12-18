@@ -2575,7 +2575,7 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 		if err != nil {
 			// cleanup object if returning error
 			_ = p.removeUpload(bucket, object, uploadID)
-			return s3response.InitiateMultipartUploadResult{}, fmt.Errorf("store mp checksum algorithm: %w", err)
+			return s3response.InitiateMultipartUploadResult{}, attrStoreErr("store mp checksum algorithm", err)
 		}
 	}
 
@@ -3347,7 +3347,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 		err := p.meta.StoreAttribute(f.File(), bucket, object, versionIdKey, []byte(versionID))
 		if err != nil {
-			return res, "", fmt.Errorf("set versionId attr: %w", err)
+			return res, "", attrStoreErr("set versionId attr", err)
 		}
 	}
 
@@ -3371,7 +3371,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	if err == nil {
 		err := p.meta.StoreAttribute(f.File(), bucket, object, objectLegalHoldKey, lHold)
 		if err != nil {
-			return res, "", fmt.Errorf("set object legal hold: %w", err)
+			return res, "", attrStoreErr("set object legal hold", err)
 		}
 	}
 
@@ -3388,13 +3388,13 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	if err == nil {
 		err := p.meta.StoreAttribute(f.File(), bucket, object, objectRetentionKey, ret)
 		if err != nil {
-			return res, "", fmt.Errorf("set object retention: %w", err)
+			return res, "", attrStoreErr("set object retention", err)
 		}
 	}
 
 	err = p.meta.StoreAttribute(f.File(), bucket, object, etagkey, []byte(finalEtag))
 	if err != nil {
-		return res, "", fmt.Errorf("set etag attr: %w", err)
+		return res, "", attrStoreErr("set etag attr", err)
 	}
 
 	// Store multipart upload metadata on the final object so that GetObject /
@@ -3413,7 +3413,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 	err = p.meta.StoreAttribute(f.File(), bucket, object, mpMetaKey, mpMetaBytes)
 	if err != nil {
-		return res, "", fmt.Errorf("set object multipart metadata: %w", err)
+		return res, "", attrStoreErr("set object multipart metadata", err)
 	}
 
 	etagfi, err := p.reserveEtagStat(f, bucket, object)
@@ -6386,13 +6386,13 @@ func (p *Posix) storeStagedPutAttrs(f *os.File, po s3response.PutObjectInput, ob
 	if legalHold {
 		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectLegalHoldKey, []byte{1})
 		if err != nil {
-			return fmt.Errorf("set object legal hold: %w", err)
+			return attrStoreErr("set object legal hold", err)
 		}
 	}
 	if retention != nil {
 		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectRetentionKey, retention)
 		if err != nil {
-			return fmt.Errorf("set object lock config: %w", err)
+			return attrStoreErr("set object lock config", err)
 		}
 	}
 	return nil
