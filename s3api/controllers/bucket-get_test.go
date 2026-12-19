@@ -1204,9 +1204,10 @@ func TestS3ApiController_ListObjectsV2(t *testing.T) {
 	urlEncodedV2ResultMixedCase := urlEncodedV2Result
 	urlEncodedV2ResultMixedCase.EncodingType = "uRl"
 	tests := []struct {
-		name   string
-		input  testInput
-		output testOutput
+		name       string
+		input      testInput
+		output     testOutput
+		wantCToken *string
 	}{
 		{
 			name: "invalid encoding type",
@@ -1349,11 +1350,94 @@ func TestS3ApiController_ListObjectsV2(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "encodes xml-unsafe NextContinuationToken",
+			input: testInput{
+				locals: defaultLocals,
+				beRes: s3response.ListObjectsV2Result{
+					Name:                  utils.GetStringPtr("name"),
+					NextContinuationToken: utils.GetStringPtr("b\x01"),
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					Headers: map[string]*string{
+						"x-amz-bucket-region": utils.GetStringPtr(defaultRegion),
+					},
+					Data: s3response.ListObjectsV2Result{
+						Name:                  utils.GetStringPtr("name"),
+						NextContinuationToken: utils.GetStringPtr("vgwxml1.YgE"),
+					},
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+			},
+		},
+		{
+			name: "decodes continuation-token for backend and echoes query value",
+			input: testInput{
+				locals: defaultLocals,
+				queries: map[string]string{
+					"continuation-token": "vgwxml1.YgE",
+				},
+				beRes: s3response.ListObjectsV2Result{
+					Name:              utils.GetStringPtr("name"),
+					ContinuationToken: utils.GetStringPtr("b\x01"),
+				},
+			},
+			wantCToken: utils.GetStringPtr("b\x01"),
+			output: testOutput{
+				response: &Response{
+					Headers: map[string]*string{
+						"x-amz-bucket-region": utils.GetStringPtr(defaultRegion),
+					},
+					Data: s3response.ListObjectsV2Result{
+						Name:              utils.GetStringPtr("name"),
+						ContinuationToken: utils.GetStringPtr("vgwxml1.YgE"),
+					},
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+			},
+		},
+		{
+			name: "echoes encoded continuation-token even when decoded key is xml-safe",
+			input: testInput{
+				locals: defaultLocals,
+				queries: map[string]string{
+					"continuation-token": "vgwxml1.Yi0",
+				},
+				beRes: s3response.ListObjectsV2Result{
+					Name:              utils.GetStringPtr("name"),
+					ContinuationToken: utils.GetStringPtr("b-"),
+				},
+			},
+			wantCToken: utils.GetStringPtr("b-"),
+			output: testOutput{
+				response: &Response{
+					Headers: map[string]*string{
+						"x-amz-bucket-region": utils.GetStringPtr(defaultRegion),
+					},
+					Data: s3response.ListObjectsV2Result{
+						Name:              utils.GetStringPtr("name"),
+						ContinuationToken: utils.GetStringPtr("vgwxml1.Yi0"),
+					},
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			be := &BackendMock{
 				ListObjectsV2Func: func(contextMoqParam context.Context, listObjectsV2Input *s3.ListObjectsV2Input) (s3response.ListObjectsV2Result, error) {
+					if tt.wantCToken != nil {
+						assert.Equal(t, *tt.wantCToken, *listObjectsV2Input.ContinuationToken)
+					}
 					return tt.input.beRes.(s3response.ListObjectsV2Result), tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {

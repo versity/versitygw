@@ -1198,3 +1198,68 @@ func ListObjectsV2_ignores_request_body(s *S3Conf) error {
 		return nil
 	})
 }
+
+// ListObjectsV2_xml_unsafe_continuation_token checks that listing resumes at
+// the right key when the last key of a page can't be carried in XML.
+func ListObjectsV2_xml_unsafe_continuation_token(s *S3Conf) error {
+	testName := "ListObjectsV2_xml_unsafe_continuation_token"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		keys := []string{"a", "b\x01", "b-", "c"}
+		_, err := putObjects(s3client, keys, bucket)
+		if err != nil {
+			return err
+		}
+
+		maxKeys := int32(2)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		page1, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:       &bucket,
+			MaxKeys:      &maxKeys,
+			EncodingType: types.EncodingTypeUrl,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if page1.IsTruncated == nil || !*page1.IsTruncated {
+			return fmt.Errorf("expected first page to be truncated")
+		}
+		if page1.NextContinuationToken == nil || *page1.NextContinuationToken == "" {
+			return fmt.Errorf("expected NextContinuationToken on first page")
+		}
+		if len(page1.Contents) != 2 || getString(page1.Contents[0].Key) != "a" || getString(page1.Contents[1].Key) != "b%01" {
+			return fmt.Errorf("expected first page keys [a, b%%01], got %q", objectKeys(page1.Contents))
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		page2, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            &bucket,
+			MaxKeys:           &maxKeys,
+			EncodingType:      types.EncodingTypeUrl,
+			ContinuationToken: page1.NextContinuationToken,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if page2.IsTruncated != nil && *page2.IsTruncated {
+			return fmt.Errorf("expected second page IsTruncated to be false")
+		}
+		if getString(page2.ContinuationToken) != *page1.NextContinuationToken {
+			return fmt.Errorf("expected ContinuationToken %q, got %q", *page1.NextContinuationToken, getString(page2.ContinuationToken))
+		}
+		if len(page2.Contents) != 2 || getString(page2.Contents[0].Key) != "b-" || getString(page2.Contents[1].Key) != "c" {
+			return fmt.Errorf("expected second page keys [b-, c], got %q", objectKeys(page2.Contents))
+		}
+
+		return nil
+	})
+}
+
+func objectKeys(objects []types.Object) []string {
+	keys := make([]string, 0, len(objects))
+	for _, o := range objects {
+		keys = append(keys, getString(o.Key))
+	}
+	return keys
+}

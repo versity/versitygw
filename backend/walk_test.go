@@ -28,6 +28,7 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/backend"
@@ -887,6 +888,62 @@ func TestWalkDirectoryErrSkipObjContinues(t *testing.T) {
 	}
 
 	compareResultsOrdered("dir errskipobj continues", res, expected, t)
+}
+
+// validUTF8DirFS refuses to read a directory whose name is not valid UTF-8,
+// as os.DirFS does.
+type validUTF8DirFS struct{ fstest.MapFS }
+
+func (v validUTF8DirFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if !utf8.ValidString(name) {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+	}
+	return v.MapFS.ReadDir(name)
+}
+
+// TestWalkMarkerAtCommonPrefix checks that resuming after a common prefix does
+// not read the directories rolled up into it.
+func TestWalkMarkerAtCommonPrefix(t *testing.T) {
+	fsys := validUTF8DirFS{fstest.MapFS{
+		"a":         {},
+		"d\xe9/x":   {},
+		"d\xe9/y":   {},
+		"e":         {},
+		"f":         {},
+		"p/d\xe9/x": {},
+		"p/e":       {},
+	}}
+
+	tests := []struct {
+		name    string
+		prefix  string
+		marker  string
+		objects []string
+	}{
+		{"marker is the common prefix", "", "d\xe9/", []string{"e", "f", "p"}},
+		{"under a prefix", "p/", "p/d\xe9/", []string{"p/e"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := backend.Walk(context.Background(), fsys, tt.prefix, "/", tt.marker, 1000,
+				getObj, backend.SkipDirs{})
+			if err != nil {
+				t.Fatalf("walk: %v", err)
+			}
+
+			var objects []string
+			for _, o := range res.Objects {
+				objects = append(objects, *o.Key)
+			}
+			for _, cp := range res.CommonPrefixes {
+				objects = append(objects, strings.TrimSuffix(*cp.Prefix, "/"))
+			}
+			if !slices.Equal(objects, tt.objects) {
+				t.Errorf("listed %q, expected %q", objects, tt.objects)
+			}
+		})
+	}
 }
 
 // TestOrderWalk tests the lexicographic ordering of the object names
