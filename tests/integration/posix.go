@@ -610,6 +610,158 @@ func PutObject_race_with_delete(s *S3Conf) error {
 	})
 }
 
+// ListObjectsV2_race_with_overwrite lists the bucket while several writers
+// overwrite their own key under one prefix. An overwrite goes through a
+// temporary name before it replaces the object, and that name must never be
+// listed as an object.
+func ListObjectsV2_race_with_overwrite(s *S3Conf) error {
+	testName := "ListObjectsV2_race_with_overwrite"
+	const (
+		writers    = 4
+		listers    = 4
+		iterations = 500
+	)
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		keys := make(map[string]struct{}, writers)
+		put := func(key, body string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+				Body:   strings.NewReader(body),
+			})
+			return err
+		}
+		for w := range writers {
+			key := fmt.Sprintf("a/b/k%d", w)
+			keys[key] = struct{}{}
+			if err := put(key, "init"); err != nil {
+				return fmt.Errorf("initial put of %v: %w", key, err)
+			}
+		}
+
+		stop := make(chan struct{})
+		eg := errgroup.Group{}
+
+		var putWG sync.WaitGroup
+		for w := range writers {
+			putWG.Add(1)
+			eg.Go(func() error {
+				defer putWG.Done()
+				key := fmt.Sprintf("a/b/k%d", w)
+				for i := range iterations {
+					if err := put(key, fmt.Sprintf("v%d", i)); err != nil {
+						return fmt.Errorf("writer %d overwrite %d: %w", w, i, err)
+					}
+				}
+				return nil
+			})
+		}
+
+		go func() {
+			putWG.Wait()
+			close(stop)
+		}()
+
+		for range listers {
+			eg.Go(func() error {
+				for {
+					select {
+					case <-stop:
+						return nil
+					default:
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+					res, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+						Bucket: &bucket,
+					})
+					cancel()
+					if err != nil {
+						return fmt.Errorf("list: %w", err)
+					}
+					for _, obj := range res.Contents {
+						got := aws.ToString(obj.Key)
+						if _, ok := keys[got]; !ok {
+							return fmt.Errorf("unexpected key listed during overwrite: %q", got)
+						}
+					}
+				}
+			})
+		}
+
+		return eg.Wait()
+	})
+}
+
+// PutObject_race_with_delete_same_key overwrites one nested key while it is
+// being deleted. A delete of the key removes its empty parent directories,
+// possibly after an overwrite has staged its data and before it publishes
+// the object. Every upload must succeed.
+func PutObject_race_with_delete_same_key(s *S3Conf) error {
+	testName := "PutObject_race_with_delete_same_key"
+	const (
+		writers    = 4
+		deleters   = 2
+		iterations = 100
+	)
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		key := "a/b/k"
+		stop := make(chan struct{})
+		eg := errgroup.Group{}
+
+		var putWG sync.WaitGroup
+		for w := range writers {
+			putWG.Add(1)
+			eg.Go(func() error {
+				defer putWG.Done()
+				for i := range iterations {
+					body := fmt.Sprintf("w%d-%d", w, i)
+					ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+					_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+						Bucket: &bucket,
+						Key:    &key,
+						Body:   strings.NewReader(body),
+					})
+					cancel()
+					if err != nil {
+						return fmt.Errorf("writer %d iter %d: %w", w, i, err)
+					}
+				}
+				return nil
+			})
+		}
+
+		go func() {
+			putWG.Wait()
+			close(stop)
+		}()
+
+		for range deleters {
+			eg.Go(func() error {
+				for {
+					select {
+					case <-stop:
+						return nil
+					default:
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+					_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+						Bucket: &bucket,
+						Key:    &key,
+					})
+					cancel()
+					if err != nil {
+						return fmt.Errorf("delete: %w", err)
+					}
+				}
+			})
+		}
+
+		return eg.Wait()
+	})
+}
+
 // PutObject_race_with_sibling_deletes uploads, reads back and deletes
 // distinct objects under the same nested prefix concurrently. The uploads
 // stage their data outside of the prefix, so a delete of a sibling object
