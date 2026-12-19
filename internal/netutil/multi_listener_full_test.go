@@ -346,16 +346,16 @@ func TestNewMultiAddrListener(t *testing.T) {
 	}
 }
 
-func TestNewMultiAddrTLSListener(t *testing.T) {
+func TestNewMultiAddrTLSListenerWithOptions(t *testing.T) {
 	// Create a simple test certificate
 	getCertFunc := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		cert, err := tls.X509KeyPair([]byte(multiListenerTestCert), []byte(multiListenerTestKey))
 		return &cert, err
 	}
 
-	ln, err := NewMultiAddrTLSListener("tcp", "127.0.0.1:0", getCertFunc, ListenerOptions{})
+	ln, err := NewMultiAddrTLSListenerWithOptions("tcp", "127.0.0.1:0", TLSOptions{GetCertificate: getCertFunc}, ListenerOptions{})
 	if err != nil {
-		t.Fatalf("NewMultiAddrTLSListener() error = %v", err)
+		t.Fatalf("listen: %v", err)
 	}
 	defer ln.Close()
 

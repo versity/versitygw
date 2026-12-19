@@ -73,6 +73,31 @@ func tlsBodyBufferSizeWarning(size int) string {
 	return ""
 }
 
+// parseTLSPolicy parses the TLSMinVersion and TLSGroups settings shared by
+// Config and IAMConfig, warning when the groups leave TLS 1.2 allowed but
+// unusable.
+func parseTLSPolicy(minVersion string, groups []string) (netutil.TLSPolicy, error) {
+	policy, err := netutil.ParseTLSPolicy(minVersion, groups)
+	if err != nil {
+		return netutil.TLSPolicy{}, err
+	}
+	if policy.TLS12Unusable() {
+		log.Printf("WARNING: tls-groups allows only TLS 1.3 key exchanges, so TLS 1.2 clients cannot connect; set tls-min-version to 1.3 to make this explicit")
+	}
+	return policy, nil
+}
+
+func warnPlaintextTLSPolicy(policy netutil.TLSPolicy, hasTLS bool, service string, addrs []string) {
+	if hasTLS || (policy.MinVersion == 0 && len(policy.Groups) == 0) {
+		return
+	}
+	for _, addr := range addrs {
+		if !netutil.IsUnixSocketPath(addr) {
+			log.Printf("WARNING: TLS policy does not apply to %s listener %q: it serves plaintext HTTP", service, addr)
+		}
+	}
+}
+
 // Config holds all configuration options for running the VersityGW gateway.
 type Config struct {
 	// RootUserAccess is the access key ID for the root account. The root
@@ -243,6 +268,22 @@ type Config struct {
 	// TCP/IP addresses or Linux abstract "@" namespace sockets. When empty,
 	// permissions are determined by the process umask.
 	SocketPerm string
+
+	// TLSMinVersion is the lowest TLS protocol version the gateway's HTTPS
+	// listeners (S3, admin, WebUI, website) accept: "1.2" or "1.3". Empty
+	// keeps the default, TLS 1.2.
+	TLSMinVersion string
+
+	// TLSGroups restricts the key exchange groups the gateway's HTTPS
+	// listeners negotiate, e.g. []string{"X25519MLKEM768"} to require hybrid
+	// post-quantum key exchange. It is enforced: a client offering none of
+	// the groups fails the handshake. The order does not matter, Go chooses
+	// among them by its own preference. Post-quantum groups are TLS 1.3-only.
+	// Accepted group names (case-insensitive): X25519MLKEM768,
+	// SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM1024, x25519, secp256r1,
+	// secp384r1, and secp521r1. FIPS 140 mode does not allow x25519.
+	// Empty keeps Go's defaults (normally all of these except MLKEM1024).
+	TLSGroups []string
 
 	// IAM Backends
 	//
@@ -948,12 +989,18 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		parsedSocketPerm = os.FileMode(perm)
 	}
 
+	tlsPolicy, err := parseTLSPolicy(cfg.TLSMinVersion, cfg.TLSGroups)
+	if err != nil {
+		return err
+	}
+
 	opts := []s3api.Option{
 		s3api.WithConcurrencyLimiter(cfg.MaxConnections, cfg.MaxRequests),
 		s3api.WithMpMaxParts(cfg.MultipartMaxParts),
 		s3api.WithBandwidthLimit(
 			cfg.IngressBandwidthLimit, cfg.IngressBandwidthBurst,
 			cfg.EgressBandwidthLimit, cfg.EgressBandwidthBurst),
+		s3api.WithTLSPolicy(tlsPolicy),
 	}
 	if cfg.SocketPerm != "" {
 		opts = append(opts, s3api.WithSocketPerm(parsedSocketPerm))
@@ -1177,7 +1224,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 			if err = cs.SetCertificate(cfg.AdminCertFile, cfg.AdminKeyFile); err != nil {
 				return fmt.Errorf("tls: load certs: %v", err)
 			}
-			admOpts = append(admOpts, s3api.WithAdminSrvTLS(cs))
+			admOpts = append(admOpts, s3api.WithAdminSrvTLS(cs), s3api.WithAdminTLSPolicy(tlsPolicy))
 		}
 		if cfg.Quiet {
 			admOpts = append(admOpts, s3api.WithAdminQuiet())
@@ -1242,7 +1289,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 				if err := cs.SetCertificate(webTLSCert, webTLSKey); err != nil {
 					return fmt.Errorf("tls: load certs: %v", err)
 				}
-				webOpts = append(webOpts, webui.WithTLS(cs))
+				webOpts = append(webOpts, webui.WithTLS(cs), webui.WithTLSPolicy(tlsPolicy))
 			}
 		}
 
@@ -1350,7 +1397,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 				if err := cs.SetCertificate(wsTLSCert, wsTLSKey); err != nil {
 					return fmt.Errorf("tls: load certs: %v", err)
 				}
-				wsOpts = append(wsOpts, website.WithTLS(cs))
+				wsOpts = append(wsOpts, website.WithTLS(cs), website.WithTLSPolicy(tlsPolicy))
 			}
 		}
 
@@ -1387,14 +1434,22 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 
 	c := make(chan error, servers)
+	warnPlaintextTLSPolicy(tlsPolicy, srv.CertStorage != nil, "S3", cfg.Ports)
 	go func() { c <- srv.ServeMultiPort(cfg.Ports) }()
 	if len(cfg.AdminPorts) > 0 {
+		warnPlaintextTLSPolicy(tlsPolicy, admSrv.CertStorage != nil, "admin", cfg.AdminPorts)
 		go func() { c <- admSrv.ServeMultiPort(cfg.AdminPorts) }()
 	}
 	if len(cfg.WebuiPorts) > 0 {
+		if !cfg.WebuiNoTLS {
+			warnPlaintextTLSPolicy(tlsPolicy, webSrv.CertStorage != nil, "WebUI", cfg.WebuiPorts)
+		}
 		go func() { c <- webSrv.ServeMultiPort(cfg.WebuiPorts) }()
 	}
 	if len(cfg.WebsitePorts) > 0 {
+		if !cfg.WebsiteNoTLS {
+			warnPlaintextTLSPolicy(tlsPolicy, wsSrv.CertStorage != nil, "website", cfg.WebsitePorts)
+		}
 		go func() { c <- wsSrv.ServeMultiPort(cfg.WebsitePorts) }()
 	}
 

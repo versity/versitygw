@@ -59,6 +59,8 @@ func runIAM(ctx *cli.Context) error {
 		KeepAlive:                      keepAlive,
 		HealthPath:                     healthPath,
 		SocketPerm:                     socketPerm,
+		TLSMinVersion:                  tlsMinVersion,
+		TLSGroups:                      tlsGroups,
 		ClientIPHeader:                 clientIPHeader,
 		TrustedProxies:                 trustedProxies,
 		PrivatePorts:                   ctx.StringSlice("private-ports"),

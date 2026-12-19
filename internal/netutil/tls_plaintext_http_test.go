@@ -53,11 +53,11 @@ func newTestTLSListener(t *testing.T) net.Listener {
 	t.Helper()
 
 	cert := issueTestCert(t, generateTestCA(t), "localhost")
-	ln, err := NewMultiAddrTLSListener("tcp", "127.0.0.1:0", func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		return &cert, nil
+	ln, err := NewMultiAddrTLSListenerWithOptions("tcp", "127.0.0.1:0", TLSOptions{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
 	}, ListenerOptions{})
 	if err != nil {
-		t.Fatalf("NewMultiAddrTLSListener() error = %v", err)
+		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
@@ -177,13 +177,13 @@ func TestMultiAddrTLSListenerStillServesTLS(t *testing.T) {
 func TestWrapListenerIsBelowTLS(t *testing.T) {
 	first := make(chan byte, 1)
 	cert := issueTestCert(t, generateTestCA(t), "localhost")
-	ln, err := NewMultiAddrTLSListener("tcp", "127.0.0.1:0", func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		return &cert, nil
+	ln, err := NewMultiAddrTLSListenerWithOptions("tcp", "127.0.0.1:0", TLSOptions{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
 	}, ListenerOptions{WrapListener: func(ln net.Listener) net.Listener {
 		return firstByteListener{Listener: ln, first: first}
 	}})
 	if err != nil {
-		t.Fatalf("NewMultiAddrTLSListener() error = %v", err)
+		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go serveTestTLS(ln)
