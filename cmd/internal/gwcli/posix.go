@@ -174,7 +174,7 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 			},
 			&cli.StringFlag{
 				Name:        "object-lock-mode",
-				Usage:       "lock mode for conditional object publishes: flock, fcntl, local, or none (gateways sharing a filesystem with --sidecar need flock or fcntl locks that exclude across nodes)",
+				Usage:       "lock mode for conditional object publishes: flock, fcntl, local, or none (gateways sharing a filesystem need flock or fcntl locks that exclude across nodes with --sidecar, and to order writes and deletes racing on one key in versioned buckets)",
 				EnvVars:     []string{"VGW_OBJECT_LOCK_MODE"},
 				DefaultText: "flock",
 				Destination: &objectLockMode,

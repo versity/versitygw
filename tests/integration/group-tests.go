@@ -1270,6 +1270,7 @@ func TestPosix(ts *TestState) {
 		ts.Run(DeleteObject_race_with_delete)
 		if ts.conf.versioningEnabled {
 			ts.Run(PutObject_race_with_sibling_version_deletes)
+			ts.Run(DeleteObject_race_with_version_deletes)
 		}
 	}
 	// posix specific versioning tests
@@ -4185,6 +4186,7 @@ func GetIntTests() IntTests {
 		"ListObjects_race_with_parent_dir_replaced":                                        ListObjects_race_with_parent_dir_replaced,
 		"PutObject_race_with_parent_object_deletes":                                        PutObject_race_with_parent_object_deletes,
 		"PutObject_race_with_sibling_version_deletes":                                      PutObject_race_with_sibling_version_deletes,
+		"DeleteObject_race_with_version_deletes":                                           DeleteObject_race_with_version_deletes,
 		"ListObjects_race_with_prefix_removal":                                             ListObjects_race_with_prefix_removal,
 		"HeadObject_GetObject_race_with_delete":                                            HeadObject_GetObject_race_with_delete,
 		"GetObject_etag_race_with_put":                                                     GetObject_etag_race_with_put,
