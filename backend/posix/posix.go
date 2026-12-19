@@ -1177,7 +1177,7 @@ func (p *Posix) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, a
 		}
 		err = p.meta.StoreAttribute(nil, bucket, "", tagHdr, tags)
 		if err != nil {
-			return fmt.Errorf("set tags: %w", err)
+			return attrStoreErr("set tags", err)
 		}
 	}
 
@@ -2575,7 +2575,7 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 		if err != nil {
 			// cleanup object if returning error
 			_ = p.removeUpload(bucket, object, uploadID)
-			return s3response.InitiateMultipartUploadResult{}, fmt.Errorf("store mp checksum algorithm: %w", err)
+			return s3response.InitiateMultipartUploadResult{}, attrStoreErr("store mp checksum algorithm", err)
 		}
 	}
 
@@ -3347,7 +3347,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 		err := p.meta.StoreAttribute(f.File(), bucket, object, versionIdKey, []byte(versionID))
 		if err != nil {
-			return res, "", fmt.Errorf("set versionId attr: %w", err)
+			return res, "", attrStoreErr("set versionId attr", err)
 		}
 	}
 
@@ -3359,7 +3359,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	if err == nil {
 		err := p.meta.StoreAttribute(f.File(), bucket, object, tagHdr, tagging)
 		if err != nil {
-			return res, "", fmt.Errorf("set object tagging: %w", err)
+			return res, "", attrStoreErr("set object tagging", err)
 		}
 	}
 
@@ -3371,13 +3371,13 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	if err == nil {
 		err := p.meta.StoreAttribute(f.File(), bucket, object, objectLegalHoldKey, lHold)
 		if err != nil {
-			return res, "", fmt.Errorf("set object legal hold: %w", err)
+			return res, "", attrStoreErr("set object legal hold", err)
 		}
 	}
 
 	err = p.storeChecksums(f.File(), bucket, object, checksums)
 	if err != nil {
-		return res, "", fmt.Errorf("store object checksum: %w", err)
+		return res, "", attrStoreErr("store object checksum", err)
 	}
 
 	// load and set retention
@@ -3388,13 +3388,13 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	if err == nil {
 		err := p.meta.StoreAttribute(f.File(), bucket, object, objectRetentionKey, ret)
 		if err != nil {
-			return res, "", fmt.Errorf("set object retention: %w", err)
+			return res, "", attrStoreErr("set object retention", err)
 		}
 	}
 
 	err = p.meta.StoreAttribute(f.File(), bucket, object, etagkey, []byte(finalEtag))
 	if err != nil {
-		return res, "", fmt.Errorf("set etag attr: %w", err)
+		return res, "", attrStoreErr("set etag attr", err)
 	}
 
 	// Store multipart upload metadata on the final object so that GetObject /
@@ -3413,7 +3413,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 
 	err = p.meta.StoreAttribute(f.File(), bucket, object, mpMetaKey, mpMetaBytes)
 	if err != nil {
-		return res, "", fmt.Errorf("set object multipart metadata: %w", err)
+		return res, "", attrStoreErr("set object multipart metadata", err)
 	}
 
 	etagfi, err := p.reserveEtagStat(f, bucket, object)
@@ -6380,19 +6380,19 @@ func (p *Posix) storeStagedPutAttrs(f *os.File, po s3response.PutObjectInput, ob
 	if tags != nil {
 		err = p.storeObjectTags(f, *po.Bucket, object, tags)
 		if err != nil {
-			return fmt.Errorf("set tags: %w", err)
+			return attrStoreErr("set tags", err)
 		}
 	}
 	if legalHold {
 		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectLegalHoldKey, []byte{1})
 		if err != nil {
-			return fmt.Errorf("set object legal hold: %w", err)
+			return attrStoreErr("set object legal hold", err)
 		}
 	}
 	if retention != nil {
 		err = p.meta.StoreAttribute(f, *po.Bucket, object, objectRetentionKey, retention)
 		if err != nil {
-			return fmt.Errorf("set object lock config: %w", err)
+			return attrStoreErr("set object lock config", err)
 		}
 	}
 	return nil
@@ -9119,7 +9119,7 @@ func (p *Posix) PutBucketTagging(ctx context.Context, bucket string, tags map[st
 
 	err = p.meta.StoreAttribute(nil, bucket, "", tagHdr, b)
 	if err != nil {
-		return fmt.Errorf("set tags: %w", err)
+		return attrStoreErr("set tags", err)
 	}
 
 	return nil
@@ -9291,7 +9291,7 @@ func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId 
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	if err != nil {
-		return fmt.Errorf("set tags: %w", err)
+		return attrStoreErr("set tags", err)
 	}
 
 	return nil
@@ -9306,6 +9306,17 @@ func (p *Posix) storeObjectTags(f *os.File, bucket, object string, tags map[stri
 	}
 
 	return p.meta.StoreAttribute(f, bucket, object, tagHdr, b)
+}
+
+// attrStoreErr returns the InsufficientStorage the meta stores give when an
+// attribute doesn't fit, such as tags too large for the extended attributes
+// of a file, as is, so that the client gets it and not InternalError. Any
+// other error is wrapped with what was being stored.
+func attrStoreErr(what string, err error) error {
+	if err == s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice) {
+		return err
+	}
+	return fmt.Errorf("%v: %w", what, err)
 }
 
 func (p *Posix) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) error {
