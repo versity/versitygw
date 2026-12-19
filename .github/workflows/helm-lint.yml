@@ -51,6 +51,10 @@ jobs:
             "--set iam.enabled=true --set iam.persistence.enabled=true --set iam.persistence.create=false --set iam.persistence.claimName=versitygw-iam"
             # internal IAM listing buckets shared through ACLs and bucket policies
             "--set iam.enabled=true --set gateway.listBucketsScope=accessible"
+            # internal IAM encrypted at rest, with the keys from a Secret
+            "--set iam.enabled=true --set iam.encryption.existingSecret=iam-encryption-keys --set iam.encryption.migrate=true"
+            # internal IAM encrypted at rest, with the keys from a volume
+            "--set iam.enabled=true --set iam.persistence.enabled=true --set iam.encryption.volumeName=iam-keys --set extraVolumes[0].name=iam-keys --set extraVolumes[0].emptyDir.medium=Memory"
             # requests signed for any region
             "--set gateway.allowAnyRegion=true"
             # TLS with a smaller buffer for object downloads

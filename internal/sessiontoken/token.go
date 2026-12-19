@@ -23,7 +23,7 @@
 // with no base64 padding. "vgw1." marks the token as sealed and names the
 // format, version 1. The 4-byte key id names the key that sealed the token,
 // so that keys can be rotated. The 24-byte nonce, the ciphertext and the
-// 16-byte tag are XAES-256-GCM (see xaes.go) of the session, with the marker
+// 16-byte tag are XAES-256-GCM (see package keyring) of the session, with the marker
 // and the key id as additional data. So the whole session is encrypted, and
 // every byte of the token is authenticated: changing the marker, the key
 // id, the nonce or the ciphertext, or cutting the token short, makes it
@@ -133,14 +133,15 @@ func (k *Keyring) Seal(session types.Session, minSize int) (string, error) {
 		plaintext = append(plaintext, make([]byte, rawSize-overhead-len(plaintext))...)
 	}
 
-	key := k.set.Load().keys[0]
-	sealed, err := key.aead.seal(plaintext, key.additionalData())
+	key := k.ring.Keys().First()
+	sealed, err := key.Seal(plaintext, additionalData(key))
 	if err != nil {
 		return "", fmt.Errorf("sessiontoken: seal: %w", err)
 	}
 
+	id := key.ID()
 	raw := make([]byte, 0, keyIDSize+len(sealed))
-	raw = append(raw, key.id[:]...)
+	raw = append(raw, id[:]...)
 	raw = append(raw, sealed...)
 	return Prefix + encoding.EncodeToString(raw), nil
 }
@@ -171,13 +172,13 @@ func (k *Keyring) Open(token string) (*types.Session, error) {
 		return nil, fmt.Errorf("%w: too short", ErrInvalidToken)
 	}
 
-	key, ok := k.set.Load().byID[keyID(raw[:keyIDSize])]
+	key, ok := k.ring.Keys().Lookup(keyID(raw[:keyIDSize]))
 	if !ok {
 		return nil, fmt.Errorf("%w: sealed with key %x, which is not loaded", ErrInvalidToken, raw[:keyIDSize])
 	}
-	plaintext, err := key.aead.open(raw[keyIDSize:], key.additionalData())
+	plaintext, err := key.Open(raw[keyIDSize:], additionalData(key))
 	if err != nil {
-		return nil, fmt.Errorf("%w: key %s did not seal it", ErrInvalidToken, key.id)
+		return nil, fmt.Errorf("%w: key %s did not seal it", ErrInvalidToken, key.ID())
 	}
 
 	session, err := decodeSession(plaintext)

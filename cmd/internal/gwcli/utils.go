@@ -137,6 +137,46 @@ every byte of every object is read and hashed. Tune --concurrency and
 					},
 				},
 			},
+			{
+				Name:    "encrypt-iam",
+				Aliases: []string{"ei"},
+				Usage:   "Encrypt the accounts file of an internal IAM directory.",
+				Description: `Encrypts users.json in the internal IAM directory, and the backup next to it,
+with the first key of the key file. A file that is already encrypted with
+another key of the key file is encrypted again with the first one, and a file
+encrypted with the first key is left as it is. A backup the keys do not decrypt
+is replaced with a copy of users.json. If a file cannot be written the command
+fails, and running it again finishes the job.
+
+A gateway started with --iam-encryption-keys does this itself for a file
+encrypted with another key, and with --iam-encryption-migrate for a file that
+is not encrypted. Use this command on a directory no gateway is running on, for
+example after editing a users.json that decrypt-iam decrypted.
+
+Copies of the unencrypted file made before, such as backups and snapshots, are
+not affected and still hold every secret.`,
+				Action: encryptIAM,
+				Flags:  iamEncryptionFlags(),
+			},
+			{
+				Name:    "decrypt-iam",
+				Aliases: []string{"di"},
+				Usage:   "Decrypt the accounts file of an internal IAM directory.",
+				Description: `Replaces the encrypted users.json in the internal IAM directory, and the backup
+next to it, with their unencrypted JSON. Files that are not encrypted are left
+as they are, and a backup the keys do not decrypt is replaced with a copy of
+the decrypted users.json. If a file cannot be written the command fails, and
+running it again finishes the job.
+
+Use it to stop encrypting an internal IAM directory, or to read or edit the
+accounts by hand. A gateway started with --iam-encryption-keys does not read an
+unencrypted users.json: run encrypt-iam again before starting it, or start it
+without --iam-encryption-keys.
+
+Stop every gateway that uses the directory first.`,
+				Action: decryptIAM,
+				Flags:  iamEncryptionFlags(),
+			},
 		},
 	}
 }
@@ -748,4 +788,36 @@ func (c *datasetConverter) errorf(format string, args ...any) {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
+}
+
+// iamEncryptionFlags are the flags of encrypt-iam and decrypt-iam. They take
+// the environment variables of the gateway flags with the same names, so
+// that the commands run with a gateway's environment act on its files.
+func iamEncryptionFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:     "iam-dir",
+			Usage:    "the internal iam directory, as given to the gateway",
+			EnvVars:  []string{"VGW_IAM_DIR"},
+			Required: true,
+		},
+		&cli.StringFlag{
+			Name:     "iam-encryption-keys",
+			Usage:    "the key file, as given to the gateway: one key per line, 32 random bytes in base64",
+			EnvVars:  []string{"VGW_IAM_ENCRYPTION_KEYS"},
+			Required: true,
+		},
+	}
+}
+
+func encryptIAM(ctx *cli.Context) error {
+	return auth.EncryptInternalIAM(ctx.String("iam-dir"), ctx.String("iam-encryption-keys"), printfLine)
+}
+
+func decryptIAM(ctx *cli.Context) error {
+	return auth.DecryptInternalIAM(ctx.String("iam-dir"), ctx.String("iam-encryption-keys"), printfLine)
+}
+
+func printfLine(format string, args ...any) {
+	fmt.Printf(format+"\n", args...)
 }

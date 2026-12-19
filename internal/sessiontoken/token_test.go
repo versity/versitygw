@@ -323,18 +323,19 @@ func TestSealPadsToMinimumSize(t *testing.T) {
 // zero bytes, and anything else there is not a session Seal wrote.
 func TestOpenRejectsNonZeroPadding(t *testing.T) {
 	ring, _ := testKeyring(t, 1)
-	key := ring.set.Load().keys[0]
+	key := ring.ring.Keys().First()
+	id := key.ID()
 
 	plaintext, err := encodeSession(testSession())
 	if err != nil {
 		t.Fatal(err)
 	}
 	sealPlaintext := func(plaintext []byte) string {
-		sealed, err := key.aead.seal(plaintext, key.additionalData())
+		sealed, err := key.Seal(plaintext, additionalData(key))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return Prefix + encoding.EncodeToString(append(key.id[:], sealed...))
+		return Prefix + encoding.EncodeToString(append(id[:], sealed...))
 	}
 
 	if _, err := ring.Open(sealPlaintext(append(plaintext[:len(plaintext):len(plaintext)], 0, 0, 0))); err != nil {
@@ -511,8 +512,8 @@ func TestOpenRejectsUnknownKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	theirs := other.set.Load().keys[0]
-	copy(raw, theirs.id[:])
+	theirs := other.ring.Keys().First().ID()
+	copy(raw, theirs[:])
 	if _, err := other.Open(Prefix + encoding.EncodeToString(raw)); !errors.Is(err, ErrInvalidToken) {
 		t.Errorf("Open of a token relabelled with a held key: %v", err)
 	}
