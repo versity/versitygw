@@ -788,6 +788,115 @@ func PutObject_race_with_sibling_version_deletes(s *S3Conf) error {
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
 
+// DeleteObject_race_with_version_deletes races, on each key, the deletes of
+// its latest and its previous version, a put of a new version followed by
+// the delete of that version, and listings of the versions of the key.
+// Deleting the latest version restores the previous one in its place while
+// the other requests remove or replace the versions it reads, and the
+// listings read the versions and the directories of the key while they are
+// removed. Every request must succeed. Every other key is a directory object.
+// The versions left of the key, if any, are listed and deleted after: one
+// left without a current version isn't listed, and keeps the bucket from
+// being deleted.
+func DeleteObject_race_with_version_deletes(s *S3Conf) error {
+	testName := "DeleteObject_race_with_version_deletes"
+	const workers, iterations, listers = 8, 10, 2
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return raceWorkers(workers, iterations, func(w, i int) error {
+			// the key is alone in its parent directory, which is removed
+			// with its last version
+			key := fmt.Sprintf("race/%d/obj-%d", w, i)
+			var data []byte
+			if i%2 == 1 {
+				key += "/"
+			} else {
+				data = siblingRaceData(key)
+			}
+
+			put := func() (string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				defer cancel()
+				out, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket: &bucket,
+					Key:    &key,
+					Body:   bytes.NewReader(data),
+				})
+				if err != nil {
+					return "", fmt.Errorf("put %v: %w", key, err)
+				}
+				return getString(out.VersionId), nil
+			}
+			del := func(versionId string) error {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				defer cancel()
+				_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    &bucket,
+					Key:       &key,
+					VersionId: &versionId,
+				})
+				if err != nil {
+					return fmt.Errorf("delete %v version %v: %w", key, versionId, err)
+				}
+				return nil
+			}
+
+			var versions []string
+			for range 2 {
+				versionId, err := put()
+				if err != nil {
+					return err
+				}
+				versions = append(versions, versionId)
+			}
+
+			var writers errgroup.Group
+			writers.Go(func() error { return del(versions[1]) })
+			writers.Go(func() error { return del(versions[0]) })
+			writers.Go(func() error {
+				versionId, err := put()
+				if err != nil {
+					return err
+				}
+				return del(versionId)
+			})
+
+			done := make(chan struct{})
+			var readers errgroup.Group
+			for range listers {
+				readers.Go(func() error {
+					for {
+						select {
+						case <-done:
+							return nil
+						default:
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+						_, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+							Bucket: &bucket,
+							Prefix: &key,
+						})
+						cancel()
+						if err != nil {
+							return fmt.Errorf("list object versions %v: %w", key, err)
+						}
+					}
+				})
+			}
+			err := writers.Wait()
+			close(done)
+			if lerr := readers.Wait(); err == nil {
+				err = lerr
+			}
+			if err != nil {
+				return err
+			}
+
+			// remove the versions of the key that are left, if any
+			return deleteKeyVersions(s3client, bucket, key)
+		})
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
 // ListObjects_race_with_parent_dir_replaced lists prefixes while, under each
 // of them, "d" is in turn the parent directory of an object and an object
 // itself. Deleting the nested object removes its parent directories and
