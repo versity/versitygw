@@ -60,7 +60,7 @@ upload_parts_rest_before_completion() {
 }
 
 upload_split_file_with_checksum_before_completion() {
-  if ! check_param_count_gt "bucket, key, upload ID, algorithm, parts" 6 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, algorithm, parts" 6 $#; then
     return 1
   fi
   local bucket="$1" key="$2" upload_id="$3" algorithm="$4" parts=("${@:5}")

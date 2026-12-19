@@ -83,6 +83,9 @@ const (
 	InvalidArgEncodingType
 	InvalidArgRange
 	InvalidArgChecksumMode
+	InvalidArgCopyObjectRangeHeader
+	InvalidArgCopyObjectCopySourceRangeHeader
+	InvalidArgGroupURI
 )
 
 var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
@@ -178,6 +181,14 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 		Description:  "Value for x-amz-checksum-mode is invalid.",
 		ArgumentName: "x-amz-checksum-mode",
 	},
+	InvalidArgCopyObjectRangeHeader: {
+		Description:  "RANGE is not supported in Copy!",
+		ArgumentName: "Range",
+	},
+	InvalidArgCopyObjectCopySourceRangeHeader: {
+		Description:  "Illegal copy header",
+		ArgumentName: "x-amz-copy-source-range",
+	},
 	InvalidArgCopySource: {
 		Description:  "You can only specify a copy source header for copy requests.",
 		ArgumentName: "x-amz-copy-source",
@@ -265,6 +276,10 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 	InvalidArgCannedAcl: {
 		Description:  "",
 		ArgumentName: "x-amz-acl",
+	},
+	InvalidArgGroupURI: {
+		Description:  "Invalid group uri",
+		ArgumentName: "Group/URI",
 	},
 	InvalidArgOnlyAws4HmacSha256: {
 		Description:  "Only AWS4-HMAC-SHA256 is supported",

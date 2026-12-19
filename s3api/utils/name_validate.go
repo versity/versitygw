@@ -21,16 +21,20 @@ import (
 )
 
 // IsObjectNameValid reports whether name can name an object of be. A name
-// made of slashes only can't. S3 takes "." and ".." segments as part of
-// the key, so a name holding them can only when be stores it as a key of
-// its own: a backend storing objects as files would resolve the segments
-// to another object, or to a path outside the bucket.
+// made of slashes only can't. S3 takes "." and ".." segments, and the empty
+// segments of repeated or leading slashes, as part of the key, so a name
+// holding them can only when be stores keys verbatim: a backend storing
+// objects as files would resolve the segments to another object, or to a
+// path outside the bucket.
 func IsObjectNameValid(name string, be backend.Backend) bool {
 	if strings.Trim(name, "/") == "" {
 		return false
 	}
+	if !hasDotSegment(name) && !hasEmptySegment(name) {
+		return true
+	}
 
-	return !hasDotSegment(name) || be.StoresDotSegmentKeys()
+	return be.StoresKeysVerbatim()
 }
 
 // hasDotSegment reports whether name holds a "." or ".." segment.
@@ -41,4 +45,11 @@ func hasDotSegment(name string) bool {
 		}
 	}
 	return false
+}
+
+// hasEmptySegment reports whether name holds an empty segment before its
+// last one: "a//b" and "/a" do, while the trailing slash of a directory
+// object key such as "a/" ends the key and is no segment of its own.
+func hasEmptySegment(name string) bool {
+	return strings.HasPrefix(name, "/") || strings.Contains(name, "//")
 }

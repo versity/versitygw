@@ -54,6 +54,11 @@ type tmpfile struct {
 	newFilePerm   fs.FileMode
 	fsync         bool
 	noRecreateDir bool
+	noReplace     bool
+	// closed reports that a named file was flushed and closed by a link
+	// that didn't publish it, so that it's published as it is when link is
+	// called again
+	closed bool
 	// tmpDir is where an overwrite links its temporary name, so a listing
 	// of the object's directory does not see it. The bucket's .sgwtmp is
 	// skipped by listings. Empty links that name in the object's directory.
@@ -467,7 +472,8 @@ const (
 // dirFd) and renamed onto basename. Once linked, the temporary name is
 // remembered on tmp so that a publishInDir retry after a failed Renameat
 // renames from it instead of calling Linkat again on the already-linked
-// O_TMPFILE.
+// O_TMPFILE. With tmp.noReplace set, basename is
+// not replaced: EEXIST is returned.
 func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename string) error {
 	if tmp.linkedPath != "" {
 		if err := renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
@@ -478,7 +484,7 @@ func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename s
 	}
 
 	err := unix.Linkat(procdirFd, fdName, dirFd, basename, unix.AT_SYMLINK_FOLLOW)
-	if !errors.Is(err, syscall.EEXIST) {
+	if tmp.noReplace || !errors.Is(err, syscall.EEXIST) {
 		return err
 	}
 
@@ -548,9 +554,14 @@ func linkTempName(procdirFd, dirFd int, fdName, objname string) (string, error) 
 	}
 }
 
-func (tmp *tmpfile) link() error {
-	// make sure this is cleaned up in all error cases
-	defer tmp.f.Close()
+func (tmp *tmpfile) link() (err error) {
+	// make sure this is cleaned up in all error cases, but the one that
+	// leaves the file to be published again
+	defer func() {
+		if !tmp.linkRetryable(err) {
+			tmp.f.Close()
+		}
+	}()
 
 	// We use Linkat/Rename as the atomic operation for object puts. The
 	// upload is written to a temp (or unnamed/O_TMPFILE) file to not conflict
@@ -568,7 +579,7 @@ func (tmp *tmpfile) link() error {
 	}
 
 	// the unnamed file has no path until it's linked
-	err := tmp.applyModTime(filepath.Join(procfddir, tmp.procFDName))
+	err = tmp.applyModTime(filepath.Join(procfddir, tmp.procFDName))
 	if err != nil {
 		return fmt.Errorf("set tmpfile modification time: %w", err)
 	}
@@ -642,36 +653,43 @@ func (tmp *tmpfile) link() error {
 func (tmp *tmpfile) fallbackLink() error {
 	tempname := tmp.f.Name()
 
-	// reset default file mode because CreateTemp uses 0600
-	tmp.f.Chmod(tmp.newFilePerm)
+	if !tmp.closed {
+		// reset default file mode because CreateTemp uses 0600
+		tmp.f.Chmod(tmp.newFilePerm)
 
-	err := tmp.applyModTime(tempname)
-	if err != nil {
-		tmp.f.Close()
-		return fmt.Errorf("set tmpfile modification time: %w", err)
-	}
+		err := tmp.applyModTime(tempname)
+		if err != nil {
+			tmp.f.Close()
+			return fmt.Errorf("set tmpfile modification time: %w", err)
+		}
 
-	err = tmp.syncData()
-	if err != nil {
-		tmp.f.Close()
-		return err
-	}
+		err = tmp.syncData()
+		if err != nil {
+			tmp.f.Close()
+			return err
+		}
 
-	err = tmp.f.Close()
-	if err != nil {
-		return fmt.Errorf("close tmpfile: %w", err)
+		tmp.closed = true
+		err = tmp.f.Close()
+		if err != nil {
+			return fmt.Errorf("close tmpfile: %w", err)
+		}
 	}
 
 	objPath := filepath.Join(tmp.bucket, tmp.objname)
 	var syncd syncDirs
-	err = tmp.publishInDir(filepath.Dir(objPath), func() error {
+	err := tmp.publishInDir(filepath.Dir(objPath), func() error {
 		d, err := tmp.openDirForSync(filepath.Dir(objPath))
 		if err != nil {
 			return fmt.Errorf("open parent dir: %w", err)
 		}
 		// rename only works for files within the same filesystem,
 		// MoveFile falls back to copy otherwise
-		err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		if tmp.noReplace {
+			err = linkInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		} else {
+			err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		}
 		if err != nil {
 			if d != nil {
 				d.Close()

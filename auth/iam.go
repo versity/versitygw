@@ -178,6 +178,22 @@ type CertReloader interface {
 	ReloadCerts() error
 }
 
+// EncryptionKeyReloader is implemented by IAM backends that can encrypt
+// what they store with keys of their own.
+//
+// EncryptsAccounts reports whether the backend does, which is how a gateway
+// handed a backend built elsewhere checks that it encrypts when the gateway
+// is configured to.
+//
+// ReloadEncryptionKeys reads the keys again, so a SIGHUP can pick up changed
+// keys without a restart, and returns a description of the keys then in
+// use, for the log, which is empty for a backend that is not encrypting
+// anything. Its error says which keys are in use after it.
+type EncryptionKeyReloader interface {
+	EncryptsAccounts() bool
+	ReloadEncryptionKeys() (string, error)
+}
+
 var (
 	// ErrUserExists is returned when the user already exists
 	ErrUserExists = errors.New("user already exists")
@@ -200,8 +216,14 @@ var (
 )
 
 type Opts struct {
-	RootAccount                 Account
-	Dir                         string
+	RootAccount Account
+	Dir         string
+	// EncryptionKeyFile, EncryptionKeys and EncryptionMigrate encrypt the
+	// accounts file of the internal IAM service, the one Dir selects: see
+	// InternalEncryption. New refuses them with any other IAM service.
+	EncryptionKeyFile           string
+	EncryptionKeys              func() ([]byte, error)
+	EncryptionMigrate           bool
 	LDAPServerURL               string
 	LDAPBindDN                  string
 	LDAPPassword                string
@@ -263,6 +285,11 @@ func New(o *Opts) (IAMService, error) {
 	var svc IAMService
 	var err error
 
+	encryption, err := o.internalEncryption()
+	if err != nil {
+		return nil, err
+	}
+
 	switch {
 	case o.StandaloneIAMEndpoint != "":
 		fmt.Printf("initializing standalone IAM with %q\n", o.StandaloneIAMEndpoint)
@@ -293,8 +320,19 @@ func New(o *Opts) (IAMService, error) {
 		// wrapper exposing only the IAMService methods would hide both.
 		return svc, nil
 	case o.Dir != "":
-		svc, err = NewInternal(o.RootAccount, o.Dir)
 		fmt.Printf("initializing internal IAM with %q\n", o.Dir)
+		var internalOpts []InternalOption
+		if encryption != nil {
+			internalOpts = append(internalOpts, WithInternalEncryption(*encryption))
+		}
+		internal, err := NewInternal(o.RootAccount, o.Dir, internalOpts...)
+		if err != nil {
+			return nil, err
+		}
+		if encryption != nil {
+			fmt.Printf("internal IAM encryption keys loaded %s\n", internal.encryptionSummary())
+		}
+		svc = internal
 	case o.LDAPServerURL != "":
 		svc, err = NewLDAPService(o.RootAccount, o.LDAPServerURL, o.LDAPBindDN, o.LDAPPassword,
 			o.LDAPQueryBase, o.LDAPAccessAtr, o.LDAPSecretAtr, o.LDAPRoleAtr, o.LDAPUserIdAtr,
@@ -334,4 +372,26 @@ func New(o *Opts) (IAMService, error) {
 	return NewCache(svc,
 		time.Duration(o.CacheTTL)*time.Second,
 		time.Duration(o.CachePrune)*time.Second), nil
+}
+
+// internalEncryption returns how o asks for the internal IAM service's
+// accounts file to be encrypted, and nil when it does not. Asking for it
+// with any other IAM service is an error: nothing would be encrypted, and
+// the operator who set the keys would believe otherwise.
+func (o *Opts) internalEncryption() (*InternalEncryption, error) {
+	if o.EncryptionKeyFile == "" && o.EncryptionKeys == nil {
+		if o.EncryptionMigrate {
+			return nil, errors.New("IAM encryption migration (--iam-encryption-migrate) requires IAM encryption keys (--iam-encryption-keys)")
+		}
+		return nil, nil
+	}
+	// The standalone IAM service is selected ahead of the internal one.
+	if o.Dir == "" || o.StandaloneIAMEndpoint != "" {
+		return nil, errors.New("IAM encryption keys (--iam-encryption-keys) are only supported with the internal IAM service (--iam-dir), which is not the IAM service this gateway is configured with")
+	}
+	return &InternalEncryption{
+		KeyFile: o.EncryptionKeyFile,
+		Keys:    o.EncryptionKeys,
+		Migrate: o.EncryptionMigrate,
+	}, nil
 }

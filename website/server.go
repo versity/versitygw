@@ -37,6 +37,7 @@ type Server struct {
 	domain         string
 	quiet          bool
 	socketPerm     os.FileMode
+	tlsPolicy      netutil.TLSPolicy
 	wrapListener   func(net.Listener) net.Listener
 	clientIPHeader string
 	trustedProxies utils.TrustedProxies
@@ -57,6 +58,12 @@ func WithQuiet() Option {
 // WithTLS sets TLS credentials.
 func WithTLS(cs *netutil.CertStorage) Option {
 	return func(s *Server) { s.CertStorage = cs }
+}
+
+// WithTLSPolicy restricts the TLS versions and key exchanges negotiated when
+// TLS is enabled with WithTLS.
+func WithTLSPolicy(p netutil.TLSPolicy) Option {
+	return func(s *Server) { s.tlsPolicy = p }
 }
 
 // WithSocketPerm sets the file-mode permissions applied to file-backed UNIX
@@ -172,7 +179,7 @@ func (s *Server) ServeMultiPort(ports []string) error {
 		var err error
 
 		if s.CertStorage != nil {
-			ln, err = netutil.NewMultiAddrTLSListener(fiber.NetworkTCP, addrSpec, s.CertStorage.GetCertificate, netutil.ListenerOptions{SocketPerm: s.socketPerm, WrapListener: s.wrapListener})
+			ln, err = netutil.NewMultiAddrTLSListenerWithOptions(fiber.NetworkTCP, addrSpec, netutil.TLSOptions{GetCertificate: s.CertStorage.GetCertificate, Policy: s.tlsPolicy}, netutil.ListenerOptions{SocketPerm: s.socketPerm, WrapListener: s.wrapListener})
 		} else {
 			ln, err = netutil.NewMultiAddrListener(fiber.NetworkTCP, addrSpec, netutil.ListenerOptions{SocketPerm: s.socketPerm, WrapListener: s.wrapListener})
 		}

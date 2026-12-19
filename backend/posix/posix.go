@@ -25,6 +25,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -143,6 +144,10 @@ type Posix struct {
 	// stored (e.g. files placed on the filesystem outside of versitygw).
 	defaultEtag string
 
+	// detectStaleEtag replaces the stored etag and checksums of objects
+	// changed outside of the gateway, see PosixOpts.DetectStaleEtag
+	detectStaleEtag bool
+
 	// actionLimiter limits the number of concurrently running POSIX actions.
 	// The primary goal is to bound OS thread growth: when goroutines block in
 	// filesystem syscalls, the Go scheduler may spawn additional OS threads to
@@ -223,6 +228,7 @@ const (
 	ownershipkey       = "ownership"
 	etagkey            = "etag"
 	checksumsKey       = "checksums"
+	etagStatKey        = "etag-stat"
 	policykey          = "policy"
 	bucketLockKey      = "bucket-lock"
 	objectRetentionKey = "object-retention"
@@ -342,7 +348,11 @@ type PosixOpts struct {
 	// within a single gateway process; none rejects conditional writes. With
 	// sidecar metadata and more than one gateway sharing the filesystem, the
 	// lock keeps an object's data and metadata in step: use flock or fcntl on
-	// a filesystem whose locks exclude across nodes.
+	// a filesystem whose locks exclude across nodes. In a versioned bucket the
+	// lock also orders the puts and the deletes of the current version of a
+	// key, which restore the previous version: with more than one gateway and
+	// no lock that excludes across them, a version can be lost, or a deleted
+	// version can come back, when such requests race on one key.
 	ObjectLockMode ObjectLockMode
 	// EnableODirect enables best-effort O_DIRECT for object data reads/writes.
 	// Disabled by default.
@@ -369,6 +379,21 @@ type PosixOpts struct {
 	// attribute (e.g. files placed on the filesystem outside of versitygw).
 	// When empty, such objects are served with an empty ETag.
 	DefaultEtag string
+	// DetectStaleEtag makes the gateway notice objects whose content was
+	// changed outside of it, for example over NFS or SMB on the same
+	// directory. The size and modification time of an object are recorded
+	// with its etag when the gateway writes it, once it is published. When
+	// the object no longer has them, its stored etag, checksums and
+	// multipart part sizes are not used: the etag is made from the size and
+	// modification time instead, and the object has no checksums and is a
+	// single part. A PUT through the gateway, including a copy of the
+	// object onto itself, records them again. A change that keeps both the
+	// size and the modification time, such as cp -p or rsync -t, or a
+	// rewrite within the timestamp resolution of the filesystem, is not
+	// noticed. Objects written before this was enabled, and objects copied
+	// in from another filesystem when they were published, are not checked.
+	// It needs the metadata in extended attributes (no SideCarDir).
+	DetectStaleEtag bool
 	// IOBufferSize sets the buffer size (in bytes) for copy/read paths that use
 	// io.CopyBuffer or buffered readers. Defaults to 1MiB when unset or invalid.
 	IOBufferSize int
@@ -424,6 +449,13 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	objectLockMode, err := resolveObjectLockMode(opts.ObjectLockMode, opts.ForceNoObjLockFile)
 	if err != nil {
 		return nil, err
+	}
+	// Whether an object is stale is decided from the attributes and the
+	// file info of the same open file. Only extended attributes are kept
+	// on the inode they describe: a sidecar file describes whatever file
+	// is at the object's path, and without metadata nothing is recorded.
+	if _, ok := ms.(meta.XattrMeta); opts.DetectStaleEtag && !ok {
+		return nil, fmt.Errorf("detecting stale etags needs xattr metadata (not --sidecar or --nometa)")
 	}
 	ioBufferSize := ioBufferSizeOrDefault(opts.IOBufferSize)
 	skipDirs, err := listingSkipDirs(opts.ExcludeDirs)
@@ -564,6 +596,7 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 		actionLimiter:        semaphore.NewWeighted(int64(concurrencyOrDefault(opts.Concurrency))),
 		copyObjectThreshold:  opts.CopyObjectThreshold,
 		defaultEtag:          opts.DefaultEtag,
+		detectStaleEtag:      opts.DetectStaleEtag,
 		ioBufferSize:         ioBufferSize,
 		ioBufferPool: sync.Pool{New: func() any {
 			b := alignedBuffer(ioBufferSize)
@@ -1581,6 +1614,7 @@ func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 var dirObjectAttrs = []string{
 	etagkey,
 	checksumsKey,
+	etagStatKey,
 	contentTypeHdr,
 	contentEncHdr,
 	contentLangHdr,
@@ -1712,18 +1746,26 @@ func (p *Posix) clearDirObjectAttrs(bucket, key string) error {
 	return nil
 }
 
-// Creates a new copy(version) of an object in the versioning directory
-func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account) (versionPath string, err error) {
-	sf, err := os.Open(p.ObjectPath(bucket, key))
+// Creates a new copy(version) of an object in the versioning directory, and
+// returns it. errObjectGone is returned, with no version created, when
+// another request removes or replaces the object while it's copied: a
+// deleted version isn't brought back.
+func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Account) (_ *archivedVersion, err error) {
+	var versionPath string
+	objPath := p.ObjectPath(bucket, key)
+	sf, err := os.Open(objPath)
+	if versionPathGone(objPath, err) {
+		return nil, errObjectGone
+	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer sf.Close()
 
 	var versionId string
 	data, err := p.meta.RetrieveAttribute(sf, bucket, key, versionIdKey)
 	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-		return versionPath, fmt.Errorf("get object versionId: %w", err)
+		return nil, fmt.Errorf("get object versionId: %w", err)
 	}
 	if err == nil {
 		versionId = string(data)
@@ -1741,8 +1783,11 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 		p.loadObjectMetadata(sf, bucket, key)
 	} else {
 		attrs, err = p.meta.ListAttributes(bucket, key)
+		if versionPathGone(objPath, err) {
+			return nil, errObjectGone
+		}
 		if err != nil {
-			return versionPath, fmt.Errorf("load object attributes: %w", err)
+			return nil, fmt.Errorf("load object attributes: %w", err)
 		}
 	}
 
@@ -1752,20 +1797,33 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 	f, err := p.openTmpFile(versionTmpPath, versionBucketPath, versioningKey,
 		size, acc, doFalloc, odirectNotAllowed)
 	if err != nil {
-		return versionPath, err
+		return nil, err
 	}
 	defer f.cleanup()
 
 	originalMTime := time.Now()
-	if srcInfo, err := sf.Stat(); err == nil {
+	// The version gets its own recorded size and modification time once
+	// it is published, unless the object was changed outside of the
+	// gateway: it then keeps the ones recorded for the object, so that
+	// it is stale too.
+	srcStale := false
+	srcInfo, serr := sf.Stat()
+	if serr == nil {
 		originalMTime = srcInfo.ModTime()
+		srcStale = p.etagStale(sf, bucket, key, srcInfo)
 	}
 
 	if !isDir {
 		// Prioritize copy_file_range for internal file-to-file version copies.
 		_, err = io.Copy(f.File(), sf)
 		if err != nil {
-			return versionPath, err
+			return nil, err
+		}
+		// a change made outside of the gateway during the copy is in the
+		// version: it keeps the object's record, so that it is stale
+		if after, err := sf.Stat(); p.detectStaleEtag && serr == nil && err == nil && !sameObjectData(srcInfo, after) {
+			srcStale = true
+			originalMTime = after.ModTime()
 		}
 	}
 
@@ -1776,22 +1834,39 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 
 	err = backend.MkdirAll(filepath.Join(versionBucketPath, genObjVersionKey(key)), 0, 0, false, p.newDirPerm)
 	if err != nil {
-		return versionPath, err
+		return nil, err
 	}
+	defer func() {
+		// an empty versioning directory left behind keeps the bucket
+		// from being deleted
+		if errors.Is(err, errObjectGone) {
+			p.removeParents(versionBucketPath, versioningKey)
+		}
+	}()
 
 	// Copy the object attributes(metadata)
+	recordStat := false
 	for _, attr := range attrs {
-		data, err := p.meta.RetrieveAttribute(sf, bucket, key, attr)
-		if isDir && errors.Is(err, meta.ErrNoSuchKey) {
+		if attr == etagStatKey && p.detectStaleEtag && !srcStale && !isDir {
+			recordStat = true
 			continue
 		}
+		data, err := p.meta.RetrieveAttribute(sf, bucket, key, attr)
+		if errors.Is(err, meta.ErrNoSuchKey) {
+			// not set on the directory object, or removed since it
+			// was listed
+			continue
+		}
+		if versionPathGone(objPath, err) {
+			return nil, errObjectGone
+		}
 		if err != nil {
-			return versionPath, fmt.Errorf("list %v attribute: %w", attr, err)
+			return nil, fmt.Errorf("list %v attribute: %w", attr, err)
 		}
 
 		err = p.meta.StoreAttribute(f.File(), versionPath, "", attr, data)
 		if err != nil {
-			return versionPath, fmt.Errorf("store %v attribute: %w", attr, err)
+			return nil, fmt.Errorf("store %v attribute: %w", attr, err)
 		}
 	}
 
@@ -1802,19 +1877,108 @@ func (p *Posix) createObjVersion(bucket, key string, size int64, acc auth.Accoun
 		// versioning directory and older than any version created later
 		prev, err := newestObjVersionId(filepath.Join(versionBucketPath, genObjVersionKey(key)))
 		if err != nil {
-			return versionPath, fmt.Errorf("get newest object version: %w", err)
+			return nil, fmt.Errorf("get newest object version: %w", err)
 		}
 		err = p.meta.StoreAttribute(f.File(), versionPath, "", nullVersionPrevKey, []byte(prev))
 		if err != nil {
-			return versionPath, fmt.Errorf("store %v attribute: %w", nullVersionPrevKey, err)
+			return nil, fmt.Errorf("store %v attribute: %w", nullVersionPrevKey, err)
 		}
 	}
 
+	var etagfi fs.FileInfo
+	if recordStat {
+		etagfi, err = p.reserveEtagStat(f, versionPath, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	// the copy, which is closed once it's linked
+	fi, err := f.File().Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat tmp file: %w", err)
+	}
+	// the open file outlives a removal of the object
+	if _, err := os.Lstat(objPath); versionPathGone(objPath, err) {
+		return nil, errObjectGone
+	}
 	if err := f.link(); err != nil {
-		return versionPath, err
+		return nil, err
+	}
+	// A version that another request deletes or replaces after the check
+	// above isn't brought back: the copy is taken down again, unless
+	// another request replaced it meanwhile.
+	if p.archivedVersionChanged(bucket, key, objPath, versionId, srcInfo) {
+		if cur, err := os.Lstat(versionPath); err == nil && os.SameFile(cur, fi) {
+			gone, err := removeVersionFile(versionPath)
+			if err == nil && !gone {
+				_ = p.meta.DeleteAttributes(filepath.Dir(versionPath), versionId)
+			}
+		}
+		return nil, errObjectGone
+	}
+	err = p.recordEtagStat(etagfi, versionPath, versionPath, "")
+	if err != nil {
+		// the object is not replaced, so it must not have a version yet
+		_ = os.Remove(versionPath)
+		return nil, err
 	}
 
-	return versionPath, nil
+	return &archivedVersion{path: versionPath, fi: fi}, nil
+}
+
+// archivedVersionChanged reports whether versionId, the version of bucket/key
+// that createObjVersion copied from the file it opened, srcInfo, stopped
+// being the current version: the object was removed or replaced, or a
+// directory object, which is kept across versions, has another version.
+func (p *Posix) archivedVersionChanged(bucket, key, objPath, versionId string, srcInfo fs.FileInfo) bool {
+	cur, err := os.Lstat(objPath)
+	if err != nil {
+		return versionPathGone(objPath, err)
+	}
+	if !strings.HasSuffix(key, "/") {
+		return srcInfo != nil && !os.SameFile(cur, srcInfo)
+	}
+	isCurrent, err := p.isCurrentObjVersion(bucket, key, versionId)
+	return err == nil && !isCurrent
+}
+
+// archivedVersion is a copy of the current version of an object that a write
+// made in the versioning directory before it replaces the object
+type archivedVersion struct {
+	path string
+	fi   fs.FileInfo
+}
+
+// discardArchivedVersion removes a, the copy of the current version of
+// bucket/key that a write made before it failed to replace the object. The
+// version is still the current one, and its copy would be listed along with
+// it, and restored in its place when it's deleted. The write holds the
+// publish lock, so no other write relies on the copy. It's kept when the
+// version stopped being the current one meanwhile, as a delete of it may
+// restore it from the copy, and when the write may have changed the version
+// before it failed: the attributes of a file that are kept by path, not on
+// the file, are replaced before the new file is published, and are only
+// intact in the copy then.
+func (p *Posix) discardArchivedVersion(bucket, key string, a *archivedVersion) {
+	if a == nil || (!strings.HasSuffix(key, "/") && !p.metaOnFiles()) {
+		return
+	}
+	versionId := filepath.Base(a.path)
+	isCurrent, err := p.isCurrentObjVersion(bucket, key, versionId)
+	if err != nil || !isCurrent {
+		return
+	}
+	// another write may have made a copy of the version in its place
+	fi, err := os.Lstat(a.path)
+	if err != nil || !os.SameFile(fi, a.fi) {
+		return
+	}
+	gone, err := removeVersionFile(a.path)
+	if gone || err != nil {
+		return
+	}
+	_ = p.meta.DeleteAttributes(filepath.Dir(a.path), versionId)
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), versionId))
 }
 
 func (p *Posix) ListObjectVersions(ctx context.Context, input *s3.ListObjectVersionsInput) (s3response.ListVersionsResult, error) {
@@ -2008,9 +2172,11 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 		// the walk is over the keys, the object is stored at the encoded key
 		path = p.encodeKey(path)
 
-		// get object info and fill out object data
+		// get object info and fill out object data. An object removed
+		// while it's read is left out, with its versions: the walk doesn't
+		// find a key with no current version either.
 		etagBytes, err := p.meta.RetrieveAttribute(nil, bucket, path, etagkey)
-		if errors.Is(err, fs.ErrNotExist) {
+		if IsEntryGone(err) {
 			return nil, backend.ErrSkipObj
 		}
 		if d.IsDir() && errors.Is(err, meta.ErrNoSuchKey) {
@@ -2040,7 +2206,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			}
 
 			fi, err := d.Info()
-			if errors.Is(err, fs.ErrNotExist) {
+			if IsEntryGone(err) {
 				return nil, backend.ErrSkipObj
 			}
 			if err != nil {
@@ -2054,6 +2220,9 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			}
 
 			isDel, err := p.isObjDeleteMarker(bucket, path)
+			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err) {
+				return nil, backend.ErrSkipObj
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -2068,8 +2237,15 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 			} else {
 				// Retrieve checksum
 				checksum, err := p.retrieveChecksums(nil, bucket, path)
+				if IsEntryGone(err) {
+					return nil, backend.ErrSkipObj
+				}
 				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 					return nil, fmt.Errorf("get checksum: %w", err)
+				}
+				if e, sfi, stale := p.staleEntry(p.ObjectPath(bucket, path), bucket, path, fi); stale {
+					etag, fi, size = e, sfi, sfi.Size()
+					checksum = s3response.Checksum{}
 				}
 
 				objects = append(objects, s3response.ObjectVersion{
@@ -2163,6 +2339,12 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				}
 				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 					return fmt.Errorf("get checksum: %w", err)
+				}
+				// the version holds the content of the object when it was
+				// archived, which may have been changed outside of the gateway
+				if e, sfi, stale := p.staleEntry(filepath.Join(versionPath, nullVersionId), versionPath, nullVersionId, nf); stale {
+					etag, nf, size = e, sfi, sfi.Size()
+					checksum = s3response.Checksum{}
 				}
 
 				nullVersionIdObj = &s3response.ObjectVersion{
@@ -2285,6 +2467,10 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				}
 				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 					return nil, fmt.Errorf("get checksum: %w", err)
+				}
+				if e, sfi, stale := p.staleEntry(filepath.Join(versionPath, versionId), versionPath, versionId, f); stale {
+					etag, f, size = e, sfi, sfi.Size()
+					checksum = s3response.Checksum{}
 				}
 				objects = append(objects, s3response.ObjectVersion{
 					ETag:              &etag,
@@ -3233,10 +3419,17 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	// of the new object is stored: with path-based metadata (sidecar) the
 	// new object's attributes are written at the object path, so storing
 	// them first would archive them with the previous version.
-	err = p.snapshotObjVersion(bucket, object, vStatus, acct)
+	var archived *archivedVersion
+	var absent bool
+	archived, absent, err = p.snapshotObjVersion(bucket, object, vStatus, acct)
 	if err != nil {
 		return res, "", err
 	}
+	defer func() {
+		if err != nil {
+			p.discardArchivedVersion(bucket, object, archived)
+		}
+	}()
 
 	// The new object starts with none of the replaced object's attributes,
 	// whether or not they were archived above: the null version and the
@@ -3341,9 +3534,17 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		return res, "", fmt.Errorf("set object multipart metadata: %w", err)
 	}
 
-	err = f.link()
+	etagfi, err := p.reserveEtagStat(f, bucket, object)
+	if err != nil {
+		return res, "", err
+	}
+	err = p.linkNewVersion(f, bucket, object, vStatus, acct, absent, &archived)
 	if err != nil {
 		return res, "", publishErr(objname, err)
+	}
+	err = p.recordEtagStat(etagfi, objname, bucket, object)
+	if err != nil {
+		return res, "", err
 	}
 
 	// cleanup tmp dirs
@@ -4142,7 +4343,7 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 		func(i int, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })
 
 	oldLen := len(parts)
-	if maxParts > 0 && len(parts) > maxParts {
+	if len(parts) > maxParts {
 		parts = parts[:maxParts]
 	}
 	newLen := len(parts)
@@ -4154,7 +4355,7 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 
 	return s3response.ListPartsResult{
 		Bucket:               bucket,
-		IsTruncated:          oldLen != newLen,
+		IsTruncated:          maxParts != 0 && oldLen != newLen,
 		Key:                  object,
 		MaxParts:             maxParts,
 		NextPartNumberMarker: nextpart,
@@ -4631,6 +4832,11 @@ func (p *Posix) openObjectOfUpload(bucket, object, uploadID string) (_ *uploadOb
 		return nil, fmt.Errorf("parse object multipart metadata: %w", err)
 	}
 	if mpMeta.UploadID != uploadID {
+		return nil, errNoUploadObject
+	}
+	// an object changed outside of the gateway no longer holds the data of
+	// the upload, and GetObject serves it as a single part
+	if p.etagStale(f, bucket, object, fi) {
 		return nil, errNoUploadObject
 	}
 
@@ -5318,12 +5524,13 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 	defer srcf.Close()
 
-	// evaluate preconditions
-	b, err := p.meta.RetrieveAttribute(srcf, srcBucket, srcObject, etagkey)
-	srcEtag := string(b)
-	if err != nil || srcEtag == "" {
-		srcEtag = p.defaultEtag
+	// evaluate preconditions, with the etag of the file that is copied
+	if p.detectStaleEtag && !fi.IsDir() {
+		if sfi, err := srcf.Stat(); err == nil {
+			fi = sfi
+		}
 	}
+	srcEtag, srcStale, _ := p.objectEtag(srcf, srcBucket, srcObject, fi)
 
 	err = backend.EvaluateCopySourcePreconditions(srcEtag, fi.ModTime(), backend.PreConditions{
 		IfMatch:       upi.CopySourceIfMatch,
@@ -5365,9 +5572,14 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, fmt.Errorf("retrieve mp checksums: %w", err)
 	}
 
-	checksums, err := p.retrieveChecksums(nil, srcBucket, srcObject)
-	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-		return s3response.CopyPartResult{}, fmt.Errorf("retrieve object part checksums: %w", err)
+	// The checksums of a source changed outside of the gateway (stale) are
+	// those of its old content: compute the part checksum from the data.
+	var checksums s3response.Checksum
+	if !srcStale {
+		checksums, err = p.retrieveChecksums(srcf, srcBucket, srcObject)
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return s3response.CopyPartResult{}, fmt.Errorf("retrieve object part checksums: %w", err)
+		}
 	}
 
 	// TODO: Should the checksum be recalculated or just copied ?
@@ -5533,7 +5745,7 @@ func (p *Posix) checkPutPreconditions(bucket, object string, ifMatch, ifNoneMatc
 
 	// the etag at the object path may be the one of the key with or
 	// without the trailing slash
-	_, err := p.statLiveObject(bucket, object)
+	fi, err := p.statLiveObject(bucket, object)
 	if errors.Is(err, fs.ErrNotExist) {
 		return backend.EvaluateObjectPutPreconditions("", ifMatch, ifNoneMatch, false)
 	}
@@ -5549,7 +5761,14 @@ func (p *Posix) checkPutPreconditions(bucket, object string, ifMatch, ifNoneMatc
 		return err
 	}
 
-	etagBytes, err := p.meta.RetrieveAttribute(nil, bucket, object, etagkey)
+	f, fi := p.openForEtag(p.ObjectPath(bucket, object), fi)
+	if f != nil {
+		defer f.Close()
+	}
+	etagBytes, err := p.meta.RetrieveAttribute(f, bucket, object, etagkey)
+	if err == nil && p.etagStale(f, bucket, object, fi) {
+		etagBytes = []byte(staleEtag(fi))
+	}
 	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, meta.ErrNoSuchKey) {
 		return backend.EvaluateObjectPutPreconditions(string(etagBytes), ifMatch, ifNoneMatch, err == nil)
 	}
@@ -5588,55 +5807,117 @@ func (p *Posix) checkDeletePreconditions(bucket, object string, conds backend.Ob
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 
-	etag, err := p.meta.RetrieveAttribute(nil, bucket, object, etagkey)
-	if err != nil || len(etag) == 0 {
-		etag = []byte(p.defaultEtag)
+	f, fi := p.openForEtag(p.ObjectPath(bucket, object), fi)
+	if f != nil {
+		defer f.Close()
 	}
+	etag, _, _ := p.objectEtag(f, bucket, object, fi)
 
-	return backend.EvaluateObjectDeletePreconditions(string(etag), fi.ModTime(), fi.Size(), conds)
+	return backend.EvaluateObjectDeletePreconditions(etag, fi.ModTime(), fi.Size(), conds)
 }
 
 // snapshotObjVersion copies the current object at bucket/key into the
 // versioning directory before the object is replaced, if versioning is
-// configured for the bucket and there is an object to snapshot.
-func (p *Posix) snapshotObjVersion(bucket, key string, vStatus types.BucketVersioningStatus, acct auth.Account) error {
+// configured for the bucket and there is an object to snapshot. An object
+// that another request removes while it's copied isn't archived: the object
+// path is looked at again then, as the removal may have restored another
+// version there. The copy is returned, nil if none was made: a write that
+// fails before it replaces the object discards it with
+// discardArchivedVersion. absent reports that there was no object at the
+// path to archive, which linkNewVersion publishes the new object over.
+func (p *Posix) snapshotObjVersion(bucket, key string, vStatus types.BucketVersioningStatus, acct auth.Account) (_ *archivedVersion, absent bool, _ error) {
 	if !p.versioningEnabled() || vStatus == "" {
-		return nil
+		return nil, false, nil
 	}
 
+	for attempt := 0; ; attempt++ {
+		archived, absent, err := p.snapshotCurrentObjVersion(bucket, key, vStatus, acct)
+		if !errors.Is(err, errObjectGone) {
+			return archived, absent, err
+		}
+		if attempt == maxVersionRestoreRetries {
+			return nil, false, s3err.GetAPIError(s3err.ErrSlowDown)
+		}
+	}
+}
+
+// snapshotCurrentObjVersion makes one attempt of snapshotObjVersion.
+// errObjectGone is returned when another request removes the object.
+func (p *Posix) snapshotCurrentObjVersion(bucket, key string, vStatus types.BucketVersioningStatus, acct auth.Account) (_ *archivedVersion, absent bool, _ error) {
 	isDir := strings.HasSuffix(key, "/")
 	d, err := os.Stat(p.ObjectPath(bucket, key))
 	if err != nil || d.IsDir() != isDir {
 		// nothing to snapshot
-		return nil
+		return nil, IsEntryGone(err), nil
 	}
 	if isDir {
 		isObj, err := p.isDirObject(bucket, key)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if !isObj {
 			// nothing to snapshot
-			return nil
+			return nil, false, nil
 		}
 	}
 
 	var isVersionIdMissing bool
 	if p.isBucketVersioningSuspended(vStatus) {
 		vIdBytes, err := p.meta.RetrieveAttribute(nil, bucket, key, versionIdKey)
+		if objPath := p.ObjectPath(bucket, key); versionPathGone(objPath, err) {
+			return nil, false, errObjectGone
+		}
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-			return fmt.Errorf("get object versionId: %w", err)
+			return nil, false, fmt.Errorf("get object versionId: %w", err)
 		}
 		isVersionIdMissing = len(vIdBytes) == 0
 	}
-	if !isVersionIdMissing {
-		_, err := p.createObjVersion(bucket, key, d.Size(), acct)
-		if err != nil {
-			return fmt.Errorf("create object version: %w", err)
-		}
+	if isVersionIdMissing {
+		return nil, false, nil
 	}
+	archived, err := p.createObjVersion(bucket, key, d.Size(), acct)
+	if errors.Is(err, errObjectGone) {
+		return nil, false, err
+	}
+	if err != nil {
+		return nil, false, etagStatErr("create object version", err)
+	}
+	return archived, false, nil
+}
 
-	return nil
+// linkNewVersion publishes f, a new object at bucket/key, in place of the
+// object that snapshotObjVersion archived as *archived, or found absent. A
+// delete of the current version removes the object before it restores the
+// previous version in its place: a snapshot in between finds no object, and
+// the restored version would be replaced without being archived. The new
+// object doesn't replace anything then, and when a version was restored in
+// its place, that version is archived and replaced, up to
+// maxVersionRestoreRetries times before SlowDown. *archived is set to the
+// copy made. With metadata kept by path, the attributes of the new object are
+// stored at the path already: the publish lock, which a delete of the current
+// version holds too, keeps the restore out then, where it excludes.
+func (p *Posix) linkNewVersion(f *tmpfile, bucket, key string, vStatus types.BucketVersioningStatus, acct auth.Account, absent bool, archived **archivedVersion) error {
+	guard := absent && p.metaOnFiles()
+	for attempt := 0; ; attempt++ {
+		if guard {
+			f.setNoReplace()
+		} else {
+			f.clearNoReplace()
+		}
+		err := f.link()
+		if !f.linkRetryable(err) {
+			return err
+		}
+		if attempt == maxVersionRestoreRetries {
+			return s3err.GetAPIError(s3err.ErrSlowDown)
+		}
+		a, absent, err := p.snapshotObjVersion(bucket, key, vStatus, acct)
+		if err != nil {
+			return err
+		}
+		*archived = a
+		guard = absent
+	}
 }
 
 func (p *Posix) PutObject(ctx context.Context, po s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
@@ -5795,28 +6076,31 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		versioned := p.versioningEnabled() && vStatus != ""
 
 		// In a versioned bucket the directory is kept across versions: its
-		// current version is copied to the versioning directory first.
-		err = p.snapshotObjVersion(*po.Bucket, object, vStatus, acct)
+		// current version is copied to the versioning directory first. A
+		// put that fails before it stores its own version on the directory
+		// leaves the version as it was, and discards the copy.
+		archived, _, err := p.snapshotObjVersion(*po.Bucket, object, vStatus, acct)
 		if err != nil {
 			return s3response.PutObjectOutput{}, err
 		}
 
-		err = p.mkdirAll(name, uid, gid, doChown)
-		if err != nil {
+		// makeDir makes the directory of the object
+		makeDir := func() error {
+			err := p.mkdirAll(name, uid, gid, doChown)
 			if errors.Is(err, syscall.EDQUOT) {
-				return s3response.PutObjectOutput{}, s3err.GetAPIError(s3err.ErrQuotaExceeded)
+				return s3err.GetAPIError(s3err.ErrQuotaExceeded)
 			}
 			if errors.Is(err, syscall.ENOSPC) {
-				return s3response.PutObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)
+				return s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)
 			}
-			return s3response.PutObjectOutput{}, err
+			return err
 		}
 
-		// The directory outlives the object it replaces, whether or not
-		// the bucket is versioned: the new object starts with none of the
-		// replaced object's attributes.
-		err = p.clearDirObjectAttrs(*po.Bucket, object)
+		// the null version is only removed below once the directory is
+		// there, so that a put that can't make it removes nothing
+		err = makeDir()
 		if err != nil {
+			p.discardArchivedVersion(*po.Bucket, object, archived)
 			return s3response.PutObjectOutput{}, err
 		}
 
@@ -5825,6 +6109,7 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 			if p.isBucketVersioningSuspended(vStatus) {
 				err = p.deleteNullVersionIdObject(*po.Bucket, object)
 				if err != nil {
+					p.discardArchivedVersion(*po.Bucket, object, archived)
 					return s3response.PutObjectOutput{}, err
 				}
 			} else {
@@ -5832,36 +6117,9 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 			}
 		}
 
-		err = p.storeObjectMetadata(nil, *po.Bucket, object, po.Metadata)
-		if err != nil {
-			return s3response.PutObjectOutput{}, fmt.Errorf("set object metadata: %w", err)
-		}
-
 		dirETag := emptyMD5
 		if p.dataIntegrityEtag {
 			dirETag = fmt.Sprintf("\"%s-%s\"", strings.ToUpper(string(checksumAlgorithm)), expectedSum)
-		}
-
-		// set etag attribute to signify this dir was specifically put
-		err = p.meta.StoreAttribute(nil, *po.Bucket, object, etagkey,
-			[]byte(dirETag))
-		if err != nil {
-			return s3response.PutObjectOutput{}, fmt.Errorf("set etag attr: %w", err)
-		}
-
-		// set "application/x-directory" content-type
-		err = p.meta.StoreAttribute(nil, *po.Bucket, object, contentTypeHdr,
-			[]byte(backend.DirContentType))
-		if err != nil {
-			return s3response.PutObjectOutput{}, fmt.Errorf("set content-type attr: %w", err)
-		}
-
-		if getString(po.WebsiteRedirectLocation) != "" {
-			err = p.meta.StoreAttribute(nil, *po.Bucket, object, websiteRedirectHdr,
-				[]byte(*po.WebsiteRedirectLocation))
-			if err != nil {
-				return s3response.PutObjectOutput{}, fmt.Errorf("set website-redirect-location attr: %w", err)
-			}
 		}
 
 		// set empty checksum
@@ -5872,15 +6130,78 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 
 		checksum.SetSum(checksumAlgorithm, &expectedSum)
 
-		err = p.storeChecksums(nil, *po.Bucket, object, checksum)
-		if err != nil {
-			return s3response.PutObjectOutput{}, fmt.Errorf("store checksum: %w", err)
+		// storeDirObject makes the directory, again when a delete removed
+		// it, and stores the attributes of the new object on it
+		storeDirObject := func() error {
+			err := makeDir()
+			if err != nil {
+				return err
+			}
+
+			// The directory outlives the object it replaces, whether or
+			// not the bucket is versioned: the new object starts with none
+			// of the replaced object's attributes.
+			err = p.clearDirObjectAttrs(*po.Bucket, object)
+			if err != nil {
+				return err
+			}
+
+			err = p.storeObjectMetadata(nil, *po.Bucket, object, po.Metadata)
+			if err != nil {
+				return fmt.Errorf("set object metadata: %w", err)
+			}
+
+			// set etag attribute to signify this dir was specifically put
+			err = p.meta.StoreAttribute(nil, *po.Bucket, object, etagkey,
+				[]byte(dirETag))
+			if err != nil {
+				return fmt.Errorf("set etag attr: %w", err)
+			}
+
+			// set "application/x-directory" content-type
+			err = p.meta.StoreAttribute(nil, *po.Bucket, object, contentTypeHdr,
+				[]byte(backend.DirContentType))
+			if err != nil {
+				return fmt.Errorf("set content-type attr: %w", err)
+			}
+
+			if getString(po.WebsiteRedirectLocation) != "" {
+				err = p.meta.StoreAttribute(nil, *po.Bucket, object, websiteRedirectHdr,
+					[]byte(*po.WebsiteRedirectLocation))
+				if err != nil {
+					return fmt.Errorf("set website-redirect-location attr: %w", err)
+				}
+			}
+
+			err = p.storeChecksums(nil, *po.Bucket, object, checksum)
+			if err != nil {
+				return fmt.Errorf("store checksum: %w", err)
+			}
+
+			if versionID != "" {
+				err = p.meta.StoreAttribute(nil, *po.Bucket, object, versionIdKey, []byte(versionID))
+				if err != nil {
+					return fmt.Errorf("set versionId attr: %w", err)
+				}
+			}
+			return nil
 		}
 
-		if versionID != "" {
-			err = p.meta.StoreAttribute(nil, *po.Bucket, object, versionIdKey, []byte(versionID))
-			if err != nil {
-				return s3response.PutObjectOutput{}, fmt.Errorf("set versionId attr: %w", err)
+		// A delete of the current version by version id takes no lock, so
+		// it can remove the directory while the new object is stored on
+		// it, and make it again for a version it restores. The object is
+		// stored again then, on the directory as it is by now: the new
+		// object replaces the deleted one.
+		for attempt := 0; ; attempt++ {
+			err = storeDirObject()
+			if err == nil {
+				break
+			}
+			if !IsEntryGone(err) {
+				return s3response.PutObjectOutput{}, err
+			}
+			if attempt == maxVersionRestoreRetries {
+				return s3response.PutObjectOutput{}, s3err.GetAPIError(s3err.ErrSlowDown)
 			}
 		}
 
@@ -6074,10 +6395,17 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 
 	// Snapshot the object that is about to be replaced only after the
 	// conditional check has succeeded and while holding the publish lock.
-	verr := p.snapshotObjVersion(*po.Bucket, object, vStatus, acct)
-	if verr != nil {
-		return s3response.PutObjectOutput{}, verr
+	var archived *archivedVersion
+	var absent bool
+	archived, absent, err = p.snapshotObjVersion(*po.Bucket, object, vStatus, acct)
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
 	}
+	defer func() {
+		if err != nil {
+			p.discardArchivedVersion(*po.Bucket, object, archived)
+		}
+	}()
 
 	// The new object starts with none of the replaced object's attributes,
 	// whether or not they were archived above: the null version and the
@@ -6176,9 +6504,17 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		return s3response.PutObjectOutput{}, err
 	}
 
-	err = f.link()
+	etagfi, err := p.reserveEtagStat(f, *po.Bucket, object)
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
+	}
+	err = p.linkNewVersion(f, *po.Bucket, object, vStatus, acct, absent, &archived)
 	if err != nil {
 		return s3response.PutObjectOutput{}, publishErr(name, err)
+	}
+	err = p.recordEtagStat(etagfi, name, *po.Bucket, object)
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
 	}
 
 	return s3response.PutObjectOutput{
@@ -6368,16 +6704,17 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 	// evalVersionPreconditions evaluates the conditions against the
 	// version at bucket/object
 	evalVersionPreconditions := func(bucket, object string) error {
-		f, err := os.Stat(p.ObjectPath(bucket, object))
+		path := p.ObjectPath(bucket, object)
+		f, err := os.Stat(path)
 		if err != nil {
 			return nil
 		}
 
-		b, err := p.meta.RetrieveAttribute(nil, bucket, object, etagkey)
-		etag := string(b)
-		if err != nil || etag == "" {
-			etag = p.defaultEtag
+		of, f := p.openForEtag(path, f)
+		if of != nil {
+			defer of.Close()
 		}
+		etag, _, _ := p.objectEtag(of, bucket, object, f)
 
 		return backend.EvaluateObjectDeletePreconditions(etag, f.ModTime(), f.Size(), conds)
 	}
@@ -6437,8 +6774,17 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 			// Creates a new object version in the versioning directory. The
 			// version keeps its object lock settings until it's replaced by
 			// the delete marker, which has none.
+			var archived *archivedVersion
 			if p.isBucketVersioningEnabled(vStatus) || string(vId) != nullVersionId {
-				_, err = p.createObjVersion(bucket, object, fi.Size(), acct)
+				archived, err = p.createObjVersion(bucket, object, fi.Size(), acct)
+				if errors.Is(err, errObjectGone) {
+					// A delete of the current version by version id
+					// removed it, and may restore another version in its
+					// place, or a write the publish lock doesn't exclude
+					// replaced it: the client tries again once that's
+					// done.
+					return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -6463,6 +6809,9 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 					log.Printf("WARNING: delete marker of %v/%v keeps the version's data, it can't replace the version's file: %v",
 						bucket, object, err)
 					err = p.markDeleteMarker(bucket, object, versionId)
+				} else if err != nil {
+					// the version is left as it was
+					p.discardArchivedVersion(bucket, object, archived)
 				}
 			}
 			if err != nil {
@@ -6476,156 +6825,74 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 		} else {
 			versionPath := p.genObjVersionPath(bucket, object)
 
-			// the attributes at the object path may belong to the key with
-			// or without the trailing slash, or to a directory that isn't an
-			// object
-			_, err := p.statLiveObject(bucket, object)
-			if errors.Is(err, fs.ErrNotExist) {
-				// AWS returns success if the object does not exist
-				return &s3.DeleteObjectOutput{VersionId: input.VersionId}, nil
-			}
-			if isErrNameTooLong(err) {
-				return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("stat object: %w", err)
-			}
-
-			vId, err := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
-			if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-				// AWS returns success if the object does not exist
-				return &s3.DeleteObjectOutput{
-					VersionId: input.VersionId,
-				}, nil
-			}
-			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-				return nil, fmt.Errorf("get obj versionId: %w", err)
-			}
-			if errors.Is(err, meta.ErrNoSuchKey) {
-				vId = []byte(nullVersionId)
-			}
-
-			if string(vId) == *input.VersionId {
-				// evaluate preconditions
-				err := evalVersionPreconditions(bucket, object)
+			// The current version is deleted at the object path, any other
+			// version in the versioning directory. A version that stops
+			// being the current one before it's deleted at the object path,
+			// as another request removes or replaces it, is deleted in the
+			// versioning directory, where a replace moves it. A version that
+			// a restore makes the current one before it's deleted in the
+			// versioning directory, which the restore moves it out of, is
+			// deleted at the object path.
+			for attempt := 0; ; attempt++ {
+				isCurrent, err := p.isCurrentObjVersion(bucket, object, *input.VersionId)
+				if isErrNameTooLong(err) {
+					return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
+				}
 				if err != nil {
 					return nil, err
 				}
-				// if the specified VersionId is the same as in the latest version,
-				// remove the latest version, find the latest version from the versioning
-				// directory and move to the place of the deleted object, to make it the latest
-				isDelMarker, err := p.isObjDeleteMarker(bucket, object)
-				if err != nil {
-					return nil, err
-				}
-				if isDir {
-					err = p.deleteDirObjectLatestVersion(bucket, object)
+
+				if isCurrent {
+					// evaluate preconditions
+					err := evalVersionPreconditions(bucket, object)
 					if err != nil {
 						return nil, err
 					}
-					return &s3.DeleteObjectOutput{
-						DeleteMarker: &isDelMarker,
-						VersionId:    input.VersionId,
-					}, nil
-				}
-				// read the versions before removing the object, so that a
-				// failed read returns with nothing changed
-				ents, err := readVersionDir(versionPath)
-				if err != nil {
-					return nil, fmt.Errorf("read version dir: %w", err)
-				}
-
-				err = os.Remove(objpath)
-				if err != nil && !errors.Is(err, fs.ErrNotExist) && !isErrNotDir(err) {
-					return nil, fmt.Errorf("remove obj version: %w", err)
-				}
-
-				if len(ents) == 0 {
-					if err := p.meta.DeleteAttributes(bucket, object); err != nil &&
-						!errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
-						return nil, fmt.Errorf("delete object attributes: %w", err)
-					}
-					p.removeParents(bucket, object)
-					return &s3.DeleteObjectOutput{
-						DeleteMarker: &isDelMarker,
-						VersionId:    input.VersionId,
-					}, nil
-				}
-
-				srcObjVersion, err := p.latestObjVersion(versionPath, ents)
-				if err != nil {
-					return nil, fmt.Errorf("get latest obj version: %w", err)
-				}
-				srcVersionId := srcObjVersion.Name()
-				sf, err := os.Open(filepath.Join(versionPath, srcVersionId))
-				if err != nil {
-					return nil, fmt.Errorf("open obj version: %w", err)
-				}
-				acct, ok := ctx.Value("account").(auth.Account)
-				if !ok {
-					acct = auth.Account{}
-				}
-
-				f, err := p.openObjectTmpFile(bucket, object,
-					srcObjVersion.Size(), acct, doFalloc, odirectNotAllowed)
-				if err != nil {
-					return nil, fmt.Errorf("open tmp file: %w", err)
-				}
-				defer f.cleanup()
-
-				// Prioritize copy_file_range for internal file-to-file version restores.
-				_, err = io.Copy(f.File(), sf)
-				if err != nil {
-					_ = sf.Close()
-					return nil, fmt.Errorf("copy object %w", err)
-				}
-
-				if err := sf.Close(); err != nil {
-					return nil, fmt.Errorf("close obj version: %w", err)
-				}
-
-				// the restored version keeps its last modified time
-				f.setModTime(srcObjVersion.ModTime())
-
-				if err := f.link(); err != nil {
-					return nil, fmt.Errorf("link tmp file: %w", err)
-				}
-
-				attrs, err := p.meta.ListAttributes(versionPath, srcVersionId)
-				if err != nil {
-					return nil, fmt.Errorf("list object attributes: %w", err)
-				}
-
-				// the restored version has only its own attributes: the
-				// ones of the deleted version it doesn't have are removed
-				err = p.meta.ReplaceObject(bucket, object, attrs)
-				if err != nil {
-					return nil, fmt.Errorf("remove deleted version attributes: %w", err)
-				}
-
-				for _, attr := range attrs {
-					// the place of the null version only applies in
-					// the versioning directory
-					if attr == nullVersionPrevKey {
+					out, err := p.deleteCurrentObjVersion(ctx, bucket, object, *input.VersionId)
+					if errors.Is(err, errDeletedVersionRestored) {
+						if attempt == maxVersionRestoreRetries {
+							return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+						}
 						continue
 					}
-					data, err := p.meta.RetrieveAttribute(nil, versionPath, srcVersionId, attr)
-					if err != nil {
-						return nil, fmt.Errorf("load %v attribute", attr)
-					}
-
-					err = p.meta.StoreAttribute(nil, bucket, object, attr, data)
-					if err != nil {
-						return nil, fmt.Errorf("store %v attribute", attr)
+					if !errors.Is(err, errObjectGone) {
+						return out, err
 					}
 				}
 
-				err = os.Remove(filepath.Join(versionPath, srcVersionId))
+				err = evalVersionPreconditions(versionPath, *input.VersionId)
 				if err != nil {
-					return nil, fmt.Errorf("remove obj version %w", err)
+					return nil, err
 				}
 
-				_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
+				isDelMarker, _ := p.isObjDeleteMarker(versionPath, *input.VersionId)
+
+				gone, err := removeVersionFile(filepath.Join(versionPath, *input.VersionId))
+				if isErrNameTooLong(err) {
+					return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
+				}
+				if gone {
+					isCurrent, err := p.isCurrentObjVersion(bucket, object, *input.VersionId)
+					if err != nil {
+						return nil, err
+					}
+					if isCurrent {
+						if attempt == maxVersionRestoreRetries {
+							return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+						}
+						continue
+					}
+					// the versionId is well formed (validated above), but no
+					// such version exists: AWS returns success and deletes nothing.
+					return &s3.DeleteObjectOutput{
+						VersionId: input.VersionId,
+					}, nil
+				}
+				if err != nil {
+					return nil, fmt.Errorf("delete object: %w", err)
+				}
+
+				_ = p.meta.DeleteAttributes(versionPath, *input.VersionId)
 				p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), *input.VersionId))
 
 				return &s3.DeleteObjectOutput{
@@ -6633,32 +6900,6 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 					VersionId:    input.VersionId,
 				}, nil
 			}
-
-			err = evalVersionPreconditions(versionPath, *input.VersionId)
-			if err != nil {
-				return nil, err
-			}
-
-			isDelMarker, _ := p.isObjDeleteMarker(versionPath, *input.VersionId)
-
-			err = os.Remove(filepath.Join(versionPath, *input.VersionId))
-			if isErrNameTooLong(err) {
-				return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
-			}
-			if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-				return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, *input.VersionId)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("delete object: %w", err)
-			}
-
-			_ = p.meta.DeleteAttributes(versionPath, *input.VersionId)
-			p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), *input.VersionId))
-
-			return &s3.DeleteObjectOutput{
-				DeleteMarker: &isDelMarker,
-				VersionId:    input.VersionId,
-			}, nil
 		}
 	}
 
@@ -6857,7 +7098,7 @@ func readVersionDir(versionPath string) ([]fs.DirEntry, error) {
 		if err == nil {
 			return ents, nil
 		}
-		if versionDirGone(versionPath, err) {
+		if versionPathGone(versionPath, err) {
 			// os.ReadDir can return the entries it read before the error
 			return nil, nil
 		}
@@ -6871,10 +7112,38 @@ func readVersionDir(versionPath string) ([]fs.DirEntry, error) {
 	}
 }
 
-// versionDirGone reports whether err from reading the version directory at
-// versionPath means that the directory was removed. ENOTDIR and ESTALE only
-// count once an Lstat no longer finds the directory.
-func versionDirGone(versionPath string, err error) bool {
+// removeVersionFile removes the version file at path. It reports gone when
+// the file does not exist, in which case there is nothing to delete. A shared
+// filesystem can return ENOTDIR or ESTALE while another node changes the
+// versioning directory, even for a version that is still there, so those
+// errors are retried like readVersionDir does, and only count as gone once an
+// Lstat no longer finds the file. Any other error, or one that persists after
+// the retries, is returned.
+func removeVersionFile(path string) (gone bool, err error) {
+	backoffMs := initialBackoffMs
+	for attempt := 0; ; attempt++ {
+		err = os.Remove(path)
+		if err == nil {
+			return false, nil
+		}
+		if versionPathGone(path, err) {
+			return true, nil
+		}
+		if !IsEntryGone(err) || attempt == maxVersionDirReadRetries {
+			return false, err
+		}
+		if attempt > 0 {
+			sleepWithJitter(backoffMs)
+			backoffMs = min(backoffMs*2, maxBackoffMs)
+		}
+	}
+}
+
+// versionPathGone reports whether err from reading or removing the version
+// directory, version file or object at path means that it does not exist
+// anymore. ENOTDIR and ESTALE only count once an Lstat no longer finds the
+// path.
+func versionPathGone(versionPath string, err error) bool {
 	if errors.Is(err, fs.ErrNotExist) {
 		return true
 	}
@@ -6979,81 +7248,671 @@ func (p *Posix) latestObjVersion(versionPath string, ents []fs.DirEntry) (fs.Fil
 	return latestInfo, nil
 }
 
-// deleteDirObjectLatestVersion removes the latest version of the directory
-// object at bucket/key. The newest remaining version is restored onto the
-// directory. With no versions left the directory stops being an object and
-// is removed, unless other objects are under it.
-func (p *Posix) deleteDirObjectLatestVersion(bucket, key string) error {
-	objpath := p.ObjectPath(bucket, key)
-	versionPath := p.genObjVersionPath(bucket, key)
+// maxVersionRestoreRetries bounds how many times a request that deletes the
+// current version of an object, or archives it, starts over after another
+// request removed the version it was copying
+const maxVersionRestoreRetries = 10
 
-	ents, err := readVersionDir(versionPath)
+var (
+	// errObjectGone reports that another request removed an object while
+	// it was read
+	errObjectGone = errors.New("object removed by another request")
+	// errVersionGone reports that another request removed the version
+	// picked to become the current version of its object before it did
+	errVersionGone = errors.New("object version removed by another request")
+	// errObjectExists reports that a version wasn't made the current
+	// version of its object, as another request made a version current
+	// meanwhile
+	errObjectExists = errors.New("object published by another request")
+	// errVersionDeleted reports that another request deleted the version
+	// that was restored onto a directory object while it was restored
+	errVersionDeleted = errors.New("object version deleted by another request while it was restored")
+	// errDeletedVersionRestored reports that another request restored a
+	// copy of a deleted version as the current version of its object
+	errDeletedVersionRestored = errors.New("deleted object version restored by another request")
+)
+
+// isCurrentObjVersion reports whether versionId is the version id of the
+// current version of the object at bucket/object. The attributes at the
+// object path may belong to the key with or without the trailing slash, or
+// to a directory that isn't an object: the key has no current version then,
+// as it has none when its object is removed while it's read.
+func (p *Posix) isCurrentObjVersion(bucket, object, versionId string) (bool, error) {
+	_, err := p.statLiveObject(bucket, object)
+	if IsEntryGone(err) {
+		return false, nil
+	}
 	if err != nil {
-		return fmt.Errorf("read version dir: %w", err)
+		return false, fmt.Errorf("stat object: %w", err)
 	}
 
-	if len(ents) == 0 {
-		err := os.Remove(objpath)
-		if isErrDirNotEmpty(err) {
-			// the directory stays as the parent of the objects under it
-			err = p.clearDirObjectAttrs(bucket, key)
+	vId, err := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
+	if IsEntryGone(err) {
+		return false, nil
+	}
+	if errors.Is(err, meta.ErrNoSuchKey) {
+		return versionId == nullVersionId, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get obj versionId: %w", err)
+	}
+	return string(vId) == versionId, nil
+}
+
+// deleteCurrentObjVersion deletes versionId, the current version of the
+// object at bucket/object, and makes the newest version left in the
+// versioning directory the current one. errObjectGone is returned, with
+// nothing deleted, when another request removes the current version first.
+//
+// The restore publishes a version at the key, so the delete holds the publish
+// lock, as the other writers of the key do, and checks again under it that
+// the version is the current one. Where the lock excludes across gateways
+// (flock or fcntl on a filesystem whose locks are coherent across nodes), or
+// within one gateway, the delete doesn't interleave with puts, with deletes
+// of the current version and their restores, or with delete markers of the
+// key. Without such a lock (local or none with more than one gateway), the
+// checks of the restore keep the requests from failing and from leaving
+// versions unlisted, but a version can still be lost or brought back when
+// they interleave.
+func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, versionId string) (*s3.DeleteObjectOutput, error) {
+	unlock, err := p.lockObjectPublish(ctx, bucket, object)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	isCurrent, err := p.isCurrentObjVersion(bucket, object, versionId)
+	if err != nil {
+		return nil, err
+	}
+	if !isCurrent {
+		return nil, errObjectGone
+	}
+
+	isDelMarker, err := p.isObjDeleteMarker(bucket, object)
+	if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+		return nil, errObjectGone
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.HasSuffix(object, "/") {
+		err = p.deleteDirObjectLatestVersion(ctx, bucket, object, versionId)
+	} else {
+		// a versioning directory that can't be read fails the delete
+		// before the object is removed: the versions are read again to be
+		// restored after
+		_, err = readVersionDir(p.genObjVersionPath(bucket, object))
+		if err != nil {
+			return nil, fmt.Errorf("read version dir: %w", err)
+		}
+
+		// Only the request that removes the object restores a version in
+		// its place: one that finds it removed already goes on as for a
+		// version that isn't the current one.
+		var gone bool
+		gone, err = removeVersionFile(p.ObjectPath(bucket, object))
+		if gone {
+			return nil, errObjectGone
+		}
+		if err != nil {
+			return nil, fmt.Errorf("remove obj version: %w", err)
+		}
+		err = p.restoreNewestObjVersion(ctx, bucket, object, versionId)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &s3.DeleteObjectOutput{
+		DeleteMarker: &isDelMarker,
+		VersionId:    &versionId,
+	}, nil
+}
+
+// restoreNewestObjVersion makes the newest version in the versioning
+// directory of the object at bucket/object its current version, after the
+// caller removed deletedVersionId, the version that was. The versions are
+// read after that: a put that replaced the removed version moved it to the
+// versioning directory before. The object is gone when no versions are left.
+// A version that another request removes before it's restored is passed over
+// for the next newest one. When another request makes a version current
+// meanwhile, the restore ends and the newest version stays in the versioning
+// directory, unless it's a copy of the deleted version.
+func (p *Posix) restoreNewestObjVersion(ctx context.Context, bucket, object, deletedVersionId string) error {
+	objpath := p.ObjectPath(bucket, object)
+	versionPath := p.genObjVersionPath(bucket, object)
+	for attempt := 0; ; attempt++ {
+		ents, err := readVersionDir(versionPath)
+		if err != nil {
+			return fmt.Errorf("read version dir: %w", err)
+		}
+		if len(ents) == 0 {
+			// the attributes of an object published meanwhile are kept
+			if _, err := os.Lstat(objpath); versionPathGone(objpath, err) {
+				err := p.meta.DeleteAttributes(bucket, object)
+				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
+					return fmt.Errorf("delete object attributes: %w", err)
+				}
+			}
+			p.removeParents(bucket, object)
+			return nil
+		}
+
+		srcInfo, err := p.latestObjVersion(versionPath, ents)
+		if IsEntryGone(err) {
+			err = errVersionGone
+		} else if err != nil {
+			return fmt.Errorf("get latest obj version: %w", err)
+		} else {
+			err = p.restoreObjVersion(ctx, bucket, object, versionPath, srcInfo)
+		}
+		if errors.Is(err, errObjectExists) {
+			// A put that archived the deleted version before it was
+			// removed has published its own version, which is kept. The
+			// copy it archived goes with the deleted version. A delete of
+			// the put's version may have restored the copy before it's
+			// removed here: the deleted version is deleted again then.
+			err := p.removeDeletedVersionCopy(bucket, object, deletedVersionId)
 			if err != nil {
 				return err
 			}
-			err = p.meta.DeleteAttribute(bucket, key, etagkey)
-			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-				return fmt.Errorf("remove etag attribute: %w", err)
+			isCurrent, err := p.isCurrentObjVersion(bucket, object, deletedVersionId)
+			if err != nil {
+				return err
+			}
+			if isCurrent {
+				return errDeletedVersionRestored
 			}
 			return nil
 		}
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove dir object: %w", err)
+		if !errors.Is(err, errVersionGone) {
+			return err
 		}
-		err = p.meta.DeleteAttributes(bucket, key)
-		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("delete object attributes: %w", err)
+
+		if attempt == maxVersionRestoreRetries {
+			return s3err.GetAPIError(s3err.ErrSlowDown)
 		}
-		p.removeParents(bucket, key)
+	}
+}
+
+// removeDeletedVersionCopy removes the copy of versionId, the current version
+// of bucket/object that the caller deleted, from the versioning directory. A
+// put that replaced the version archived the copy before the delete removed
+// the version, which is gone with it.
+func (p *Posix) removeDeletedVersionCopy(bucket, object, versionId string) error {
+	versionPath := p.genObjVersionPath(bucket, object)
+	gone, err := removeVersionFile(filepath.Join(versionPath, versionId))
+	if gone {
 		return nil
 	}
-
-	srcInfo, err := p.latestObjVersion(versionPath, ents)
 	if err != nil {
-		return fmt.Errorf("get latest obj version: %w", err)
+		return fmt.Errorf("remove obj version: %w", err)
 	}
-	srcVersionId := srcInfo.Name()
+	_ = p.meta.DeleteAttributes(versionPath, versionId)
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), versionId))
+	return nil
+}
 
-	// replace the attributes in place, so that the directory keeps its etag
-	for _, attr := range dirObjectAttrs {
-		data, err := p.meta.RetrieveAttribute(nil, versionPath, srcVersionId, attr)
-		if errors.Is(err, meta.ErrNoSuchKey) {
-			err = p.meta.DeleteAttribute(bucket, key, attr)
-			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-				return fmt.Errorf("remove %v attribute: %w", attr, err)
-			}
+// restoreObjVersion makes srcInfo, an entry of the versioning directory at
+// versionPath, the current version of the object at bucket/object, whose
+// path the caller emptied. The data and attributes of the version are read
+// from one open file, and published together when the attributes are kept on
+// the object files. errVersionGone is returned when another request removes
+// the version before it's published, with nothing published, or while it's
+// published, which is then taken down again: a deleted version isn't brought
+// back. errObjectExists is returned when another request published an object
+// at the path meanwhile, which isn't replaced, nor are its attributes.
+func (p *Posix) restoreObjVersion(ctx context.Context, bucket, object, versionPath string, srcInfo fs.FileInfo) error {
+	srcVersionId := srcInfo.Name()
+	srcPath := filepath.Join(versionPath, srcVersionId)
+	sf, err := os.Open(srcPath)
+	if versionPathGone(srcPath, err) {
+		return errVersionGone
+	}
+	if err != nil {
+		return fmt.Errorf("open obj version: %w", err)
+	}
+	defer sf.Close()
+
+	// the restored object gets its own recorded size and modification
+	// time, unless the version was changed outside of the gateway: it then
+	// keeps the ones recorded for the version, so that it is stale too
+	versionStale := false
+	sfi, serr := sf.Stat()
+	if serr == nil {
+		versionStale = p.etagStale(sf, versionPath, srcVersionId, sfi)
+	}
+
+	attrs, err := p.meta.ListAttributes(versionPath, srcVersionId)
+	if versionPathGone(srcPath, err) {
+		return errVersionGone
+	}
+	if err != nil {
+		return fmt.Errorf("list object attributes: %w", err)
+	}
+
+	acct, ok := ctx.Value("account").(auth.Account)
+	if !ok {
+		acct = auth.Account{}
+	}
+
+	f, err := p.openObjectTmpFile(bucket, object,
+		srcInfo.Size(), acct, doFalloc, odirectNotAllowed)
+	if err != nil {
+		return fmt.Errorf("open tmp file: %w", err)
+	}
+	defer f.cleanup()
+	f.setNoReplace()
+
+	// Prioritize copy_file_range for internal file-to-file version restores.
+	_, err = io.Copy(f.File(), sf)
+	if err != nil {
+		return fmt.Errorf("copy object %w", err)
+	}
+
+	// the restored version keeps its last modified time
+	mtime := srcInfo.ModTime()
+	// a change made outside of the gateway during the copy is in the
+	// restored object: it keeps the version's record, so that it is stale
+	if after, err := sf.Stat(); p.detectStaleEtag && serr == nil && err == nil && !sameObjectData(sfi, after) {
+		versionStale = true
+		mtime = after.ModTime()
+	}
+	f.setModTime(mtime)
+
+	// the attributes of the version, read from the open file
+	type attribute struct {
+		name string
+		data []byte
+	}
+	var values []attribute
+	for _, attr := range attrs {
+		// the place of the null version only applies in the versioning
+		// directory
+		if attr == nullVersionPrevKey {
 			continue
+		}
+		// the restored version gets its own etag-stat, unless it was
+		// changed outside of the gateway and keeps the one recorded for it
+		if attr == etagStatKey && p.detectStaleEtag && !versionStale {
+			continue
+		}
+		data, err := p.meta.RetrieveAttribute(sf, versionPath, srcVersionId, attr)
+		if errors.Is(err, meta.ErrNoSuchKey) {
+			// removed since it was listed
+			continue
+		}
+		if versionPathGone(srcPath, err) {
+			return errVersionGone
 		}
 		if err != nil {
 			return fmt.Errorf("load %v attribute: %w", attr, err)
 		}
-
-		err = p.meta.StoreAttribute(nil, bucket, key, attr, data)
-		if err != nil {
-			return fmt.Errorf("store %v attribute: %w", attr, err)
-		}
+		values = append(values, attribute{name: attr, data: data})
 	}
 
-	err = os.Remove(filepath.Join(versionPath, srcVersionId))
+	// the open file outlives a removal of the version
+	if _, err := os.Lstat(srcPath); versionPathGone(srcPath, err) {
+		return errVersionGone
+	}
+
+	// Attributes kept on the object files are stored on the new file, and
+	// published with it. Attributes kept by path, as sidecar ones are, are
+	// stored once the version is published: an object that another request
+	// publishes first keeps its own.
+	onFile := p.metaOnFiles()
+	storeAttrs := func(file *os.File) error {
+		for _, attr := range values {
+			err := p.meta.StoreAttribute(file, bucket, object, attr.name, attr.data)
+			if err != nil {
+				return fmt.Errorf("store %v attribute: %w", attr.name, err)
+			}
+		}
+		return nil
+	}
+
+	// the new file, which is closed once it's published
+	newfi, err := f.File().Stat()
+	if err != nil {
+		return fmt.Errorf("stat tmp file: %w", err)
+	}
+
+	// The deleted version is removed by now, so the restore is completed
+	// even when etag-stat can't be stored, and that error is returned after.
+	recordStat := p.detectStaleEtag && !versionStale && slices.Contains(attrs, etagStatKey)
+	var etagfi fs.FileInfo
+	var recordErr error
+	if onFile {
+		err = storeAttrs(f.File())
+		if err != nil {
+			return err
+		}
+		if recordStat {
+			etagfi, recordErr = p.reserveEtagStat(f, bucket, object)
+		}
+	} else if recordStat {
+		etagfi = newfi
+	}
+	err = f.link()
+	if errors.Is(err, fs.ErrExist) {
+		return errObjectExists
+	}
+	if err != nil {
+		return fmt.Errorf("link tmp file: %w", err)
+	}
+
+	// The version is moved: it's removed from the versioning directory
+	// once it's published. A delete of the version that removes it from
+	// there first, after the check above, answers success, so the version
+	// is taken down again and the next newest one is restored. It's taken
+	// down only if it's still the object published here: another request
+	// that replaced or removed it goes on from there. A delete that comes
+	// later finds the version current. Windows doesn't remove a file that
+	// is open.
+	_ = sf.Close()
+	gone, err := removeVersionFile(srcPath)
 	if err != nil {
 		return fmt.Errorf("remove obj version: %w", err)
 	}
+	if gone {
+		objPath := p.ObjectPath(bucket, object)
+		fi, err := os.Lstat(objPath)
+		if err != nil || !os.SameFile(fi, newfi) {
+			return errObjectExists
+		}
+		_, err = removeVersionFile(objPath)
+		if err != nil {
+			return fmt.Errorf("remove deleted obj version: %w", err)
+		}
+		return errVersionGone
+	}
+	_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), srcVersionId))
 
+	// the restored version has only its own attributes: the ones of the
+	// deleted version it doesn't have are removed
+	err = p.meta.ReplaceObject(bucket, object, attrs)
+	if err != nil {
+		return fmt.Errorf("remove deleted version attributes: %w", err)
+	}
+	if !onFile {
+		if recordStat {
+			// the etag-stat of the deleted version isn't the restored
+			// version's: it reads as nothing recorded until it's recorded
+			err = p.meta.StoreAttribute(nil, bucket, object, etagStatKey, []byte(etagStatReserved))
+			if err != nil {
+				recordErr = etagStatErr("reserve etag-stat", err)
+			}
+		}
+		err = storeAttrs(nil)
+		if err != nil {
+			return err
+		}
+	}
+	if recordStat && recordErr == nil {
+		recordErr = p.recordEtagStat(etagfi, p.ObjectPath(bucket, object), bucket, object)
+	}
+
+	return recordErr
+}
+
+// metaOnFiles reports whether the metadata storer keeps the attributes of an
+// object on its file, so that a new file is published with the attributes
+// stored on it. Other storers keep them by the path of the object.
+func (p *Posix) metaOnFiles() bool {
+	_, ok := p.meta.Unwrap().(meta.TmpFileTester)
+	return ok
+}
+
+// deleteDirObjectLatestVersion removes versionId, the latest version of the
+// directory object at bucket/key. The newest version in its versioning
+// directory is restored onto the directory. With no versions left the
+// directory stops being an object and is removed, unless other objects are
+// under it, and a copy of the deleted version that a put archived meanwhile
+// goes with it. A version that another request removes before it's restored is
+// passed over for the next newest one, and the delete ends with
+// errObjectGone when another request makes a version current meanwhile, or
+// removes the directory.
+func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, versionId string) error {
+	objpath := p.ObjectPath(bucket, key)
+	versionPath := p.genObjVersionPath(bucket, key)
+
+	// made reports that the directory was removed and made again, or
+	// cleared, by this request, or carries a version that another request
+	// deleted while this one restored it: this request then has it to
+	// itself as long as no put makes it current
+	made := false
+	for attempt := 0; ; attempt++ {
+		ents, err := readVersionDir(versionPath)
+		if err != nil {
+			return fmt.Errorf("read version dir: %w", err)
+		}
+		if len(ents) == 0 {
+			err := os.Remove(objpath)
+			removed := err == nil
+			switch {
+			case isErrDirNotEmpty(err):
+				// the directory stays as the parent of the objects under it
+				err = p.clearDirObjectAttrs(bucket, key)
+				if err != nil {
+					return err
+				}
+				err = p.meta.DeleteAttribute(bucket, key, etagkey)
+				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) && !IsEntryGone(err) {
+					return fmt.Errorf("remove etag attribute: %w", err)
+				}
+			case err != nil && !errors.Is(err, fs.ErrNotExist):
+				return fmt.Errorf("remove dir object: %w", err)
+			default:
+				err = p.meta.DeleteAttributes(bucket, key)
+				if err != nil && !errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
+					return fmt.Errorf("delete object attributes: %w", err)
+				}
+				if !removed {
+					// another request removed the directory
+					p.removeParents(bucket, key)
+					return nil
+				}
+			}
+
+			// A put that replaced the deleted version archived a copy of
+			// it, and stored its own version on the directory, which is
+			// removed or cleared by now. The versions are read again: the
+			// copy goes with the deleted version, and the newest version
+			// left, archived by a later put, is restored rather than left
+			// without a current version.
+			ents, err = readVersionDir(versionPath)
+			if err != nil {
+				return fmt.Errorf("read version dir: %w", err)
+			}
+			isCopy := func(ent fs.DirEntry) bool { return ent.Name() == versionId }
+			if slices.ContainsFunc(ents, isCopy) {
+				err = p.removeDeletedVersionCopy(bucket, key, versionId)
+				if err != nil {
+					return err
+				}
+				ents = slices.DeleteFunc(ents, isCopy)
+			}
+			if len(ents) == 0 {
+				if removed {
+					p.removeParents(bucket, key)
+				}
+				return nil
+			}
+			if removed {
+				err = p.makeObjectDir(ctx, objpath)
+				if errors.Is(err, fs.ErrExist) {
+					// a put made the directory again for its own version
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("make dir object: %w", err)
+				}
+			}
+			made = true
+		}
+
+		srcInfo, err := p.latestObjVersion(versionPath, ents)
+		if IsEntryGone(err) {
+			err = errVersionGone
+		} else if err != nil {
+			return fmt.Errorf("get latest obj version: %w", err)
+		} else if srcInfo.Name() == versionId {
+			// A write that replaces the deleted version archived a copy
+			// of it, and stores its own version on the directory, which
+			// is kept across versions: the copy goes with the deleted
+			// version, and the directory is left to the write. A restore
+			// that made the version current moves it out of the
+			// versioning directory: it's deleted as the current version.
+			var gone bool
+			gone, err = removeVersionFile(filepath.Join(versionPath, versionId))
+			if err != nil {
+				return fmt.Errorf("remove obj version: %w", err)
+			}
+			if !gone {
+				_ = p.meta.DeleteAttributes(versionPath, versionId)
+				p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), versionId))
+				return nil
+			}
+			err = errVersionGone
+		} else {
+			err = p.restoreDirObjVersion(bucket, key, versionPath, srcInfo)
+		}
+		if errors.Is(err, errVersionDeleted) {
+			// the next newest version is restored in its place
+			made = true
+			err = errVersionGone
+		}
+		if !errors.Is(err, errVersionGone) {
+			return err
+		}
+
+		if attempt == maxVersionRestoreRetries {
+			return s3err.GetAPIError(s3err.ErrSlowDown)
+		}
+		if made {
+			continue
+		}
+		// The directory is restored in place, so nothing keeps two
+		// requests from restoring it. One that finds another version
+		// current goes on as for a version that isn't the current one: a
+		// put that replaced it moved it to the versioning directory.
+		isCurrent, err := p.isCurrentObjVersion(bucket, key, versionId)
+		if err != nil {
+			return err
+		}
+		if !isCurrent {
+			return errObjectGone
+		}
+	}
+}
+
+// makeObjectDir makes the directory at objpath of a directory object, with
+// its parents, owned as a put of the account of the request makes it. An
+// error matching fs.ErrExist is returned when the directory is there.
+func (p *Posix) makeObjectDir(ctx context.Context, objpath string) error {
+	acct, ok := ctx.Value("account").(auth.Account)
+	if !ok {
+		acct = auth.Account{}
+	}
+	uid, gid, doChown := p.getChownIDs(acct)
+
+	err := p.mkdirAll(filepath.Dir(objpath), uid, gid, doChown)
+	if err != nil {
+		return err
+	}
+	err = os.Mkdir(objpath, p.newDirPerm)
+	if err != nil {
+		return err
+	}
+	if doChown {
+		err = os.Chown(objpath, uid, gid)
+		if err != nil {
+			return p.chownErr(objpath, uid, gid, err)
+		}
+	}
+	return nil
+}
+
+// restoreDirObjVersion makes srcInfo, an entry of the versioning directory
+// at versionPath, the current version of the directory object at
+// bucket/key. The attributes are replaced in place, so that the directory
+// keeps its etag. They're read from one open file of the version first:
+// errVersionGone is returned, with nothing changed, when another request
+// removes the version before they're applied, and errVersionDeleted when it
+// removes the version while they're applied. errObjectGone is returned when
+// another request removes the directory.
+func (p *Posix) restoreDirObjVersion(bucket, key, versionPath string, srcInfo fs.FileInfo) error {
+	srcVersionId := srcInfo.Name()
+	srcPath := filepath.Join(versionPath, srcVersionId)
+	sf, err := os.Open(srcPath)
+	if versionPathGone(srcPath, err) {
+		return errVersionGone
+	}
+	if err != nil {
+		return fmt.Errorf("open obj version: %w", err)
+	}
+	defer sf.Close()
+
+	attrs := make(map[string][]byte, len(dirObjectAttrs))
+	for _, attr := range dirObjectAttrs {
+		data, err := p.meta.RetrieveAttribute(sf, versionPath, srcVersionId, attr)
+		if errors.Is(err, meta.ErrNoSuchKey) {
+			continue
+		}
+		if versionPathGone(srcPath, err) {
+			return errVersionGone
+		}
+		if err != nil {
+			return fmt.Errorf("load %v attribute: %w", attr, err)
+		}
+		attrs[attr] = data
+	}
+
+	// the open file outlives a removal of the version
+	if _, err := os.Lstat(srcPath); versionPathGone(srcPath, err) {
+		return errVersionGone
+	}
+	// Windows doesn't remove a file that is open
+	_ = sf.Close()
+
+	for _, attr := range dirObjectAttrs {
+		data, ok := attrs[attr]
+		if ok {
+			err = p.meta.StoreAttribute(nil, bucket, key, attr, data)
+		} else {
+			err = p.meta.DeleteAttribute(bucket, key, attr)
+			if errors.Is(err, meta.ErrNoSuchKey) {
+				err = nil
+			}
+		}
+		if IsEntryGone(err) {
+			return errObjectGone
+		}
+		if err != nil {
+			return fmt.Errorf("restore %v attribute: %w", attr, err)
+		}
+	}
+
+	// A delete of the version that removes it from the versioning
+	// directory first, after the check above, answers success, so the
+	// version isn't left current. A delete that comes later finds the
+	// version current.
+	gone, err := removeVersionFile(srcPath)
+	if err != nil {
+		return fmt.Errorf("remove obj version: %w", err)
+	}
+	if gone {
+		return errVersionDeleted
+	}
 	_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
 	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), srcVersionId))
 
 	// The restored version keeps its last modified time. Setting it needs
 	// the directory to be owned by the gateway, otherwise it's left as is.
-	_ = os.Chtimes(objpath, time.Now(), srcInfo.ModTime())
+	_ = os.Chtimes(p.ObjectPath(bucket, key), time.Now(), srcInfo.ModTime())
 
 	return nil
 }
@@ -7162,8 +8021,10 @@ func (p *Posix) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput)
 
 // notModifiedCounts returns what a 304 repeats from the 200 but GetObject and
 // HeadObject have not read when they evaluate the preconditions: the tag
-// count, and with partNumber the parts count of a multipart object.
-func (p *Posix) notModifiedCounts(f *os.File, bucket, object, versionId string, partNumber *int32) (tagCount, partsCount *int32, err error) {
+// count, and with partNumber the parts count of a multipart object. An object
+// changed outside of the gateway (stale) is served as a single part, so it
+// has no parts count.
+func (p *Posix) notModifiedCounts(f *os.File, bucket, object, versionId string, partNumber *int32, stale bool) (tagCount, partsCount *int32, err error) {
 	tags, err := p.getAttrTags(f, bucket, object, versionId)
 	if err != nil {
 		return nil, nil, err
@@ -7172,7 +8033,7 @@ func (p *Posix) notModifiedCounts(f *os.File, bucket, object, versionId string, 
 		tc := int32(len(tags))
 		tagCount = &tc
 	}
-	if partNumber == nil {
+	if partNumber == nil || stale {
 		return tagCount, nil, nil
 	}
 
@@ -7417,7 +8278,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 		}
 	}
 
-	b, err := p.meta.RetrieveAttribute(f, bucket, object, etagkey)
+	etag, stale, err := p.objectEtag(f, bucket, object, fi)
 	if IsEntryGone(err) {
 		// a directory object has no open file, so its attribute is read by
 		// path and the delete can come between the stat and this read
@@ -7425,10 +8286,6 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 	}
 	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 		return nil, fmt.Errorf("get object etag: %w", err)
-	}
-	etag := string(b)
-	if etag == "" {
-		etag = p.defaultEtag
 	}
 
 	// evaluate preconditions
@@ -7446,7 +8303,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 				return nil, err
 			}
 		}
-		tagCount, partsCount, err := p.notModifiedCounts(f, bucket, object, requestedVersionId, input.PartNumber)
+		tagCount, partsCount, err := p.notModifiedCounts(f, bucket, object, requestedVersionId, input.PartNumber, stale)
 		if err != nil {
 			return nil, err
 		}
@@ -7557,7 +8414,13 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 	// object with no Content-Range; any other partNumber is out of range.
 	// Both range read and partNumber can't be used together.
 	if input.PartNumber != nil {
-		mpMetaBytes, metaErr := p.meta.RetrieveAttribute(f, bucket, object, mpMetaKey)
+		// the multipart metadata of an object changed outside of the
+		// gateway doesn't apply to its content: it is a single part
+		var mpMetaBytes []byte
+		metaErr := meta.ErrNoSuchKey
+		if !stale {
+			mpMetaBytes, metaErr = p.meta.RetrieveAttribute(f, bucket, object, mpMetaKey)
+		}
 		if metaErr == nil {
 			mpMeta, err := backend.UnmarshalMpUploadMetadata(mpMetaBytes, false)
 			if err != nil {
@@ -7624,7 +8487,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 
 	var checksums s3response.Checksum
 	// Return checksums only when the full object is requested
-	if input.ChecksumMode == types.ChecksumModeEnabled && length-startOffset == objSize {
+	if input.ChecksumMode == types.ChecksumModeEnabled && length-startOffset == objSize && !stale {
 		checksums, err = p.retrieveChecksums(f, bucket, object)
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 			return nil, fmt.Errorf("get object checksums: %w", err)
@@ -7810,11 +8673,13 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 
 	objMeta := p.loadObjectMetaProperties(nil, bucket, object, &fi)
 
-	b, err := p.meta.RetrieveAttribute(nil, bucket, object, etagkey)
-	etag := string(b)
-	if err != nil || etag == "" {
-		etag = p.defaultEtag
+	// With detectStaleEtag the etag, the size and the checksums are taken
+	// from the same open file.
+	f, fi := p.openForEtag(objPath, fi)
+	if f != nil {
+		defer f.Close()
 	}
+	etag, stale, _ := p.objectEtag(f, bucket, object, fi)
 
 	// evaluate preconditions
 	err = backend.EvaluatePreconditions(etag, fi.ModTime(), backend.PreConditions{
@@ -7825,7 +8690,7 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 	})
 	if errors.Is(err, s3err.GetAPIError(s3err.ErrNotModified)) {
 		// the 304 carries the object's metadata from the 200
-		tagCount, partsCount, err := p.notModifiedCounts(nil, bucket, object, versionId, input.PartNumber)
+		tagCount, partsCount, err := p.notModifiedCounts(f, bucket, object, versionId, input.PartNumber, stale)
 		if err != nil {
 			return nil, err
 		}
@@ -7864,7 +8729,13 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 	// object with no Content-Range; any other partNumber is out of range.
 	// Both range read and partNumber can't be used together.
 	if input.PartNumber != nil {
-		mpMetaBytes, metaErr := p.meta.RetrieveAttribute(nil, bucket, object, mpMetaKey)
+		// the multipart metadata of an object changed outside of the
+		// gateway doesn't apply to its content: it is a single part
+		var mpMetaBytes []byte
+		metaErr := meta.ErrNoSuchKey
+		if !stale {
+			mpMetaBytes, metaErr = p.meta.RetrieveAttribute(f, bucket, object, mpMetaKey)
+		}
 		if metaErr == nil {
 			mpMeta, err := backend.UnmarshalMpUploadMetadata(mpMetaBytes, false)
 			if err != nil {
@@ -7913,8 +8784,8 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 
 	var checksums s3response.Checksum
 	// Return checksums only when the full object is requested
-	if input.ChecksumMode == types.ChecksumModeEnabled && length-startOffset == size {
-		checksums, err = p.retrieveChecksums(nil, bucket, object)
+	if input.ChecksumMode == types.ChecksumModeEnabled && length-startOffset == size && !stale {
+		checksums, err = p.retrieveChecksums(f, bucket, object)
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 			return nil, fmt.Errorf("get object checksums: %w", err)
 		}
@@ -7988,6 +8859,13 @@ func (p *Posix) GetObjectAttributes(ctx context.Context, input *s3.GetObjectAttr
 				DeleteMarker: data.DeleteMarker,
 				VersionId:    data.VersionId,
 			}, s3err.GetAPIError(s3err.ErrNoSuchKey)
+		}
+
+		// a requested version of a missing key, null included, is
+		// NoSuchVersion
+		versionId := backend.GetStringFromPtr(input.VersionId)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) && versionId != "" {
+			return s3response.GetObjectAttributesResponse{}, s3err.GetNoSuchVersionErr(*input.Key, versionId)
 		}
 
 		return s3response.GetObjectAttributesResponse{}, err
@@ -8201,11 +9079,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		return s3response.CopyObjectOutput{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
 	}
 
-	b, err := p.meta.RetrieveAttribute(f, srcBucket, srcObject, etagkey)
-	srcEtag := string(b)
-	if err != nil || srcEtag == "" {
-		srcEtag = p.defaultEtag
-	}
+	srcEtag, srcStale, _ := p.objectEtag(f, srcBucket, srcObject, fi)
 
 	err = backend.EvaluateCopySourcePreconditions(srcEtag, fi.ModTime(), backend.PreConditions{
 		IfMatch:       input.CopySourceIfMatch,
@@ -8256,7 +9130,11 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	// In a versioned bucket a self copy creates a new version like any other
 	// write, so only unversioned buckets are rewritten in place.
 	versioned := p.versioningEnabled() && vStatus != ""
-	if selfCopy && !versioned {
+	// An object changed outside of the gateway is copied through PutObject
+	// like a versioned self copy, which records its etag, checksums and size
+	// and modification time again: rewriting only its metadata in place
+	// would keep it stale.
+	if selfCopy && !versioned && !srcStale {
 		// A checksum in a new algorithm is computed from the source
 		// file opened above before the publish lock is taken, as
 		// PutObject stages its data before it, so that reading the
@@ -8746,6 +9624,10 @@ func (p *Posix) FileToObj(bucket string, fetchOwner bool) backend.GetObjFunc {
 			return s3response.Object{}, fmt.Errorf("get fileinfo: %w", err)
 		}
 
+		if e, sfi, stale := p.staleEntry(p.ObjectPath(bucket, path), bucket, path, fi); stale {
+			etag, fi = e, sfi
+			checksums = s3response.Checksum{}
+		}
 		size := fi.Size()
 		mtime := fi.ModTime()
 
@@ -9862,6 +10744,221 @@ func sameObjectData(read, fi fs.FileInfo) bool {
 		return false
 	}
 	return fi.IsDir() || (fi.Size() == read.Size() && fi.ModTime().Equal(read.ModTime()))
+}
+
+// etagStat is the value of etagStatKey for an object of the given size and
+// modification time.
+func etagStat(size int64, mtime time.Time) string {
+	return fmt.Sprintf("%d:%d", size, mtime.UnixNano())
+}
+
+// etagStatReserved is stored as the etag-stat of an object before it is
+// published, and replaced by the recorded one after. It is as long as the
+// longest recorded value, so that the space for the record is taken while a
+// failure can still fail the write before the object is replaced. It reads
+// as nothing recorded, so that the object is not seen as stale between its
+// publish and its record.
+var etagStatReserved = strings.Repeat("-", len(etagStat(math.MaxInt64, time.Unix(0, math.MinInt64))))
+
+// reserveEtagStat stores etagStatReserved as the etag-stat of the temporary
+// file f, published later as bucket/object, when detectStaleEtag is set. It
+// returns the file info of f, which recordEtagStat needs once f is
+// published, or nil when detectStaleEtag is not set.
+func (p *Posix) reserveEtagStat(f *tmpfile, bucket, object string) (fs.FileInfo, error) {
+	if !p.detectStaleEtag {
+		return nil, nil
+	}
+	fi, err := f.File().Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat tmpfile for etag-stat: %w", err)
+	}
+	err = p.meta.StoreAttribute(f.File(), bucket, object, etagStatKey, []byte(etagStatReserved))
+	if err != nil {
+		return nil, etagStatErr("reserve etag-stat", err)
+	}
+	return fi, nil
+}
+
+// recordEtagStat records the size and modification time of the object just
+// published at path as its etagStatKey attribute, in place of the value
+// reserveEtagStat stored, so that a change made to the object outside of the
+// gateway can be told apart. tmpfi is the file info reserveEtagStat returned
+// for its temporary file, nil when detectStaleEtag is not set. The values are
+// taken from the published file once it is closed and in place, so they are
+// the ones the filesystem keeps, at the resolution it has. When the file at
+// path is no longer the one that was published, because it was removed or
+// replaced meanwhile, or copied from another filesystem, nothing is
+// recorded: a write that replaced it records its own. Any other failure is
+// returned: the object is published by then, and keeps the reserved value.
+func (p *Posix) recordEtagStat(tmpfi fs.FileInfo, path, bucket, object string) error {
+	if tmpfi == nil {
+		return nil
+	}
+	f, fi, err := openRegular(path)
+	if IsEntryGone(err) || errors.Is(err, errNotRegular) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open %v for etag-stat: %w", path, err)
+	}
+	defer f.Close()
+	if !os.SameFile(tmpfi, fi) {
+		return nil
+	}
+	err = p.meta.StoreAttribute(f, bucket, object, etagStatKey,
+		[]byte(etagStat(fi.Size(), fi.ModTime())))
+	if err != nil {
+		return etagStatErr(fmt.Sprintf("store etag-stat of %v", path), err)
+	}
+	// the data sync before the publish covered only the reserved value
+	if p.fsync {
+		err = syncFile(f)
+		if err != nil {
+			return fmt.Errorf("fsync etag-stat of %v: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// etagStatErr returns err as is when it is an s3err.APIError, such as the
+// InsufficientStorage of a metadata store out of space, so that the client
+// gets it, and wraps it with msg otherwise.
+func etagStatErr(msg string, err error) error {
+	var apiErr s3err.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr
+	}
+	return fmt.Errorf("%s: %w", msg, err)
+}
+
+// openForEtag opens the object at path so that its etag, and whether it is
+// stale, is decided from the inode that is served. fi is the file info of
+// path, which may be a symlink. It returns the open file and its file info,
+// which the caller uses in place of fi. It returns nil and fi when
+// detectStaleEtag is not set, when path is not a regular file or a symlink
+// to one, or when it can't be opened: whether its etag is stale is then
+// decided by path, from fi.
+func (p *Posix) openForEtag(path string, fi fs.FileInfo) (*os.File, fs.FileInfo) {
+	if !p.detectStaleEtag || fi == nil || !(fi.Mode().IsRegular() || fi.Mode()&fs.ModeSymlink != 0) {
+		return nil, fi
+	}
+	f, ffi, err := openRegular(path)
+	if err != nil {
+		return nil, fi
+	}
+	return f, ffi
+}
+
+// openRegular opens path for reading when it is a regular file, and returns
+// it with its file info. The open doesn't block, so that a FIFO or a device
+// put at path outside of the gateway, or in place of the file it was
+// checked to be, is rejected instead of hanging the request.
+func openRegular(path string) (*os.File, fs.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%v: %w", path, errNotRegular)
+	}
+	return f, fi, nil
+}
+
+// errNotRegular is the error of openRegular for a path that is not a regular
+// file.
+var errNotRegular = errors.New("not a regular file")
+
+// objectEtag returns the etag served for the object bucket/object, its stored
+// etag or defaultEtag when it has none. With detectStaleEtag, when f is the
+// open object, or nil when it can't be opened, and fi its file info, an
+// object whose size or modification time no longer match the ones recorded
+// when the gateway wrote it was changed outside of the gateway: its etag is
+// then made from its size and modification time and stale is true, and its
+// stored checksums and multipart metadata don't apply to its content. err is
+// the error of reading the stored etag.
+func (p *Posix) objectEtag(f *os.File, bucket, object string, fi fs.FileInfo) (etag string, stale bool, err error) {
+	b, err := p.meta.RetrieveAttribute(f, bucket, object, etagkey)
+	etag = string(b)
+	if err != nil || etag == "" {
+		etag = p.defaultEtag
+	}
+	if err == nil && p.etagStale(f, bucket, object, fi) {
+		return staleEtag(fi), true, nil
+	}
+	return etag, false, err
+}
+
+// etagStale reports whether the object open in f, with the file info fi taken
+// from f, no longer has the size and modification time recorded with its
+// etag. When f is nil, the record is read by path and compared with fi.
+// Objects without a recorded size and modification time, such as those
+// written before detectStaleEtag was set, and directories are never stale.
+func (p *Posix) etagStale(f *os.File, bucket, object string, fi fs.FileInfo) bool {
+	if !p.detectStaleEtag || fi == nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	// without an open file, as for one under a lease (an NFS write
+	// delegation or an SMB oplock) that can't be opened without waiting
+	// for it, the record is read by path
+	b, err := p.meta.RetrieveAttribute(f, bucket, object, etagStatKey)
+	return err == nil && string(b) != etagStatReserved &&
+		string(b) != etagStat(fi.Size(), fi.ModTime())
+}
+
+// staleEntry reports whether the listing entry bucket/object, a file at path
+// with the file info fi, was changed outside of the gateway, deciding it from
+// the file the entry resolves to, as GetObject and HeadObject do. When it
+// was, it returns the etag to list it with and that file's info, whose size
+// and modification time the entry lists, and its stored checksums don't
+// apply.
+//
+// The size and modification time recorded for the entry are first read by
+// path and compared with fi, so that an unchanged file is not opened. A
+// mismatch, or a symlink, is confirmed on the file opened, from its own
+// attributes and fstat, so that no entry is reported stale from two
+// different files. The exception is a file that can't be opened, such as
+// one under a lease: it is decided by path, from fi. An entry reported fresh
+// from two different files would need the new one to have the recorded size
+// and modification time to the nanosecond.
+func (p *Posix) staleEntry(path, bucket, object string, fi fs.FileInfo) (string, fs.FileInfo, bool) {
+	if !p.detectStaleEtag {
+		return "", fi, false
+	}
+	b, err := p.meta.RetrieveAttribute(nil, bucket, object, etagStatKey)
+	if err != nil || string(b) == etagStatReserved {
+		// nothing recorded: never stale
+		return "", fi, false
+	}
+	if fi.Mode().IsRegular() && string(b) == etagStat(fi.Size(), fi.ModTime()) {
+		return "", fi, false
+	}
+	f, ffi := p.openForEtag(path, fi)
+	if f == nil {
+		// the mismatch seen by path can't be confirmed: keep it
+		if p.etagStale(nil, bucket, object, fi) {
+			return staleEtag(fi), fi, true
+		}
+		return "", fi, false
+	}
+	defer f.Close()
+	if !p.etagStale(f, bucket, object, ffi) {
+		return "", fi, false
+	}
+	return staleEtag(ffi), ffi, true
+}
+
+// staleEtag is the etag of an object changed outside of the gateway, made
+// from its modification time and size. The "s" before the size keeps clients
+// from reading the part after the "-" as the part count of a multipart
+// upload, while the "-" keeps them from taking it for the MD5 of the content.
+func staleEtag(fi fs.FileInfo) string {
+	return fmt.Sprintf("\"%x-s%x\"", fi.ModTime().UnixNano(), fi.Size())
 }
 
 func getString(str *string) string {

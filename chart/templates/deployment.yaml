@@ -19,12 +19,22 @@
 {{- $internalIAM := and .Values.iam.enabled (eq .Values.iam.type "internal") -}}
 {{- $iamDir := clean (.Values.iam.dir | default "/mnt/iam") -}}
 {{- $iamPersistence := .Values.iam.persistence | default dict -}}
+{{- $iamEncryption := .Values.iam.encryption | default dict -}}
+{{- $iamEncryptionSecret := $iamEncryption.existingSecret | default "" -}}
+{{- $iamEncryptionVolume := $iamEncryption.volumeName | default "" -}}
+{{- $iamEncryptionKeys := or $iamEncryptionSecret $iamEncryptionVolume -}}
 {{- $sidecarDir := .Values.gateway.backend.sidecarDir -}}
 {{- $versioningDir := .Values.gateway.backend.versioningDir -}}
 {{- /* toString: --set reads an all-digit container name as a number */}}
 {{- $metaContainer := .Values.gateway.backend.metaContainer | default "" | toString -}}
 {{- $adminPathPrefix := .Values.admin.pathPrefix | default "" -}}
 {{- $webuiS3Prefix := .Values.webui.s3Prefix | default "" -}}
+{{- /* toJson: a number of 1000000 or more from a values file prints as 1.048576e+06 otherwise */}}
+{{- $tlsBodyBufferSize := .Values.tls.bodyBufferSize | default 0 | toJson | trimAll "\"" -}}
+{{- /* The gateway refuses to start on anything but an integer, which would leave the pod crash looping */}}
+{{- if not (regexMatch "^-?[0-9]+$" $tlsBodyBufferSize) }}
+  {{- fail "tls.bodyBufferSize must be a whole number of bytes (e.g. 1048576 for 1 MiB), not a quantity such as 1Mi" }}
+{{- end }}
 {{- if and .Values.gateway.clientIPHeader (not .Values.gateway.trustedProxies) }}
   {{- fail "gateway.trustedProxies is required when gateway.clientIPHeader is set" }}
 {{- end }}
@@ -102,6 +112,13 @@
 {{- end }}
 {{- if and $internalIAM $iamPersistence.enabled (not (dig "create" true $iamPersistence)) (not $iamPersistence.claimName) }}
   {{- fail "iam.persistence.claimName is required when iam.persistence.create is false" }}
+{{- end }}
+{{- /* The gateway refuses these at startup too, which would leave the pod crash looping */}}
+{{- if and (or $iamEncryptionKeys $iamEncryption.migrate) (not $internalIAM) }}
+  {{- fail "iam.encryption is only supported with iam.enabled=true and iam.type=internal; other IAM types do not store their accounts in a file the gateway encrypts" }}
+{{- end }}
+{{- if and $iamEncryption.migrate (not $iamEncryptionKeys) }}
+  {{- fail "iam.encryption.migrate requires iam.encryption.existingSecret or iam.encryption.volumeName" }}
 {{- end }}
 {{- if and .Values.iam.enabled (eq .Values.iam.type "azure") (not $iamAzureContainer) }}
   {{- fail "iam.type=azure requires iam.azure.container" }}
@@ -383,6 +400,14 @@ spec:
             {{- if eq .Values.iam.type "internal" }}
             - name: VGW_IAM_DIR
               value: {{ $iamDir | quote }}
+            {{- if $iamEncryptionKeys }}
+            - name: VGW_IAM_ENCRYPTION_KEYS
+              value: /iam-encryption-keys/iam-encryption.keys
+            {{- end }}
+            {{- if $iamEncryption.migrate }}
+            - name: VGW_IAM_ENCRYPTION_MIGRATE
+              value: "true"
+            {{- end }}
             {{- else if eq .Values.iam.type "azure" }}
             - name: VGW_IAM_AZURE_CONTAINER
               value: {{ $iamAzureContainer | quote }}
@@ -468,6 +493,18 @@ spec:
               value: /certs/tls.crt
             - name: VGW_KEY
               value: /certs/tls.key
+            {{- if gt (int64 $tlsBodyBufferSize) 0 }}
+            - name: VGW_TLS_BODY_BUFFER_SIZE
+              value: {{ $tlsBodyBufferSize | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.tls.minVersion }}
+            - name: VGW_TLS_MIN_VERSION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.tls.groups }}
+            - name: VGW_TLS_GROUPS
+              value: {{ join "," . | quote }}
             {{- end }}
             # Extra user-provided environment variables
             {{- with .Values.extraEnv }}
@@ -538,6 +575,11 @@ spec:
               subPath: iam
               readOnly: false
             {{- end }}
+            {{- if and $internalIAM $iamEncryptionKeys }}
+            - name: {{ $iamEncryptionVolume | default "iam-encryption-keys" }}
+              mountPath: /iam-encryption-keys
+              readOnly: true
+            {{- end }}
             {{- if and .Values.iam.enabled (eq .Values.iam.type "standalone") $iamClientCerts }}
             - name: {{ $iamClientCertVolume | default "iam-client-certs" }}
               mountPath: /iam-client-certs
@@ -572,6 +614,12 @@ spec:
         - name: iam
           persistentVolumeClaim:
             claimName: {{ include "versitygw.iamPvcName" . }}
+        {{- end }}
+        {{- if and $internalIAM $iamEncryptionSecret (not $iamEncryptionVolume) }}
+        - name: iam-encryption-keys
+          secret:
+            secretName: {{ $iamEncryptionSecret }}
+            defaultMode: 0440
         {{- end }}
         {{- if and .Values.tls.enabled (not $tlsCertVolume) }}
         - name: certificates

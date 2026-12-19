@@ -404,6 +404,11 @@ func HeadObject_conditional_reads(s *S3Conf) error {
 		preEpoch := time.Unix(-1, 0)
 		etag := obj.res.ETag
 		etagTrimmed := strings.Trim(*etag, `"`)
+		listLast := `"invalid_etag", ` + *etag
+		listFirst := *etag + `,"invalid_etag"`
+		listNoMatch := `"invalid_etag", "other_etag"`
+		listStar := `"invalid_etag", *`
+		weak := `W/"` + etagTrimmed + `"`
 
 		// the object hasn't been modified since its Last-Modified date
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -568,6 +573,23 @@ func HeadObject_conditional_reads(s *S3Conf) error {
 			{nil, getPtr("*"), nil, &after, errMod},
 			{nil, getPtr("*"), nil, &before, errCond},
 			{getPtr("invalid_etag"), getPtr("*"), nil, nil, errCond},
+
+			// lists of ETags and weak validators
+			{&listLast, nil, nil, nil, nil},
+			{&listFirst, nil, nil, nil, nil},
+			{&listNoMatch, nil, nil, nil, errCond},
+			{&listStar, nil, nil, nil, nil},
+			{&weak, nil, nil, nil, nil},
+			{nil, &listLast, nil, nil, errMod},
+			{nil, &listFirst, nil, nil, errMod},
+			{nil, &listNoMatch, nil, nil, nil},
+			{nil, &listStar, nil, nil, errMod},
+			{nil, &weak, nil, nil, errMod},
+			{&listLast, getPtr("invalid_etag"), nil, nil, nil},
+			{getPtr("invalid_etag"), &listLast, nil, nil, errCond},
+			{etag, &listLast, nil, nil, errMod},
+			{&listLast, etag, nil, nil, errMod},
+			{&listNoMatch, etag, nil, nil, errCond},
 
 			// if-modified-since and if-unmodified-since equal to Last-Modified
 			{nil, nil, &lastModified, nil, errMod},

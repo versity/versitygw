@@ -1144,6 +1144,115 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 			},
 		},
 		{
+			name: "range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket/object",
+					"Range":             "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, "bytes=0-3"),
+			},
+		},
+		{
+			name: "copy source range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, "bytes=0-3"),
+			},
+		},
+		{
+			name: "empty range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket/object",
+					"Range":             "",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, ""),
+			},
+		},
+		{
+			name: "empty copy source range header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, ""),
+			},
+		},
+		{
+			name: "range and copy source range headers",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"Range":                   "bytes=0-3",
+					"X-Amz-Copy-Source-Range": "bytes=4-7",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectCopySourceRangeHeader, "bytes=4-7"),
+			},
+		},
+		{
+			name: "range header with an invalid copy source",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Copy-Source": "bucket",
+					"Range":             "bytes=0-3",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopyObjectRangeHeader, "bytes=0-3"),
+			},
+		},
+		{
 			name: "invalid checksum algorithm",
 			input: testInput{
 				locals: defaultLocals,

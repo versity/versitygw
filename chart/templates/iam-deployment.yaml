@@ -168,6 +168,14 @@ spec:
             - name: VGW_KEY
               value: /certs/tls.key
             {{- end }}
+            {{- with .Values.iamServer.tls.minVersion }}
+            - name: VGW_TLS_MIN_VERSION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.iamServer.tls.groups }}
+            - name: VGW_TLS_GROUPS
+              value: {{ join "," . | quote }}
+            {{- end }}
             # Storage backend
             {{- if eq .Values.iamServer.storage.type "internal" }}
             - name: VGW_IAM_DIR

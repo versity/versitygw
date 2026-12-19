@@ -82,7 +82,7 @@ bucket_cleanup() {
 # return 0 for success, 1 for error
 bucket_cleanup_if_bucket_exists() {
   log 6 "bucket_cleanup_if_bucket_exists"
-  if ! check_param_count_gt "bucket name, bucket known to exist (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket name, bucket known to exist (optional)" 1 $#; then
     return 1
   fi
 
@@ -104,7 +104,7 @@ bucket_cleanup_if_bucket_exists() {
 
 bucket_cleanup_if_bucket_exists_v2() {
   log 6 "bucket_cleanup_if_bucket_exists_v2"
-  if ! check_param_count_gt "bucket name or prefix" 1 $#; then
+  if ! check_param_count_ge "bucket name or prefix" 1 $#; then
     return 1
   fi
   if [[ "$RECREATE_BUCKETS" == "false" ]]; then

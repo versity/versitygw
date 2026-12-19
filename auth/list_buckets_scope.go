@@ -212,7 +212,7 @@ func (p Principals) namesCaller(acc Account) bool {
 // withoutPublicGrants returns acl without its grants to the AllUsers group.
 func withoutPublicGrants(acl ACL) ACL {
 	acl.Grantees = slices.DeleteFunc(slices.Clone(acl.Grantees), func(grt Grantee) bool {
-		return grt.Type == types.TypeGroup && grt.Access == "all-users"
+		return grt.Type == types.TypeGroup && grt.Access == allUsersGroup
 	})
 	return acl
 }

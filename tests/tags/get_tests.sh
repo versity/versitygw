@@ -43,7 +43,7 @@ EOF
 }
 
 list_tests_by_tags() {
-  if ! check_param_count_gt "tag matching mode, comma-separated tags (optional)" 1 $#; then
+  if ! check_param_count_ge "tag matching mode, comma-separated tags (optional)" 1 $#; then
     return 1
   fi
   mapfile -t files < <(git ls-files 'tests/**/*.sh' 'tests/**/*.bats' 'tests/*.sh' 'tests/*.bats')
@@ -97,7 +97,7 @@ PY
 }
 
 list_and_run_tests() {
-  if ! check_param_count_gt "matching mode, list flag, count flag, run flag, tags" 4 $#; then
+  if ! check_param_count_ge "matching mode, list flag, count flag, run flag, tags" 4 $#; then
     return 1
   fi
   if [ "$2" -eq 0 ] && [ "$3" -eq 0 ] && [ "$4" -eq 0 ]; then

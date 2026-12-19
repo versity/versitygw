@@ -15,13 +15,20 @@
 package embedgw
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -215,6 +222,35 @@ func TestAppendPathPrefix(t *testing.T) {
 	}
 	if got := appendPathPrefix(urls, ""); !slices.Equal(got, urls) {
 		t.Fatalf("appendPathPrefix without prefix = %v, want %v", got, urls)
+	}
+}
+
+func TestTLSBodyBufferSizeWarning(t *testing.T) {
+	tests := []struct {
+		size int
+		want string
+	}{
+		{size: -1},
+		{size: 0},
+		{size: 1, want: "is below 4096 bytes"},
+		{size: 4095, want: "is below 4096 bytes"},
+		{size: 4096},
+		{size: 1024 * 1024},
+		{size: 64 * 1024 * 1024},
+		{size: 64*1024*1024 + 1, want: "is above 67108864 bytes"},
+	}
+
+	for _, tt := range tests {
+		got := tlsBodyBufferSizeWarning(tt.size)
+		if tt.want == "" {
+			if got != "" {
+				t.Errorf("size %d: unexpected warning %q", tt.size, got)
+			}
+			continue
+		}
+		if !strings.Contains(got, tt.want) {
+			t.Errorf("size %d: warning = %q, want substring %q", tt.size, got, tt.want)
+		}
 	}
 }
 
@@ -456,5 +492,197 @@ func TestRunVersityGWBannerUsesEffectiveBandwidthOptions(t *testing.T) {
 	if cfg.EgressBandwidthLimit != 1<<20 || cfg.EgressBandwidthBurst != 0 {
 		t.Fatalf("RunVersityGW() changed caller bandwidth config: rate=%d burst=%d",
 			cfg.EgressBandwidthLimit, cfg.EgressBandwidthBurst)
+	}
+}
+
+func TestRunVersityGWTLSPolicy(t *testing.T) {
+	addrs := policyTestAddrs(t, 4)
+	certFile, keyFile, ca := policyTestCertificate(t)
+	cfg := Config{
+		RootUserAccess:      "root",
+		RootUserSecret:      "secret",
+		MaxConnections:      16,
+		MaxRequests:         16,
+		AdminMaxConnections: 16,
+		AdminMaxRequests:    16,
+		MultipartMaxParts:   1,
+		Quiet:               true,
+		Ports:               addrs[0:1],
+		AdminPorts:          addrs[1:2],
+		WebuiPorts:          addrs[2:3],
+		WebsitePorts:        addrs[3:4],
+		CertFile:            certFile,
+		KeyFile:             keyFile,
+		AdminCertFile:       certFile,
+		AdminKeyFile:        keyFile,
+		TLSMinVersion:       "1.3",
+		TLSGroups:           []string{"secp384r1"},
+	}
+	startPolicyTestServer(t, func(ctx context.Context) error {
+		return RunVersityGW(ctx, backend.BackendUnsupported{}, &cfg)
+	})
+
+	for i, service := range []string{"S3", "admin", "WebUI", "website"} {
+		t.Run(service, func(t *testing.T) {
+			checkListenerTLSPolicy(t, addrs[i], ca, nil)
+		})
+	}
+}
+
+func TestRunVersityGWWarnsAboutPlaintextListenerWithTLSPolicy(t *testing.T) {
+	addrs := policyTestAddrs(t, 4)
+	certFile, keyFile, _ := policyTestCertificate(t)
+	cfg := Config{
+		RootUserAccess:      "root",
+		RootUserSecret:      "secret",
+		MaxConnections:      16,
+		MaxRequests:         16,
+		AdminMaxConnections: 16,
+		AdminMaxRequests:    16,
+		MultipartMaxParts:   1,
+		Quiet:               true,
+		Ports:               addrs[0:1],
+		AdminPorts:          addrs[1:2],
+		WebuiPorts:          addrs[2:3],
+		WebuiNoTLS:          true,
+		WebsitePorts:        addrs[3:4],
+		WebsiteNoTLS:        true,
+		CORSAllowOrigin:     "*",
+		CertFile:            certFile,
+		KeyFile:             keyFile,
+		TLSMinVersion:       "1.3",
+	}
+	var output bytes.Buffer
+	originalLog := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(originalLog) })
+	startPolicyTestServer(t, func(ctx context.Context) error {
+		return RunVersityGW(ctx, backend.BackendUnsupported{}, &cfg)
+	})
+
+	if _, err := policyTestGet("http://"+addrs[1], nil); err != nil {
+		t.Fatalf("admin listener should still serve HTTP: %v", err)
+	}
+	// The WebUI and website opted out of TLS, so the policy not applying to
+	// them is expected and must not be warned about.
+	for _, addr := range addrs[2:] {
+		if _, err := policyTestGet("http://"+addr, nil); err != nil {
+			t.Fatalf("listener %s should serve HTTP: %v", addr, err)
+		}
+	}
+	log.SetOutput(originalLog)
+	for _, want := range []string{"TLS policy", "admin", addrs[1], "plaintext HTTP"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("log missing %q:\n%s", want, &output)
+		}
+	}
+	for _, addr := range []string{addrs[0], addrs[2], addrs[3]} {
+		if strings.Contains(output.String(), addr) {
+			t.Errorf("unexpected warning about %s:\n%s", addr, &output)
+		}
+	}
+}
+
+func policyTestAddrs(t *testing.T, count int) []string {
+	t.Helper()
+	var addrs []string
+	for range count {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		addrs = append(addrs, ln.Addr().String())
+	}
+	return addrs
+}
+
+func policyTestCertificate(t *testing.T) (string, string, iamTestCA) {
+	t.Helper()
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key")
+	ca := newIAMTestCA(t, "tls-policy-test-ca")
+	ca.writeCertFiles(t, "localhost", certFile, keyFile)
+	return certFile, keyFile, ca
+}
+
+func startPolicyTestServer(t *testing.T, run func(context.Context) error) {
+	t.Helper()
+	ctx := t.Context()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx) }()
+	t.Cleanup(func() {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("server exited with error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("server did not stop after cancellation")
+		}
+	})
+}
+
+func checkListenerTLSPolicy(t *testing.T, addr string, ca iamTestCA, clientCert *tls.Certificate) {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	client := &tls.Config{
+		ServerName:       "localhost",
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP384},
+	}
+	if clientCert != nil {
+		client.Certificates = []tls.Certificate{*clientCert}
+	}
+	url := "https://" + addr
+	state, err := policyTestGet(url, client)
+	if err != nil {
+		t.Fatalf("TLS 1.3 with the allowed group failed: %v", err)
+	}
+	if state.Version != tls.VersionTLS13 || state.CurveID != tls.CurveP384 {
+		t.Fatalf("negotiated %s with %s, want TLS 1.3 with P-384", tls.VersionName(state.Version), state.CurveID)
+	}
+
+	oldTLS := client.Clone()
+	oldTLS.MinVersion, oldTLS.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+	wrongGroup := client.Clone()
+	wrongGroup.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	for _, tt := range []struct {
+		name   string
+		config *tls.Config
+	}{
+		{"TLS 1.2 with allowed group", oldTLS},
+		{"TLS 1.3 with disallowed group", wrongGroup},
+	} {
+		_, err := policyTestGet(url, tt.config)
+		var remote *net.OpError
+		if !errors.As(err, &remote) || remote.Op != "remote error" {
+			t.Errorf("%s: expected remote TLS rejection, got %v", tt.name, err)
+		}
+	}
+}
+
+func policyTestGet(url string, cfg *tls.Config) (*tls.ConnectionState, error) {
+	tr := &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := client.Get(url)
+		if err == nil {
+			resp.Body.Close()
+			return resp.TLS, nil
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

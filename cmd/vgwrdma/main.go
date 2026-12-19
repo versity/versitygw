@@ -22,6 +22,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
@@ -51,6 +52,7 @@ var (
 	region                                 string
 	allowAnyRegion                         bool
 	maxConnections, maxRequests            int
+	tlsBodyBufferSize                      int
 	adminMaxConnections, adminMaxRequests  int
 	corsAllowOrigin                        string
 	admCertFile, admKeyFile                string
@@ -72,6 +74,8 @@ var (
 	quiet                                  bool
 	readonly                               bool
 	iamDir                                 string
+	iamEncryptionKeys                      string
+	iamEncryptionMigrate                   bool
 	ldapURL, ldapBindDN, ldapPassword      string
 	ldapQueryBase, ldapObjClasses          string
 	ldapAccessAtr, ldapSecAtr, ldapRoleAtr string
@@ -118,6 +122,8 @@ var (
 	listBucketsScope                       string
 	mpMaxParts                             int
 	socketPerm                             string
+	tlsMinVersion                          string
+	tlsGroups                              []string
 	rdmaIP                                 string
 	rcGidHint                              string
 	rcDevice                               string
@@ -170,6 +176,24 @@ func (s *shutdownOnceService) Shutdown() error {
 		s.err = s.IAMService.Shutdown()
 	})
 	return s.err
+}
+
+// EncryptsAccounts implements auth.EncryptionKeyReloader for the wrapped
+// service, which the gateway checks when IAM encryption is configured.
+func (s *shutdownOnceService) EncryptsAccounts() bool {
+	enc, ok := s.IAMService.(auth.EncryptionKeyReloader)
+	return ok && enc.EncryptsAccounts()
+}
+
+// ReloadEncryptionKeys implements auth.EncryptionKeyReloader for the wrapped
+// service, which this wrapper would otherwise hide from the gateway's SIGHUP
+// handling.
+func (s *shutdownOnceService) ReloadEncryptionKeys() (string, error) {
+	reloader, ok := s.IAMService.(auth.EncryptionKeyReloader)
+	if !ok {
+		return "", nil
+	}
+	return reloader.ReloadEncryptionKeys()
 }
 
 type shutdownOnceStandaloneService struct {
@@ -242,6 +266,7 @@ documentation can be found in the GitHub wiki.`,
 			webuiAdminGateways = ctx.StringSlice("webui-admin-gateways")
 			webuiPathPrefix = ctx.String("webui-path-prefix")
 			websitePorts = ctx.StringSlice("website")
+			tlsGroups = ctx.StringSlice("tls-groups")
 
 			// Resolve relative UNIX socket paths to absolute before any backend
 			// (e.g. posix) can change the working directory via os.Chdir.
@@ -423,6 +448,13 @@ func initFlags() []cli.Flag {
 			Destination: &maxRequests,
 			Aliases:     []string{"mr"},
 		},
+		&cli.IntFlag{
+			Name:        "tls-body-buffer-size",
+			Usage:       "size in bytes of the buffer an object download over TLS is copied through, which is the size of each backend read and TLS write; each download in progress over TLS holds one; plain HTTP does not use it (<=0 uses the default 1MiB)",
+			EnvVars:     []string{"VGW_TLS_BODY_BUFFER_SIZE"},
+			Value:       utils.DefaultTLSBodyBufferSize,
+			Destination: &tlsBodyBufferSize,
+		},
 		&cli.StringFlag{
 			Name:        "cors-allow-origin",
 			Usage:       "default CORS Access-Control-Allow-Origin value (applied when no bucket CORS configuration exists, and for admin APIs)",
@@ -440,6 +472,18 @@ func initFlags() []cli.Flag {
 			Usage:       "TLS key file",
 			EnvVars:     []string{"VGW_KEY"},
 			Destination: &keyFile,
+		},
+		&cli.StringFlag{
+			Name:        "tls-min-version",
+			Usage:       "minimum TLS protocol version accepted by every HTTPS listener (S3, admin, WebUI, website): 1.2 or 1.3 (default 1.2)",
+			EnvVars:     []string{"VGW_TLS_MIN_VERSION"},
+			Destination: &tlsMinVersion,
+		},
+		&cli.StringSliceFlag{
+			Name: "tls-groups",
+			Usage: "restrict the TLS key exchange groups every HTTPS listener accepts; clients offering none of them are refused (comma-separated or repeated; order is ignored). Supported: " +
+				strings.Join(netutil.TLSGroupNames(), ", ") + "; ML-KEM groups require TLS 1.3. Unset uses Go's defaults (normally all listed groups except MLKEM1024)",
+			EnvVars: []string{"VGW_TLS_GROUPS"},
 		},
 		&cli.StringSliceFlag{
 			Name:    "admin-port",
@@ -624,6 +668,18 @@ func initFlags() []cli.Flag {
 			Usage:       "if defined, run internal iam service within this directory",
 			EnvVars:     []string{"VGW_IAM_DIR"},
 			Destination: &iamDir,
+		},
+		&cli.StringFlag{
+			Name:        "iam-encryption-keys",
+			Usage:       "encrypt the internal iam accounts file (users.json in --iam-dir, and its backup) with the keys in this file: one key per line, 32 random bytes in base64 ('openssl rand -base64 32'), '#' starts a comment line. The first key encrypts and every key decrypts, so a key is replaced by putting the new one first with the old one below it, reloading with SIGHUP or restarting, which encrypts the files with the new key, and then removing the old one. Keep the file on other storage than --iam-dir, and keep a copy: the accounts cannot be read without it. Only supported with --iam-dir; the gateway refuses to start with it and any other iam service. An accounts file that is not encrypted yet is refused as well, see --iam-encryption-migrate",
+			EnvVars:     []string{"VGW_IAM_ENCRYPTION_KEYS"},
+			Destination: &iamEncryptionKeys,
+		},
+		&cli.BoolFlag{
+			Name:        "iam-encryption-migrate",
+			Usage:       "encrypt an internal iam accounts file that is not encrypted yet when the gateway starts, with the first --iam-encryption-keys key, instead of refusing to start. Use it for the one start that turns encryption on for an --iam-dir that already holds accounts, and remove it afterwards: while it is set, whoever can write --iam-dir can have an accounts file of their own read at the next start (requires --iam-encryption-keys)",
+			EnvVars:     []string{"VGW_IAM_ENCRYPTION_MIGRATE"},
+			Destination: &iamEncryptionMigrate,
 		},
 		&cli.StringFlag{
 			Name:        "iam-ldap-url",
@@ -1217,6 +1273,7 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		AdminPorts:                  admPorts,
 		MaxConnections:              maxConnections,
 		MaxRequests:                 maxRequests,
+		TLSBodyBufferSize:           tlsBodyBufferSize,
 		AdminMaxConnections:         adminMaxConnections,
 		AdminMaxRequests:            adminMaxRequests,
 		MultipartMaxParts:           mpMaxParts,
@@ -1237,7 +1294,11 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		VirtualDomain:               virtualDomain,
 		HealthPath:                  healthPath,
 		SocketPerm:                  socketPerm,
+		TLSMinVersion:               tlsMinVersion,
+		TLSGroups:                   tlsGroups,
 		IAMDir:                      iamDir,
+		IAMEncryptionKeyFile:        iamEncryptionKeys,
+		IAMEncryptionMigrate:        iamEncryptionMigrate,
 		LDAPServerURL:               ldapURL,
 		LDAPBindDN:                  ldapBindDN,
 		LDAPPassword:                ldapPassword,

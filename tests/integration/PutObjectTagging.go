@@ -185,6 +185,9 @@ func PutObjectTagging_invalid_tags(s *S3Conf) error {
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("comma,separated")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("semicolon;test")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			{[]types.Tag{{Key: getPtr("valid"), Value: getPtr("(parentheses)")}}, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
+			// reserved prefix tests
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("value")}}, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
+			{[]types.Tag{{Key: getPtr("aws:x"), Value: getPtr("v!")}}, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
 		} {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
@@ -202,6 +205,20 @@ func PutObjectTagging_invalid_tags(s *S3Conf) error {
 			if err := checkApiErr(err, test.err); err != nil {
 				return fmt.Errorf("test %v failed: %w", i+1, err)
 			}
+		}
+
+		// the object tag prefix check is case sensitive
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+			Bucket: &bucket,
+			Key:    &obj,
+			Tagging: &types.Tagging{
+				TagSet: []types.Tag{{Key: getPtr("AWS:x"), Value: getPtr("value")}},
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
 		}
 
 		return nil
@@ -230,6 +247,7 @@ func PutObjectTagging_invalid_tag_error_fields(s *S3Conf) error {
 			// an empty key is reported in an empty TagKey element
 			{"<Tag><Key></Key><Value>value</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "", "")},
 			{"<Tag><Key>key</Key><Value>a</Value></Tag><Tag><Key>key</Key><Value>b</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrDuplicateTagKey, "key", "")},
+			{"<Tag><Key>aws:x</Key><Value>value</Value></Tag>", s3err.GetInvalidTagErr(s3err.ErrObjectTagKeyAWSPrefix, "aws:x", "")},
 			// the tags are validated before the tag count
 			{overLimit.String(), s3err.GetInvalidTagErr(s3err.ErrInvalidTagKey, "", "")},
 			// a missing Key or Value element fails ahead of any tag check

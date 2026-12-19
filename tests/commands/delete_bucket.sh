@@ -52,7 +52,7 @@ delete_bucket() {
 }
 
 delete_bucket_rest() {
-  if ! check_param_count_gt "bucket, env vars (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket, env vars (optional)" 1 $#; then
     return 1
   fi
   env_vars="BUCKET_NAME=$1 $2"
@@ -64,7 +64,7 @@ delete_bucket_rest() {
 }
 
 delete_bucket_rest_expect_error() {
-  if ! check_param_count_gt "bucket, env vars, response code, error code, message" 5 $#; then
+  if ! check_param_count_ge "bucket, env vars, response code, error code, message" 5 $#; then
     return 1
   fi
   env_vars="BUCKET_NAME=$1 $2"

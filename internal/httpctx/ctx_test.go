@@ -42,6 +42,9 @@ func TestCtxPathOverride(t *testing.T) {
 		{"escape of a dot", "/bucket/%2e%2e/key", "object", "bucket"},
 		{"stray percent", "/bucket/100%", "object", "bucket"},
 		{"dot bucket", "/./key", "object", "."},
+		{"dot dot bucket", "/../key", "object", ".."},
+		{"percent bucket", "/a%b/key", "object", "a%b"},
+		{"percent bucket alone", "/a%b", "bucket", "a%b"},
 		{"utf-8 key", "/bucket/ключ/../ü", "object", "bucket"},
 	}
 

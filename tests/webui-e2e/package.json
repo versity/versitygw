@@ -16,10 +16,10 @@
     "idp:logs": "docker compose -f docker/compose.yml logs"
   },
   "devDependencies": {
-    "@aws-sdk/client-iam": "3.1185.0",
-    "@aws-sdk/client-s3": "3.1185.0",
-    "@playwright/test": "1.65.2",
-    "@types/node": "26.6.11",
+    "@aws-sdk/client-iam": "3.1189.0",
+    "@aws-sdk/client-s3": "3.1189.0",
+    "@playwright/test": "1.66.0",
+    "@types/node": "26.6.12",
     "typescript": "7.0.2"
   }
 }

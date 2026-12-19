@@ -23,6 +23,7 @@ source ./tests/test_common_acl.sh
 source ./tests/commands/delete_bucket_policy.sh
 source ./tests/commands/get_bucket_policy.sh
 source ./tests/commands/put_bucket_policy.sh
+source ./tests/drivers/get_bucket_acl/get_bucket_acl_s3cmd.sh
 source ./tests/drivers/get_bucket_location/get_bucket_location.sh
 source ./tests/drivers/list_buckets/list_buckets.sh
 source ./tests/drivers/list_objects/list_objects.sh
@@ -105,7 +106,6 @@ export RUN_USERS=true
 
 # tags: s3cmd, PutBucketAcl
 @test "test_put_bucket_acl" {
-  skip "https://github.com/versity/versitygw/issues/963"
   test_put_bucket_acl_s3cmd
 }
 

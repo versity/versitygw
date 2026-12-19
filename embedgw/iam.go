@@ -82,6 +82,12 @@ type IAMConfig struct {
 	// abstract namespace sockets.
 	SocketPerm string
 
+	// TLSMinVersion and TLSGroups set the TLS policy of every HTTPS listener
+	// this process runs (IAM API, private endpoints, WebUI), as
+	// Config.TLSMinVersion and Config.TLSGroups do for the gateway.
+	TLSMinVersion string
+	TLSGroups     []string
+
 	// ClientIPHeader records the client address from this proxy header in the
 	// IAM API and WebUI request logs. Accepted values are "X-Forwarded-For"
 	// and "X-Real-Ip". Empty (the default) keeps the socket peer address. The
@@ -305,7 +311,7 @@ type privateAPIServer struct {
 // newPrivateAPI builds the standalone IAM service's private endpoint set
 // and the TLS options ServeMultiPort will enforce (mTLS, or nothing at all
 // for a unix-socket-only deployment — see netutil.RequireSecureTransport).
-func newPrivateAPI(store storage.Storer, sessionKeys *iamapi.SessionTokenKeys, cfg *IAMConfig) (*privateAPIServer, error) {
+func newPrivateAPI(store storage.Storer, sessionKeys *iamapi.SessionTokenKeys, cfg *IAMConfig, tlsPolicy netutil.TLSPolicy) (*privateAPIServer, error) {
 	allSet := cfg.PrivateCertFile != "" && cfg.PrivateKeyFile != "" && cfg.PrivateClientCAFile != ""
 	noneSet := cfg.PrivateCertFile == "" && cfg.PrivateKeyFile == "" && cfg.PrivateClientCAFile == ""
 	if !allSet && !noneSet {
@@ -328,6 +334,7 @@ func newPrivateAPI(store storage.Storer, sessionKeys *iamapi.SessionTokenKeys, c
 			GetCertificate:    certStorage.GetCertificate,
 			GetClientCAs:      clientCAs.GetCAPool,
 			RequireClientCert: true,
+			Policy:            tlsPolicy,
 		}
 	}
 
@@ -445,7 +452,7 @@ func iamWebUITLSFiles(cfg *IAMConfig) (certFile, keyFile string) {
 // trustedProxies are the already-parsed client-ip-header settings, so the
 // standalone WebUI request log records the client address like the other
 // servers do.
-func newIAMWebUI(cfg *IAMConfig, clientIPHeader string, trustedProxies utils.TrustedProxies) (*webui.Server, error) {
+func newIAMWebUI(cfg *IAMConfig, clientIPHeader string, trustedProxies utils.TrustedProxies, tlsPolicy netutil.TLSPolicy) (*webui.Server, error) {
 	if len(cfg.WebuiPorts) == 0 {
 		return nil, nil
 	}
@@ -480,7 +487,7 @@ func newIAMWebUI(cfg *IAMConfig, clientIPHeader string, trustedProxies utils.Tru
 		if err := cs.SetCertificate(webTLSCert, webTLSKey); err != nil {
 			return nil, fmt.Errorf("tls: load certs: %v", err)
 		}
-		webOpts = append(webOpts, webui.WithTLS(cs))
+		webOpts = append(webOpts, webui.WithTLS(cs), webui.WithTLSPolicy(tlsPolicy))
 	}
 	if cfg.Quiet {
 		webOpts = append(webOpts, webui.WithQuiet())
@@ -557,6 +564,10 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 	}
 	if clientIPHeader != "" && trustedProxies.IsEmpty() {
 		return fmt.Errorf("client-ip-header is set but trusted-proxies is empty: the header would be trusted from every peer")
+	}
+	tlsPolicy, err := parseTLSPolicy(cfg.TLSMinVersion, cfg.TLSGroups)
+	if err != nil {
+		return err
 	}
 
 	store := cfg.Store
@@ -651,7 +662,7 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 		if err := cs.SetCertificate(cfg.CertFile, cfg.KeyFile); err != nil {
 			return fmt.Errorf("tls: load certs: %v", err)
 		}
-		opts = append(opts, iamapi.WithTLS(cs))
+		opts = append(opts, iamapi.WithTLS(cs), iamapi.WithTLSPolicy(tlsPolicy))
 	}
 
 	server, err := iamapi.New(store, iamapi.RootCredentials{
@@ -664,13 +675,13 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 
 	var privateAPI *privateAPIServer
 	if len(cfg.PrivatePorts) > 0 {
-		privateAPI, err = newPrivateAPI(store, sessionKeys, cfg)
+		privateAPI, err = newPrivateAPI(store, sessionKeys, cfg, tlsPolicy)
 		if err != nil {
 			return err
 		}
 	}
 
-	webSrv, err := newIAMWebUI(cfg, clientIPHeader, trustedProxies)
+	webSrv, err := newIAMWebUI(cfg, clientIPHeader, trustedProxies, tlsPolicy)
 	if err != nil {
 		return fmt.Errorf("init webui: %w", err)
 	}
@@ -683,6 +694,7 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 	}
 
 	errCh := make(chan error, 3)
+	warnPlaintextTLSPolicy(tlsPolicy, server.CertStorage != nil, "IAM API", cfg.Ports)
 	go func() {
 		errCh <- server.ServeMultiPort(cfg.Ports)
 	}()
@@ -694,6 +706,9 @@ func RunIAMAPI(ctx context.Context, cfg *IAMConfig) error {
 	}
 
 	if webSrv != nil {
+		if !cfg.WebuiNoTLS {
+			warnPlaintextTLSPolicy(tlsPolicy, webSrv.CertStorage != nil, "IAM WebUI", cfg.WebuiPorts)
+		}
 		go func() {
 			errCh <- webSrv.ServeMultiPort(cfg.WebuiPorts)
 		}()

@@ -114,6 +114,20 @@ Use `all` as the suite argument to run every suite returned by `./tests/run.sh -
 
 Add `--html-report index.html` to write an HTML report of runner status messages, durations, and links to every suite's Docker log. As with `--log-file`, relative paths are resolved under `--log-folder` and absolute paths are used unchanged, regardless of option order. An existing HTML report is rejected. For example: `./tests/run_parallel.sh --log-folder runtime/log --max-parallel-jobs 4 --html-report index.html bats_test s3`. This option can be combined with `--log-file` using a different file. Links are relative to the report; keep the report and suite logs together when moving or sharing them. Docker log contents remain plain text.
 
+To also append runner status messages to a file, add `--log-file <path>`, for example: `./tests/run_parallel.sh --log-folder runtime/log --max-parallel-jobs 4 --log-file parallel.log bats_test s3`. Relative paths are resolved under `--log-folder` (this example writes `runtime/log/parallel.log`); absolute paths are used unchanged. The log folder is created automatically, but any additional parent directories in the report path must already exist. Per-suite Docker output continues to be written separately in the specified log folder.
+
+Use `./tests/run_parallel.sh -l` (or `--list`) to list available suites without running Docker.
+
+The manually triggered `Parallel Runner Smoke Test` workflow (`.github/workflows/run-parallel.yml`) checks the runner with real Docker containers and small passing/failing BATS fixtures. It verifies exit codes, config/log mounts, and text/HTML reports without running versitygw or contacting S3. Reports are uploaded as an Actions artifact even when a smoke step fails.
+
+Use `--config-folder <path>` to select the host directory containing the test `.env` file (default `$PWD/runtime/config`). It is mounted at `/home/tester/config` inside each container. For example: `./tests/run_parallel.sh --config-folder "$PWD/runtime/aws-config" bats_test s3`.
+
+Use `--build-mode <mode>` to choose image preparation: `rebuild` always builds before testing, `build-if-missing` builds only if the image tag is absent, and `use-tag` requires an existing image without building (the default).
+
+Use `all` as the suite argument to run every suite returned by `./tests/run.sh -l`, with a separate container per suite and the configured parallel job limit: `./tests/run_parallel.sh --log-folder runtime/log --max-parallel-jobs 4 --build-mode rebuild bats_test all`. `all` must be used alone, not in a list such as `s3,all`. Suite discovery uses the host checkout, so rebuild the image to ensure it contains the same suites. Discovery failure or an empty suite list stops execution before Docker is invoked.
+
+Add `--html-report index.html` to write an HTML report of runner status messages, durations, and links to every suite's Docker log. As with `--log-file`, relative paths are resolved under `--log-folder` and absolute paths are used unchanged, regardless of option order. An existing HTML report is rejected. For example: `./tests/run_parallel.sh --log-folder runtime/log --max-parallel-jobs 4 --html-report index.html bats_test s3`. This option can be combined with `--log-file` using a different file. Links are relative to the report; keep the report and suite logs together when moving or sharing them. Docker log contents remain plain text.
+
 ## Instructions - Running with docker-compose
 
 A file named `docker-compose-bats.yml` is provided in the root folder.  A few configurations are provided, and you can also create your own provided you have a secrets and config file:

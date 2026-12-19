@@ -56,7 +56,7 @@ head_bucket() {
 
 head_bucket_rest() {
   log 6 "head_bucket_rest '$1'"
-  if ! check_param_count_gt "bucket, callback, params (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket, callback, params (optional)" 1 $#; then
     return 2
   fi
   if ! result_file=$(get_file_name 2>&1); then

@@ -48,6 +48,7 @@ var (
 	actionsConcurrency   int
 	ioBufferSize         int
 	defaultEtag          string
+	detectStaleEtag      bool
 	dataIntegrityEtag    bool
 )
 
@@ -173,7 +174,7 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 			},
 			&cli.StringFlag{
 				Name:        "object-lock-mode",
-				Usage:       "lock mode for conditional object publishes: flock, fcntl, local, or none (gateways sharing a filesystem with --sidecar need flock or fcntl locks that exclude across nodes)",
+				Usage:       "lock mode for conditional object publishes: flock, fcntl, local, or none (gateways sharing a filesystem need flock or fcntl locks that exclude across nodes with --sidecar, and to order writes and deletes racing on one key in versioned buckets)",
 				EnvVars:     []string{"VGW_OBJECT_LOCK_MODE"},
 				DefaultText: "flock",
 				Destination: &objectLockMode,
@@ -189,6 +190,12 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 				Usage:       "default ETag value returned for objects that do not have a stored etag attribute (e.g. files placed on the filesystem outside of versitygw)",
 				EnvVars:     []string{"VGW_DEFAULT_ETAG"},
 				Destination: &defaultEtag,
+			},
+			&cli.BoolFlag{
+				Name:        "detect-stale-etag",
+				Usage:       "record the size and modification time of objects with their ETag, and do not return the stored ETag, checksums and part sizes of objects changed outside of versitygw (e.g. over NFS or SMB); needs xattr metadata",
+				EnvVars:     []string{"VGW_DETECT_STALE_ETAG"},
+				Destination: &detectStaleEtag,
 			},
 			&cli.BoolFlag{
 				Name:        "data-integrity-etag",
@@ -246,6 +253,7 @@ func runPosix(ctx *cli.Context) error {
 		IOBufferSize:         ioBufferSize,
 		CopyObjectThreshold:  CopyObjectThreshold,
 		DefaultEtag:          defaultEtag,
+		DetectStaleEtag:      detectStaleEtag,
 		DataIntegrityEtag:    dataIntegrityEtag,
 		ExcludeDirs:          ctx.StringSlice("exclude-dirs"),
 	}

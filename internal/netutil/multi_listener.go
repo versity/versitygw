@@ -306,28 +306,23 @@ func NewMultiAddrListener(network, address string, opts ListenerOptions) (net.Li
 // NewMultiAddrTLSListenerWithOptions. A non-nil GetClientCAs enables mTLS:
 // inbound connections must present a certificate verified against the pool
 // it returns, which is fetched again for every handshake so a reloaded CA
-// bundle applies to the next connection.
+// bundle applies to the next connection. Policy restricts the protocol
+// versions and key exchanges the listener negotiates.
 type TLSOptions struct {
 	GetCertificate    func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	GetClientCAs      func() *x509.CertPool
 	RequireClientCert bool
+	Policy            TLSPolicy
 }
 
-// NewMultiAddrTLSListener creates TLS listeners for all IP addresses that the
-// hostname in the address resolves to. Similar to NewMultiAddrListener but with TLS.
-func NewMultiAddrTLSListener(network, address string, getCertificateFunc func(*tls.ClientHelloInfo) (*tls.Certificate, error), opts ListenerOptions) (net.Listener, error) {
-	return NewMultiAddrTLSListenerWithOptions(network, address, TLSOptions{GetCertificate: getCertificateFunc}, opts)
-}
-
-// NewMultiAddrTLSListenerWithOptions is NewMultiAddrTLSListener with control
-// over client-certificate verification (mTLS), for listeners — such as the
-// standalone IAM service's private endpoints — that must authenticate the
-// connecting client, not just the server.
+// NewMultiAddrTLSListenerWithOptions is the TLS variant of NewMultiAddrListener
+// and supports optional client-certificate verification (mTLS).
 func NewMultiAddrTLSListenerWithOptions(network, address string, tlsOpts TLSOptions, opts ListenerOptions) (net.Listener, error) {
 	config := &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		GetCertificate: tlsOpts.GetCertificate,
 	}
+	tlsOpts.Policy.apply(config)
 	if tlsOpts.GetClientCAs != nil {
 		if tlsOpts.RequireClientCert {
 			config.ClientAuth = tls.RequireAndVerifyClientCert

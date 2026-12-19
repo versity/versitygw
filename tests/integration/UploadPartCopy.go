@@ -556,6 +556,62 @@ func UploadPartCopy_success(s *S3Conf) error {
 	})
 }
 
+func UploadPartCopy_ignores_range_header(s *S3Conf) error {
+	testName := "UploadPartCopy_ignores_range_header"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj, srcObj := "my-obj", "src-obj"
+		objSize := int64(10)
+		_, err := putObjectWithData(objSize, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &srcObj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		out, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		// UploadPartCopy takes no Range header, but S3 ignores it there
+		// and copies the whole source
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			CopySource: getPtr(bucket + "/" + srcObj),
+			UploadId:   out.UploadId,
+			PartNumber: getPtr(int32(1)),
+		}, withRequestHeader("Range", "bytes=0-3"))
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   &bucket,
+			Key:      &obj,
+			UploadId: out.UploadId,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(res.Parts) != 1 {
+			return fmt.Errorf("expected parts to be 1, instead got %v",
+				len(res.Parts))
+		}
+		if res.Parts[0].Size == nil || *res.Parts[0].Size != objSize {
+			return fmt.Errorf("expected part size to be %v, instead got %v",
+				objSize, res.Parts[0].Size)
+		}
+
+		return nil
+	})
+}
+
 func UploadPartCopy_by_range_invalid_ranges(s *S3Conf) error {
 	testName := "UploadPartCopy_by_range_invalid_ranges"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

@@ -55,11 +55,20 @@ get_check_acl_after_first_put() {
     return 1
   fi
   log 5 "Acls after 1st put: $acl"
-  if ! public_grants=$(echo "$acl" | grep -v "InsecureRequestWarning" | jq -r '.Grants[1]' 2>&1); then
+  if ! public_grants=$(echo "$acl" | grep -v "InsecureRequestWarning" | jq -r '.Grants' 2>&1); then
     log 2 "error getting public grants: $public_grants"
     return 1
   fi
-  if ! permission=$(echo "$public_grants" | jq -r '.Permission' 2>&1); then
+  if ! public_grant_length=$(echo "$public_grants" | jq -r 'length' 2>&1); then
+    log 2 "error retrieving public grant length: $public_grant_length"
+    return 1
+  fi
+  # the body replaces the whole ACL, so its single grant is the only one
+  if [[ $public_grant_length -ne 1 ]]; then
+    log 2 "incorrect grant length for public ACL ($public_grant_length)"
+    return 1
+  fi
+  if ! permission=$(echo "$public_grants" | jq -r '.[0].Permission' 2>&1); then
     log 2 "error getting permission: $permission"
     return 1
   fi
@@ -87,7 +96,8 @@ get_check_acl_after_second_put() {
     log 2 "Error retrieving public grant length: $public_grant_length"
     return 1
   fi
-  if [[ $public_grant_length -ne 2 ]]; then
+  # the body replaces the whole ACL, so its single grant is the only one
+  if [[ $public_grant_length -ne 1 ]]; then
     log 2 "incorrect grant length for private ACL ($public_grant_length)"
     return 1
   fi

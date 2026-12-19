@@ -57,7 +57,7 @@ func (e InvalidTagError) Is(target error) bool {
 }
 
 // GetInvalidTagErr creates an InvalidTagError for the given error code, tag key, and optional tag value.
-// code should be ErrInvalidTagKey, ErrInvalidTagValue or ErrDuplicateTagKey.
+// code should be one of the InvalidTag error codes.
 func GetInvalidTagErr(code ErrorCode, tagKey, tagValue string) InvalidTagError {
 	return InvalidTagError{
 		APIError: GetAPIError(code),
