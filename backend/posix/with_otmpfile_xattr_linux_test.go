@@ -138,6 +138,18 @@ func TestOTmpFileProbe(t *testing.T) {
 	}
 }
 
+// TestPutReplacesVersionRestoredAfterSnapshotNamedFile runs
+// TestPutReplacesVersionRestoredAfterSnapshot on a filesystem without
+// O_TMPFILE: the put's named file, which a link that doesn't replace leaves
+// closed, is published by the link tried again.
+func TestPutReplacesVersionRestoredAfterSnapshotNamedFile(t *testing.T) {
+	openat = func(dirfd int, path string, flags int, mode uint32) (int, error) {
+		return -1, syscall.EOPNOTSUPP
+	}
+	t.Cleanup(func() { openat = unix.Openat })
+	testPutReplacesVersionRestoredAfterSnapshot(t)
+}
+
 // TestOTmpFileProbeNoOTmpfile checks that a filesystem without O_TMPFILE is
 // probed once: the failing open is remembered, without a warning, and the
 // uploads go straight to the named file.

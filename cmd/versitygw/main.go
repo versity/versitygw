@@ -21,6 +21,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strings"
 
 	"github.com/urfave/cli/v2"
 	"github.com/versity/versitygw/auth"
@@ -67,6 +68,8 @@ var (
 	quiet                                         bool
 	readonly                                      bool
 	iamDir                                        string
+	iamEncryptionKeys                             string
+	iamEncryptionMigrate                          bool
 	ldapURL, ldapBindDN, ldapPassword             string
 	ldapQueryBase, ldapObjClasses                 string
 	ldapAccessAtr, ldapSecAtr, ldapRoleAtr        string
@@ -129,6 +132,8 @@ var (
 	disableSSECTLS                                bool
 	mpMaxParts                                    int
 	socketPerm                                    string
+	tlsMinVersion                                 string
+	tlsGroups                                     []string
 )
 
 var (
@@ -201,6 +206,7 @@ documentation can be found in the GitHub wiki.`,
 			webuiIAMGateways = ctx.StringSlice("webui-iam-gateways")
 			webuiPathPrefix = ctx.String("webui-path-prefix")
 			websitePorts = ctx.StringSlice("website")
+			tlsGroups = ctx.StringSlice("tls-groups")
 
 			// Resolve relative UNIX socket paths to absolute before any backend
 			// (e.g. posix) can change the working directory via os.Chdir.
@@ -475,6 +481,18 @@ func initFlags() []cli.Flag {
 			EnvVars:     []string{"VGW_KEY"},
 			Destination: &keyFile,
 		},
+		&cli.StringFlag{
+			Name:        "tls-min-version",
+			Usage:       "minimum TLS protocol version accepted by every HTTPS listener (S3, admin, WebUI, website, and the iam command's listeners): 1.2 or 1.3 (default 1.2)",
+			EnvVars:     []string{"VGW_TLS_MIN_VERSION"},
+			Destination: &tlsMinVersion,
+		},
+		&cli.StringSliceFlag{
+			Name: "tls-groups",
+			Usage: "restrict the TLS key exchange groups every HTTPS listener accepts; clients offering none of them are refused (comma-separated or repeated; order is ignored). Supported: " +
+				strings.Join(netutil.TLSGroupNames(), ", ") + "; ML-KEM groups require TLS 1.3. Unset uses Go's defaults (normally all listed groups except MLKEM1024)",
+			EnvVars: []string{"VGW_TLS_GROUPS"},
+		},
 		&cli.StringSliceFlag{
 			Name:    "admin-port",
 			Usage:   "gateway admin server listen address: <ip>:<port>, :<port>, /path/to/socket for file-backed UNIX sockets, or @name for Linux abstract namespace sockets (can be specified multiple times for listening on multiple addresses)",
@@ -686,6 +704,18 @@ func initFlags() []cli.Flag {
 			Usage:       "if defined, run internal iam service within this directory",
 			EnvVars:     []string{"VGW_IAM_DIR"},
 			Destination: &iamDir,
+		},
+		&cli.StringFlag{
+			Name:        "iam-encryption-keys",
+			Usage:       "encrypt the internal iam accounts file (users.json in --iam-dir, and its backup) with the keys in this file: one key per line, 32 random bytes in base64 ('openssl rand -base64 32'), '#' starts a comment line. The first key encrypts and every key decrypts, so a key is replaced by putting the new one first with the old one below it, reloading with SIGHUP or restarting, which encrypts the files with the new key, and then removing the old one. Keep the file on other storage than --iam-dir, and keep a copy: the accounts cannot be read without it. Only supported with --iam-dir; the gateway refuses to start with it and any other iam service. An accounts file that is not encrypted yet is refused as well, see --iam-encryption-migrate",
+			EnvVars:     []string{"VGW_IAM_ENCRYPTION_KEYS"},
+			Destination: &iamEncryptionKeys,
+		},
+		&cli.BoolFlag{
+			Name:        "iam-encryption-migrate",
+			Usage:       "encrypt an internal iam accounts file that is not encrypted yet when the gateway starts, with the first --iam-encryption-keys key, instead of refusing to start. Use it for the one start that turns encryption on for an --iam-dir that already holds accounts, and remove it afterwards: while it is set, whoever can write --iam-dir can have an accounts file of their own read at the next start (requires --iam-encryption-keys)",
+			EnvVars:     []string{"VGW_IAM_ENCRYPTION_MIGRATE"},
+			Destination: &iamEncryptionMigrate,
 		},
 		&cli.StringFlag{
 			Name:        "iam-ldap-url",
@@ -1175,7 +1205,11 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		VirtualDomain:               virtualDomain,
 		HealthPath:                  healthPath,
 		SocketPerm:                  socketPerm,
+		TLSMinVersion:               tlsMinVersion,
+		TLSGroups:                   tlsGroups,
 		IAMDir:                      iamDir,
+		IAMEncryptionKeyFile:        iamEncryptionKeys,
+		IAMEncryptionMigrate:        iamEncryptionMigrate,
 		LDAPServerURL:               ldapURL,
 		LDAPBindDN:                  ldapBindDN,
 		LDAPPassword:                ldapPassword,

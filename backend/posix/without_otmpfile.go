@@ -51,6 +51,11 @@ type tmpfile struct {
 	gid           int
 	doChown       bool
 	noRecreateDir bool
+	noReplace     bool
+	// closed reports that the file was flushed and closed by a link that
+	// didn't publish it, so that it's published as it is when link is
+	// called again
+	closed bool
 	// modTime is the modification time the file is published with,
 	// the time it was last written if zero
 	modTime time.Time
@@ -121,21 +126,24 @@ func (tmp *tmpfile) link() error {
 
 	objPath := filepath.Join(tmp.bucket, tmp.objname)
 
-	// reset default file mode because CreateTemp uses 0600
-	tmp.f.Chmod(tmp.newFilePerm)
+	if !tmp.closed {
+		// reset default file mode because CreateTemp uses 0600
+		tmp.f.Chmod(tmp.newFilePerm)
 
-	err := tmp.syncData()
-	if err != nil {
-		tmp.f.Close()
-		return err
+		err := tmp.syncData()
+		if err != nil {
+			tmp.f.Close()
+			return err
+		}
+
+		tmp.closed = true
+		err = tmp.f.Close()
+		if err != nil {
+			return fmt.Errorf("close tmpfile: %w", err)
+		}
 	}
 
-	err = tmp.f.Close()
-	if err != nil {
-		return fmt.Errorf("close tmpfile: %w", err)
-	}
-
-	err = tmp.applyModTime(tempname)
+	err := tmp.applyModTime(tempname)
 	if err != nil {
 		return fmt.Errorf("set tmpfile modification time: %w", err)
 	}
@@ -146,7 +154,11 @@ func (tmp *tmpfile) link() error {
 		if err != nil {
 			return fmt.Errorf("open parent dir: %w", err)
 		}
-		err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		if tmp.noReplace {
+			err = linkInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		} else {
+			err = moveInto(tempname, objPath, tmp.newFilePerm, d, tmp.fsync)
+		}
 		if err != nil {
 			if d != nil {
 				d.Close()

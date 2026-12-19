@@ -24,6 +24,7 @@ package embedgw
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -70,6 +71,31 @@ func tlsBodyBufferSizeWarning(size int) string {
 			size, tlsBodyBufferSizeHigh)
 	}
 	return ""
+}
+
+// parseTLSPolicy parses the TLSMinVersion and TLSGroups settings shared by
+// Config and IAMConfig, warning when the groups leave TLS 1.2 allowed but
+// unusable.
+func parseTLSPolicy(minVersion string, groups []string) (netutil.TLSPolicy, error) {
+	policy, err := netutil.ParseTLSPolicy(minVersion, groups)
+	if err != nil {
+		return netutil.TLSPolicy{}, err
+	}
+	if policy.TLS12Unusable() {
+		log.Printf("WARNING: tls-groups allows only TLS 1.3 key exchanges, so TLS 1.2 clients cannot connect; set tls-min-version to 1.3 to make this explicit")
+	}
+	return policy, nil
+}
+
+func warnPlaintextTLSPolicy(policy netutil.TLSPolicy, hasTLS bool, service string, addrs []string) {
+	if hasTLS || (policy.MinVersion == 0 && len(policy.Groups) == 0) {
+		return
+	}
+	for _, addr := range addrs {
+		if !netutil.IsUnixSocketPath(addr) {
+			log.Printf("WARNING: TLS policy does not apply to %s listener %q: it serves plaintext HTTP", service, addr)
+		}
+	}
 }
 
 // Config holds all configuration options for running the VersityGW gateway.
@@ -243,6 +269,22 @@ type Config struct {
 	// permissions are determined by the process umask.
 	SocketPerm string
 
+	// TLSMinVersion is the lowest TLS protocol version the gateway's HTTPS
+	// listeners (S3, admin, WebUI, website) accept: "1.2" or "1.3". Empty
+	// keeps the default, TLS 1.2.
+	TLSMinVersion string
+
+	// TLSGroups restricts the key exchange groups the gateway's HTTPS
+	// listeners negotiate, e.g. []string{"X25519MLKEM768"} to require hybrid
+	// post-quantum key exchange. It is enforced: a client offering none of
+	// the groups fails the handshake. The order does not matter, Go chooses
+	// among them by its own preference. Post-quantum groups are TLS 1.3-only.
+	// Accepted group names (case-insensitive): X25519MLKEM768,
+	// SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM1024, x25519, secp256r1,
+	// secp384r1, and secp521r1. FIPS 140 mode does not allow x25519.
+	// Empty keeps Go's defaults (normally all of these except MLKEM1024).
+	TLSGroups []string
+
 	// IAM Backends
 	//
 	// The gateway supports an externally supplied IAMService or the
@@ -269,14 +311,54 @@ type Config struct {
 	// IAMCacheDisable and IAMCacheTTL only, see the IAM Cache section.
 
 	// IAMService, when non-nil, is used directly as the gateway's IAM
-	// backend, bypassing all other IAM Backend fields below.
+	// backend, bypassing all other IAM Backend fields below. The IAM
+	// encryption fields are checked against it instead: with any of them
+	// set, it has to encrypt its accounts, as one that auth.New builds from
+	// IamOpts with them does, or the gateway refuses to start.
 	IAMService auth.IAMService
 
 	// IAMDir enables the local file-based IAM backend. Set to the directory
 	// path where account files are stored. Account data is plain text
-	// protected only by filesystem permissions; suitable for development but
-	// not recommended for production deployments.
+	// protected only by filesystem permissions, unless IAMEncryptionKeyFile
+	// or IAMEncryptionKeys encrypts it.
 	IAMDir string
+
+	// IAMEncryptionKeyFile encrypts the account files of the local
+	// file-based IAM backend (IAMDir), users.json and its backup, as a whole
+	// with XAES-256-GCM. Neither the secret keys nor the names and roles of
+	// the accounts can then be read from the directory or from a copy of it,
+	// and a file changed without the key is refused instead of read. The
+	// gateway refuses to start with it and any IAM backend other than
+	// IAMDir, where it would encrypt nothing.
+	//
+	// It is the path of a key file: one key on each line, 32 random bytes in
+	// base64 (openssl rand -base64 32), with blank lines and lines starting
+	// with "#" ignored. The first key encrypts, and every key decrypts.
+	// Whoever holds a key and the directory reads every secret in it, so
+	// keep the key file on other storage than IAMDir, and keep a copy of it:
+	// without the key the accounts are lost.
+	//
+	// To replace a key, put the new one first in the file with the old one
+	// below it, and signal SigHup or restart: both files are then encrypted
+	// with the new key, and the old one can be taken out of the file. When
+	// several gateways share IAMDir, give each of them the new key below the
+	// old one first, so that none of them meets a file it has no key for.
+	// The file is read again on SigHup. If it cannot be read then, is not
+	// valid, or lacks the key users.json is encrypted with, the keys already
+	// loaded stay in use.
+	IAMEncryptionKeyFile string
+	// IAMEncryptionKeys supplies the encryption keys from code instead of
+	// from IAMEncryptionKeyFile, for an embedder that keeps them somewhere
+	// other than a file, such as a secret manager. It returns what the file
+	// would hold, and is called again on SigHup. Set at most one of the two.
+	IAMEncryptionKeys func() ([]byte, error)
+	// IAMEncryptionMigrate encrypts a users.json that is found unencrypted
+	// at startup, where the gateway otherwise refuses to start. It is for
+	// the one start that turns encryption on for an IAMDir that already
+	// holds accounts, and is to be turned off again after it: while it is
+	// on, whoever can write IAMDir can have a users.json of their own read
+	// at the next start. Requires encryption keys.
+	IAMEncryptionMigrate bool
 
 	// LDAP IAM backend. Activated when LDAPServerURL is non-empty.
 
@@ -644,8 +726,10 @@ type Config struct {
 
 	// SigHup is an optional channel that signals the gateway to reload TLS
 	// certificates, including the IAM backend's own client certificates and
-	// CA bundle when it implements auth.CertReloader, and rotate log files
-	// (equivalent to SIGHUP). When nil, this feature is disabled.
+	// CA bundle when it implements auth.CertReloader, to reload the IAM
+	// backend's encryption keys when it implements
+	// auth.EncryptionKeyReloader, and to rotate log files (equivalent to
+	// SIGHUP). When nil, this feature is disabled.
 	SigHup <-chan struct{}
 
 	// S3Options are appended to the internally built s3api options before the
@@ -691,6 +775,9 @@ func (c *Config) IamOpts() *auth.Opts {
 			Role:   auth.RoleAdmin,
 		},
 		Dir:                         c.IAMDir,
+		EncryptionKeyFile:           c.IAMEncryptionKeyFile,
+		EncryptionKeys:              c.IAMEncryptionKeys,
+		EncryptionMigrate:           c.IAMEncryptionMigrate,
 		LDAPServerURL:               c.LDAPServerURL,
 		LDAPBindDN:                  c.LDAPBindDN,
 		LDAPPassword:                c.LDAPPassword,
@@ -902,12 +989,18 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		parsedSocketPerm = os.FileMode(perm)
 	}
 
+	tlsPolicy, err := parseTLSPolicy(cfg.TLSMinVersion, cfg.TLSGroups)
+	if err != nil {
+		return err
+	}
+
 	opts := []s3api.Option{
 		s3api.WithConcurrencyLimiter(cfg.MaxConnections, cfg.MaxRequests),
 		s3api.WithMpMaxParts(cfg.MultipartMaxParts),
 		s3api.WithBandwidthLimit(
 			cfg.IngressBandwidthLimit, cfg.IngressBandwidthBurst,
 			cfg.EgressBandwidthLimit, cfg.EgressBandwidthBurst),
+		s3api.WithTLSPolicy(tlsPolicy),
 	}
 	if cfg.SocketPerm != "" {
 		opts = append(opts, s3api.WithSocketPerm(parsedSocketPerm))
@@ -978,6 +1071,8 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		if err != nil {
 			return fmt.Errorf("setup iam: %w", err)
 		}
+	} else if err := validateSuppliedIAMEncryption(cfg); err != nil {
+		return err
 	}
 	// Checked against the IAM service itself, since a caller may supply one
 	// prebuilt.
@@ -1129,7 +1224,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 			if err = cs.SetCertificate(cfg.AdminCertFile, cfg.AdminKeyFile); err != nil {
 				return fmt.Errorf("tls: load certs: %v", err)
 			}
-			admOpts = append(admOpts, s3api.WithAdminSrvTLS(cs))
+			admOpts = append(admOpts, s3api.WithAdminSrvTLS(cs), s3api.WithAdminTLSPolicy(tlsPolicy))
 		}
 		if cfg.Quiet {
 			admOpts = append(admOpts, s3api.WithAdminQuiet())
@@ -1194,7 +1289,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 				if err := cs.SetCertificate(webTLSCert, webTLSKey); err != nil {
 					return fmt.Errorf("tls: load certs: %v", err)
 				}
-				webOpts = append(webOpts, webui.WithTLS(cs))
+				webOpts = append(webOpts, webui.WithTLS(cs), webui.WithTLSPolicy(tlsPolicy))
 			}
 		}
 
@@ -1302,7 +1397,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 				if err := cs.SetCertificate(wsTLSCert, wsTLSKey); err != nil {
 					return fmt.Errorf("tls: load certs: %v", err)
 				}
-				wsOpts = append(wsOpts, website.WithTLS(cs))
+				wsOpts = append(wsOpts, website.WithTLS(cs), website.WithTLSPolicy(tlsPolicy))
 			}
 		}
 
@@ -1339,14 +1434,22 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 
 	c := make(chan error, servers)
+	warnPlaintextTLSPolicy(tlsPolicy, srv.CertStorage != nil, "S3", cfg.Ports)
 	go func() { c <- srv.ServeMultiPort(cfg.Ports) }()
 	if len(cfg.AdminPorts) > 0 {
+		warnPlaintextTLSPolicy(tlsPolicy, admSrv.CertStorage != nil, "admin", cfg.AdminPorts)
 		go func() { c <- admSrv.ServeMultiPort(cfg.AdminPorts) }()
 	}
 	if len(cfg.WebuiPorts) > 0 {
+		if !cfg.WebuiNoTLS {
+			warnPlaintextTLSPolicy(tlsPolicy, webSrv.CertStorage != nil, "WebUI", cfg.WebuiPorts)
+		}
 		go func() { c <- webSrv.ServeMultiPort(cfg.WebuiPorts) }()
 	}
 	if len(cfg.WebsitePorts) > 0 {
+		if !cfg.WebsiteNoTLS {
+			warnPlaintextTLSPolicy(tlsPolicy, wsSrv.CertStorage != nil, "website", cfg.WebsitePorts)
+		}
 		go func() { c <- wsSrv.ServeMultiPort(cfg.WebsitePorts) }()
 	}
 
@@ -1415,6 +1518,20 @@ Loop:
 			if reloader, ok := iam.(auth.CertReloader); ok {
 				if reloadErr := reloader.ReloadCerts(); reloadErr != nil {
 					debuglogger.InternalError(fmt.Errorf("iam cert reload failed: %w", reloadErr))
+				}
+			}
+			// changed IAM encryption keys are picked up here too. A key
+			// file that cannot be read, is not valid, or lacks the key the
+			// accounts are encrypted with changes nothing: the keys loaded
+			// before stay in use, so a botched edit does not cut the
+			// gateway off from its accounts. The error says which keys
+			// are in use.
+			if reloader, ok := iam.(auth.EncryptionKeyReloader); ok {
+				summary, reloadErr := reloader.ReloadEncryptionKeys()
+				if reloadErr != nil {
+					debuglogger.InternalError(fmt.Errorf("iam encryption keys reload failed: %w", reloadErr))
+				} else if summary != "" {
+					fmt.Printf("iam encryption keys reloaded %s\n", summary)
 				}
 			}
 		}
@@ -1963,6 +2080,20 @@ func validateGatewayURLs(urls []string, urlType string) ([]string, error) {
 	}
 
 	return validURLs, nil
+}
+
+// validateSuppliedIAMEncryption refuses IAM encryption fields that the
+// IAMService supplied would leave unused: the gateway uses that service as
+// it is, so it has to encrypt its accounts itself. One that auth.New built
+// from IamOpts with the same fields does, and has been checked by it.
+func validateSuppliedIAMEncryption(cfg *Config) error {
+	if cfg.IAMEncryptionKeyFile == "" && cfg.IAMEncryptionKeys == nil && !cfg.IAMEncryptionMigrate {
+		return nil
+	}
+	if enc, ok := cfg.IAMService.(auth.EncryptionKeyReloader); ok && enc.EncryptsAccounts() {
+		return nil
+	}
+	return errors.New("IAM encryption (IAMEncryptionKeyFile, IAMEncryptionKeys, IAMEncryptionMigrate) is set, but the IAMService supplied does not encrypt its accounts: build it with auth.New from IamOpts, or leave IAM encryption unset")
 }
 
 func validateWebUIPathPrefix(option, prefix string) error {

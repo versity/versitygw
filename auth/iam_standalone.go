@@ -304,9 +304,10 @@ func newStandaloneHTTPClient(cfg IAMServiceStandaloneConfig) (*http.Client, stri
 
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{cert},
-			RootCAs:      pool,
+			MinVersion:       tls.VersionTLS12,
+			RootCAs:          pool,
+			Certificates:     []tls.Certificate{cert},
+			CurvePreferences: netutil.SupportedTLSGroups(),
 		},
 		IdleConnTimeout: standaloneIdleConnTimeout,
 	}

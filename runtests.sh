@@ -88,7 +88,7 @@ ECHO "Running the sdk test over https"
 # The gateway closes the connection after every response unless keep-alive
 # is enabled, and over TLS each new connection costs a full handshake. The
 # http stages keep the default, the https ones run with keep-alive.
-GOCOVERDIR=/tmp/https.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" --keep-alive -p :7071 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG /tmp/gw &
+GOCOVERDIR=/tmp/https.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" --tls-min-version 1.3 --tls-groups secp256r1 --keep-alive -p :7071 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG /tmp/gw &
 GW_HTTPS_PID=$!
 
 sleep 1
@@ -273,6 +273,57 @@ if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7077 list-buckets-all;
 fi
 
 kill $GW_LB_ALL_PID
+
+ECHO "Running the gateway iam tests with an encrypted internal IAM"
+# The internal IAM service keeps its accounts file encrypted. It gets an IAM
+# directory of its own, since the other stages share an unencrypted one, and
+# starts on an accounts file that is not encrypted yet, which it has to
+# encrypt before it serves anything.
+# port: 7078
+rm -rf /tmp/gw-iam-encrypted
+mkdir /tmp/gw-iam-encrypted
+openssl rand -base64 32 > /tmp/gw-iam-encrypted.keys
+echo '{"accessAccounts":{}}' > /tmp/gw-iam-encrypted/users.json
+
+GOCOVERDIR=/tmp/covdata ./versitygw -p :7078 -a user -s pass --iam-dir /tmp/gw-iam-encrypted --iam-encryption-keys /tmp/gw-iam-encrypted.keys --iam-encryption-migrate posix $SIDECAR_FLAG /tmp/gw &
+GW_IAM_ENCRYPTED_PID=$!
+
+sleep 1
+
+if ! kill -0 $GW_IAM_ENCRYPTED_PID; then
+	echo "encrypted internal IAM server no longer running"
+	exit 1
+fi
+
+if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7078 gw-iam; then
+	echo "gateway iam tests with an encrypted internal IAM failed"
+	kill $GW_IAM_ENCRYPTED_PID
+	exit 1
+fi
+
+kill $GW_IAM_ENCRYPTED_PID
+
+# The accounts file and its backup are each one line in the encrypted format,
+# which leaves room for nothing but a key id and the ciphertext, and decrypt
+# with the key, in a copy of the directory, to the JSON of the accounts.
+for IAM_FILE in /tmp/gw-iam-encrypted/users.json /tmp/gw-iam-encrypted/users.json.backup; do
+	if [ "$(wc -l < "$IAM_FILE")" -ne 1 ] || ! grep -qxE 'vgwiam1\.[A-Za-z0-9_-]+' "$IAM_FILE"; then
+		echo "$IAM_FILE is not encrypted"
+		exit 1
+	fi
+done
+rm -rf /tmp/gw-iam-decrypted
+cp -R /tmp/gw-iam-encrypted /tmp/gw-iam-decrypted
+if ! ./versitygw utils decrypt-iam --iam-dir /tmp/gw-iam-decrypted --iam-encryption-keys /tmp/gw-iam-encrypted.keys; then
+	echo "the encrypted internal IAM directory does not decrypt"
+	exit 1
+fi
+for IAM_FILE in /tmp/gw-iam-decrypted/users.json /tmp/gw-iam-decrypted/users.json.backup; do
+	if ! grep -q '"accessAccounts"' "$IAM_FILE"; then
+		echo "$IAM_FILE does not decrypt to the accounts"
+		exit 1
+	fi
+done
 
 ECHO "Running the s3 + standalone IAM access control tests"
 # This stage is the only one that runs two versitygw processes at once: a

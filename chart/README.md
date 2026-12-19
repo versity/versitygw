@@ -127,6 +127,7 @@ gateway:
 | Feature | Key values |
 |---------|------------|
 | **TLS** | `tls.enabled=true` — serve HTTPS; supply a TLS Secret via `certificate.secretName`, let cert-manager provision one, or mount certificates from a volume in `extraVolumes` via `certificate.volumeName`. `tls.bodyBufferSize` sets the size in bytes of the buffer each object download over TLS is copied through (default 1 MiB); every download in progress holds one, so lower it when the pod memory limit is tight |
+| **TLS policy** | `tls.minVersion` (`"1.2"` or `"1.3"`) and `tls.groups` (a list, e.g. `[X25519MLKEM768, secp256r1]`) restrict all gateway HTTPS listeners. Defaults are TLS 1.2 minimum and Go's default groups. Setting the policy does not enable TLS on a plaintext listener |
 | **cert-manager** | `certificate.create=true`, `certificate.issuerRef`, `certificate.dnsNames` |
 | **Ingress** | `ingress.enabled=true`, `ingress.className`, `ingress.hosts`, `ingress.tls` |
 | **HTTPRoute** | `httpRoute.enabled=true` — Gateway API successor to Ingress for S3 API; also `admin.httpRoute.enabled=true` and `webui.httpRoute.enabled=true` to expose the admin API and/or WebUI |
@@ -134,6 +135,7 @@ gateway:
 | **WebUI** | `webui.enabled=true` — browser-based management UI on `webui.port` (default `8080`); set `webui.apiGateways` and `webui.adminGateways` to your externally reachable endpoints, and `webui.iamGateways` when `iam.type=standalone` so the login page offers the IAM service (the WebUI then ignores the admin API entirely — the IAM service manages users, and buckets are managed over the S3 API). `webui.pathPrefix` serves it under a path on `webui.port`; `webui.s3Prefix` also serves it on the S3 port. `webui.oidc.*` adds single sign-on — see [WebUI Single Sign-On](#webui-single-sign-on) |
 | **Website Hosting** | `website.enabled=true` — static website hosting endpoint on `website.port` (default `8090`); optionally set `website.domain` for virtual-host routing (e.g. `example.com`), or omit it for catch-all mode where the full hostname is the bucket name |
 | **IAM** | `iam.enabled=true` — identity and access management. `iam.type=internal` (default) stores accounts in a flat file under `iam.dir`, alongside backend data or on its own PVC with `iam.persistence.enabled=true`; `iam.type=standalone` delegates to a separate standalone IAM API service — see [Standalone IAM Service](#standalone-iam-service) below; `iam.type=azure` stores accounts in a `users.json` blob of an existing Azure Blob Storage container (`iam.azure.container`), shared by every replica, with credentials from `iam.azure.credentials.existingSecret` or the Azure default credential chain (e.g. AKS workload identity). Other IAM backends (S3, LDAP, Vault, FreeIPA) can be configured through `extraEnv` |
+| **Internal IAM encryption** | `iam.encryption.existingSecret` — encrypts the `iam.type=internal` account file at rest with keys from a Secret you create, or from a volume in `extraVolumes` via `iam.encryption.volumeName`; `iam.encryption.migrate=true` encrypts an account file that already exists — see [Internal IAM Encryption](#internal-iam-encryption) |
 | **Persistence** | `persistence.enabled=true` — provisions a PVC for backend data and IAM storage (unless `iam.persistence.enabled=true`); defaults to `10Gi`, or uses a hostPath volume specified by `persistence.hostPath` |
 | **NetworkPolicy** | `networkPolicy.enabled=true` — restricts ingress to selected pods/namespaces; allows all egress |
 | **Any signing region** | `gateway.allowAnyRegion=true` — accept requests signed for any region, not only `gateway.region`, and CreateBucket requests with any location constraint; `gateway.region` is still the region returned to clients |
@@ -160,6 +162,109 @@ webui:
 With `admin.enabled=true` and `webui.enabled=true`, set `admin.pathPrefix` and `webui.pathPrefix` instead, and route those paths to the admin and WebUI ports: `servicePort: admin` / `servicePort: webui` on `ingress.hosts[].paths[]`, or `backendPort` set to `admin.port` / `webui.port` (e.g. `7071` / `8080`) on `httpRoute.rules[]`. Set `webui.adminGateways` to the prefixed URL, e.g. `https://s3.example.com/admin`.
 
 Admin requests are signed over the full path, so the proxy must forward the prefix unchanged. If it strips or rewrites the prefix, admin requests fail. A bucket whose name matches a prefix served outside the S3 API (`webui.s3Prefix`, or a path routed to the admin or WebUI port) is unreachable on that hostname.
+
+## Internal IAM Encryption
+
+With `iam.type=internal` the accounts live in `users.json` on the IAM volume, and by default whoever can read that volume, a snapshot of it or a backup of it reads every access key and secret key. `iam.encryption` encrypts the file and its backup as a whole with XAES-256-GCM, so the secret keys, and the names and roles of the accounts, are readable only with the key, and a file that was changed without the key is refused instead of read.
+
+```yaml
+iam:
+  enabled: true
+  type: internal
+  encryption:
+    existingSecret: iam-encryption-keys
+```
+
+The Secret holds the key file under the key `iam-encryption.keys`: one key per line, 32 random bytes in base64. The chart takes no literal key value, since Helm release history would keep it:
+
+```bash
+kubectl create secret generic iam-encryption-keys \
+  --from-file=iam-encryption.keys=<(openssl rand -base64 32)
+```
+
+Key points:
+
+- **Keep a copy of the key outside the cluster.** Without the key the accounts cannot be read, and the gateway does not start. Keeping the key and the IAM volume on the same storage protects nothing, since whoever has both reads every secret.
+- **Internal IAM only**: the chart fails to render with `iam.encryption` and any other `iam.type`, and the gateway refuses to start with the keys and any other IAM backend.
+- **Existing accounts**: a gateway given the keys refuses to start on a `users.json` that is not encrypted. Set `iam.encryption.migrate=true` for the one upgrade that turns encryption on: the gateway encrypts the file and its backup at startup and logs it. Then set it back to `false`. While it is on, whoever can write the IAM volume can have a `users.json` of their own read at the next start. If the gateway cannot write the backup it does not start, and the next start finishes the backup, with `migrate` on or off. A new installation does not need it. Snapshots and backups taken before still hold the unencrypted file, so change the secret keys of the accounts if those copies are not trusted.
+- **Replacing a key**: the first key in the file encrypts and every key decrypts. Put the new key first with the old one below it, then restart the Deployment, or signal the gateway with SIGHUP from a sidecar (`shareProcessNamespace`). The gateway encrypts the data with the new key and logs `users.json is encrypted with key <id>`. Then remove the old key and reload again. A key file without the key in use stops the gateway from starting, and is refused on SIGHUP while the keys already loaded stay in use.
+- **Turning it off**: decrypt the accounts file with the gateway stopped, then upgrade with `iam.encryption` removed. See [Converting the accounts file offline](#converting-the-accounts-file-offline).
+- **Accounts on `emptyDir`**: with `iam.persistence.enabled=false` and `persistence.enabled=false` the accounts are on the pod's `emptyDir`, which is deleted with the pod, so every step that replaces the pod deletes them: the upgrade that sets or removes `iam.encryption`, with `migrate` or without it, a restart to load new keys (send SIGHUP instead), and the offline conversion below. Before such an upgrade, keep the access and secret keys of the accounts, for example by copying `users.json` out of the pod with `kubectl cp` and decrypting it with `versitygw utils decrypt-iam` if it is encrypted, and create the accounts again after it with `versitygw admin create-user`.
+- **What it does not cover**: accounts are decrypted in the gateway's memory, the root credentials stay in their own Secret, and an older copy of the encrypted file put back in place is read like the current one.
+
+### Converting the accounts file offline
+
+`versitygw utils decrypt-iam` replaces the encrypted `users.json` and its backup with their JSON, and `versitygw utils encrypt-iam` does the reverse. Do not run them in a gateway pod while the gateway serves: a gateway that changes an account during the conversion writes back the file as it read it, encrypted or not, and the next pod then does not start. Stop the gateway first, and run the conversion in a one-off pod that mounts the IAM volume and the key Secret. Below, `<fullname>` is the release name, followed by `-versitygw` unless the release name already contains it.
+
+This needs the accounts on storage that outlives the pod: an IAM PVC (`iam.persistence.enabled=true`), the data PVC, or `persistence.hostPath`. With the accounts on the pod's `emptyDir`, stopping the gateway in step 1 deletes them, so do not follow these steps; see **Accounts on `emptyDir`** above.
+
+1. Stop the gateway, and wait until none of its pods is left, terminating ones included. With `persistence.hostPath`, note the node in the `NODE` column first:
+
+   ```bash
+   kubectl get pods -l app.kubernetes.io/instance=<release> -o wide
+   kubectl scale deploy/<fullname> --replicas=0
+   kubectl get pods -l app.kubernetes.io/instance=<release>
+   ```
+
+2. Run the conversion with the gateway's image, as the user the gateway runs as (the chart's default `securityContext` below). With `iam.persistence.enabled=true` the IAM volume is the PVC `iam.persistence.claimName`, or `<fullname>-gateway-iam` when that is not set. Otherwise it is the `iam` directory of the data volume: the PVC `persistence.claimName`, or `<fullname>-data` when that is not set, or the `persistence.hostPath` directory. A hostPath is a directory on one node, so run the pod on the node noted in step 1, unless the path is the same shared storage on every node:
+
+   ```yaml
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: versitygw-decrypt-iam
+   spec:
+     restartPolicy: Never
+     # nodeName: <node>   # with persistence.hostPath, the node from step 1
+     securityContext:
+       seccompProfile:
+         type: RuntimeDefault
+     containers:
+       - name: decrypt-iam
+         image: ghcr.io/versity/versitygw:<tag>   # the gateway's image
+         securityContext:
+           allowPrivilegeEscalation: false
+           capabilities:
+             drop: ["ALL"]
+           readOnlyRootFilesystem: true
+           runAsNonRoot: true
+           runAsUser: 1000
+           runAsGroup: 1000
+         args:
+           - utils
+           - decrypt-iam
+           - --iam-dir=/mnt/iam
+           - --iam-encryption-keys=/iam-encryption-keys/iam-encryption.keys
+         volumeMounts:
+           - name: iam
+             mountPath: /mnt/iam
+             # subPath: iam   # with the accounts on the data volume
+           - name: keys
+             mountPath: /iam-encryption-keys
+             readOnly: true
+     volumes:
+       - name: iam
+         persistentVolumeClaim:
+           claimName: <fullname>-gateway-iam   # or the data PVC
+         # hostPath:                           # with persistence.hostPath, instead
+         #   path: <persistence.hostPath>      # of persistentVolumeClaim
+       - name: keys
+         secret:
+           secretName: iam-encryption-keys   # iam.encryption.existingSecret
+   ```
+
+   ```bash
+   kubectl apply -f decrypt-iam.yaml
+   kubectl get pod versitygw-decrypt-iam    # until STATUS is Completed, or Error
+   kubectl logs pod/versitygw-decrypt-iam
+   kubectl delete pod/versitygw-decrypt-iam
+   ```
+
+   The log names each file it decrypted. If the pod ends in `Error`, the log says why: once that is fixed, running the pod again finishes what the first run left undone.
+
+3. Upgrade the release with `iam.encryption` removed, and scale the Deployment back to the replicas it had, if the upgrade has not.
+
+To encrypt a volume offline instead of with `iam.encryption.migrate`, run `encrypt-iam` the same way, and upgrade with `iam.encryption` set.
 
 ## Standalone IAM Service
 
@@ -195,12 +300,13 @@ Key points:
 - **Storage**: `iamServer.storage.type` is `internal` (file-backed, needs `iamServer.persistence`, is limited to one replica, and always uses a `Recreate` rollout) or `vault` (`iamServer.storage.vault.*`, centralized and required if `iamServer.replicaCount > 1`).
 - **Separate Services**: `iamServer.service.type` applies only to the public control-plane Service. The private listener is exposed by a separate, always-`ClusterIP` Service, so selecting `NodePort` or `LoadBalancer` does not publish the private port. Enable `iamServer.tls` before exposing the public API outside a trusted network.
 - **Private mTLS endpoint**: gateways reach the standalone IAM service over a private endpoint (`iamServer.private.port`, default `7443`) that always requires mutual TLS on TCP. Provide certificates either via `existingSecret` (bring your own `tls.crt`/`tls.key`/`ca.crt`), `certificate.create=true` to auto-provision via cert-manager, or `certificate.volumeName` to mount a volume from `extraVolumes`/`iamServer.extraVolumes` that another container keeps populated (e.g. SPIFFE X509-SVIDs written by spiffe-helper).
+- **IAM TLS policy**: `iamServer.tls.minVersion` and `iamServer.tls.groups` restrict IAM's HTTPS listeners. They apply to the private mTLS endpoint even when `iamServer.tls.enabled` is `false` and the public API serves HTTP.
 - **Shared CA requirement**: when using cert-manager auto-provisioning, `iamServer.private.certificate.issuerRef` and `iam.standalone.certificate.issuerRef` **must reference the same CA-type issuer** (an `Issuer`/`ClusterIssuer` of kind `CA`, or a Vault issuer) — one that populates `ca.crt` in the resulting Secret. Both sides verify their peer using their own certificate's `ca.crt`, which only works when both certificates share the same issuing CA.
 - **External IAM service**: to point a gateway at a standalone IAM service deployed outside this chart (or by a separate chart release), set `iam.standalone.endpoint` to its `host:port` and provide the mTLS material via `iam.standalone.certificate.existingSecret`.
 - **OIDC identity providers**: `AssumeRoleWithWebIdentity` only trusts an OIDC provider reachable over verified https at a publicly routable address on the implicit `:443`. An in-cluster provider satisfies none of that, so `iamServer.oidc.allowPrivateEndpoints` permits private/loopback addresses and an explicit port (a SPIRE OIDC discovery provider on a ClusterIP `Service`), and `iamServer.oidc.allowInsecureTransport` additionally permits plaintext `http://` providers and drops TLS verification (the same provider bound to `127.0.0.1` as a sidecar). Each relaxes real protections — see the comments in `values.yaml` — so enable only the one your topology needs. `iamServer.oidc.discoveryUrls` is the narrower alternative for a provider that is public but reachable in-cluster: it moves only one provider's discovery fetch to an address you name (private addresses included, without `allowPrivateEndpoints`), while tokens keep naming their public issuer.
 - **Stateless STS sessions**: by default each session that `AssumeRole` and `AssumeRoleWithWebIdentity` issue is a record in the IAM store, limited to 1000 per role. `iamServer.sessionTokenKeys.existingSecret` names a Secret you create that holds the session token key file under `session-token.keys` (one key per line, 32 random bytes in base64), or `iamServer.sessionTokenKeys.volumeName` a volume from `iamServer.extraVolumes` that provides that file. With the keys the IAM server accepts sessions sealed into their session token, and `iamServer.statelessSessions=true` makes it issue them, so issuing a session writes nothing to storage and the per-role limit does not apply. Only the IAM server pods mount the keys; gateways never hold them. With more than one replica, roll the keys out first and set `statelessSessions` in a later upgrade, so that no replica is handed a token it has no key for. Whoever holds a key can forge a session of any role, so the chart takes no literal key value — see the comments in `values.yaml` for creating the Secret and rotating a key.
 - **WebUI access**: to manage IAM users from the WebUI, set `webui.iamGateways` to the URL a browser can reach `iamServer` on, and `iamServer.corsAllowOrigin` to the WebUI's own origin. Every WebUI call to the IAM API is cross-origin, so without `corsAllowOrigin` the browser blocks it and the WebUI's IAM navigation silently never appears.
-- **Secret rotation**: both processes re-read their TLS certificates and CA bundles, the private mTLS material on both sides included, on SIGHUP, so a certificate rotator sidecar sharing the process namespace (`shareProcessNamespace`) can rotate them in place. The IAM server re-reads its session token key file on SIGHUP as well. Environment-based credentials are read only at startup: after a referenced Secret rotates, restart both Deployments or configure a Secret-reloader controller through `deploymentAnnotations` and `iamServer.deploymentAnnotations`.
+- **Secret rotation**: both processes re-read their TLS certificates and CA bundles, the private mTLS material on both sides included, on SIGHUP, so a certificate rotator sidecar sharing the process namespace (`shareProcessNamespace`) can rotate them in place. The IAM server re-reads its session token key file on SIGHUP as well, and a gateway with `iam.encryption` its IAM encryption key file. Environment-based credentials are read only at startup: after a referenced Secret rotates, restart both Deployments or configure a Secret-reloader controller through `deploymentAnnotations` and `iamServer.deploymentAnnotations`.
 
 ## WebUI Single Sign-On
 

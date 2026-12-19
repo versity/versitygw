@@ -35,3 +35,13 @@ func renameInDir(src string, dir int, objPath string) error {
 	}
 	return nil
 }
+
+// linkInDir links src as the base name of objPath inside the directory
+// handle dir like renameInDir, but fails with EEXIST instead of replacing an
+// entry that is already there.
+func linkInDir(src string, dir int, objPath string) error {
+	if err := unix.Linkat(unix.AT_FDCWD, src, dir, filepath.Base(objPath), 0); err != nil {
+		return &os.LinkError{Op: "linkat", Old: src, New: objPath, Err: err}
+	}
+	return nil
+}
