@@ -1838,7 +1838,7 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
-	srcBucket, _, _, err := backend.ParseCopySource(*input.CopySource)
+	srcBucket, srcObj, _, err := backend.ParseCopySource(*input.CopySource)
 	if err != nil {
 		return s3response.CopyPartResult{}, err
 	}
@@ -1857,9 +1857,37 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 	}
 
 	eTag := blockIDInt32ToBase64(*input.PartNumber)
-	//TODO: handle block copy by range
-	//TODO: the action returns not implemented on azurite, maybe in production this will work?
-	_, err = client.StageBlockFromURL(ctx, eTag, *input.CopySource, nil)
+	opts := &blockblob.StageBlockFromURLOptions{}
+	if copyRange := getString(input.CopySourceRange); copyRange != "" {
+		srcClient, err := az.getBlobClient(srcBucket, srcObj)
+		if err != nil {
+			return s3response.CopyPartResult{}, err
+		}
+		props, err := srcClient.GetProperties(ctx, nil)
+		if err != nil {
+			return s3response.CopyPartResult{}, azureErrToS3Err(err)
+		}
+
+		var size int64
+		if props.ContentLength != nil {
+			size = *props.ContentLength
+		}
+		start, length, err := backend.ParseCopySourceRange(size, copyRange)
+		if err != nil {
+			return s3response.CopyPartResult{}, err
+		}
+		// an open ended range must not reach past the end of the source
+		opts.Range = blob.HTTPRange{Offset: start, Count: min(length, size-start)}
+	}
+
+	// Azure reads the source on its own, so it needs a signed URL of it
+	srcURL, err := az.copySourceURL(ctx, srcBucket, srcObj)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+
+	// Azurite doesn't implement this operation
+	_, err = client.StageBlockFromURL(ctx, eTag, srcURL, opts)
 	if err != nil {
 		return s3response.CopyPartResult{}, parseMpError(err)
 	}
