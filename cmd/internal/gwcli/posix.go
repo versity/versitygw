@@ -162,7 +162,7 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 			},
 			&cli.BoolFlag{
 				Name:        "fsync",
-				Usage:       "flush each new object's data, metadata and directory entries to stable storage before acknowledging the write (slower; acknowledged objects survive power loss)",
+				Usage:       "flush each new object's data, metadata and directory entries, and each object delete, to stable storage before acknowledging the request (slower; acknowledged objects and deletes survive power loss; metadata stored with --sidecar is not flushed)",
 				EnvVars:     []string{"VGW_FSYNC"},
 				Destination: &fsync,
 			},

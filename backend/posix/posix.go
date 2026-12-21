@@ -104,8 +104,8 @@ type Posix struct {
 	// ACL applies to it, see PosixOpts.InheritDefaultACL
 	inheritDefaultACL bool
 
-	// fsync flushes new objects to stable storage before they are
-	// acknowledged
+	// fsync flushes new objects and object deletes to stable storage before
+	// they are acknowledged
 	fsync bool
 
 	// fallocUnsupported holds bucket paths whose filesystem rejected
@@ -335,10 +335,13 @@ type PosixOpts struct {
 	InheritDefaultACL bool
 	// ForceNoCopyFileRange disables the use of io.Copy for multipart uploads parts
 	ForceNoCopyFileRange bool
-	// Fsync flushes each new object's data, metadata and directory entries
-	// to stable storage before the write is acknowledged, so an acknowledged
-	// object survives a crash or power loss. Disabled by default, which
-	// leaves durability to the filesystem's own writeback.
+	// Fsync flushes each new object's data, metadata and directory entries,
+	// and the changes of each object delete (removed directory entries,
+	// delete markers and restored versions), to stable storage before the
+	// request is acknowledged, so an acknowledged object or delete survives
+	// a crash or power loss. Metadata kept in a sidecar directory is not
+	// flushed. Disabled by default, which leaves durability to the
+	// filesystem's own writeback.
 	Fsync bool
 	// ForceNoObjLockFile is a deprecated compatibility alias for
 	// ObjectLockModeLocal.
@@ -6867,8 +6870,7 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 				isDelMarker, _ := p.isObjDeleteMarker(versionPath, *input.VersionId)
 
-				versionFile := filepath.Join(versionPath, *input.VersionId)
-				gone, err := removeVersionFile(versionFile)
+				gone, err := removeVersionFile(filepath.Join(versionPath, *input.VersionId))
 				if isErrNameTooLong(err) {
 					return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
 				}
@@ -6894,9 +6896,9 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				}
 
 				_ = p.meta.DeleteAttributes(versionPath, *input.VersionId)
-				versionBucketDir := filepath.Join(p.versioningDir, bucket)
-				p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(object), *input.VersionId))
-				if err := p.syncRemoveParent(versionFile, versionBucketDir); err != nil {
+				p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), *input.VersionId))
+				err = p.syncRemovedVersion(bucket, object, *input.VersionId)
+				if err != nil {
 					return nil, err
 				}
 
@@ -6966,6 +6968,10 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 		if err != nil {
 			return nil, fmt.Errorf("delete object etag: %w", err)
 		}
+		err = p.syncDeletedMeta(bucket, object)
+		if err != nil {
+			return nil, err
+		}
 
 		return &s3.DeleteObjectOutput{}, nil
 	}
@@ -6979,6 +6985,10 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 	}
 
 	p.removeParents(bucket, object)
+	err = p.syncRemoveParent(objpath, p.BucketPath(bucket))
+	if err != nil {
+		return nil, err
+	}
 
 	return &s3.DeleteObjectOutput{}, nil
 }
@@ -7082,7 +7092,7 @@ func (p *Posix) markDeleteMarker(bucket, object, versionId string) error {
 	// by the gateway, otherwise it's left as is.
 	now := time.Now()
 	_ = os.Chtimes(p.ObjectPath(bucket, object), now, now)
-	return nil
+	return p.syncDeletedMeta(bucket, object)
 }
 
 // maxVersionDirReadRetries bounds how many times readVersionDir retries
@@ -7423,6 +7433,10 @@ func (p *Posix) restoreNewestObjVersion(ctx context.Context, bucket, object, del
 			if err != nil {
 				return err
 			}
+			err = p.syncRemovedVersion(bucket, object, deletedVersionId)
+			if err != nil {
+				return err
+			}
 			isCurrent, err := p.isCurrentObjVersion(bucket, object, deletedVersionId)
 			if err != nil {
 				return err
@@ -7448,8 +7462,7 @@ func (p *Posix) restoreNewestObjVersion(ctx context.Context, bucket, object, del
 // the version, which is gone with it.
 func (p *Posix) removeDeletedVersionCopy(bucket, object, versionId string) error {
 	versionPath := p.genObjVersionPath(bucket, object)
-	versionFile := filepath.Join(versionPath, versionId)
-	gone, err := removeVersionFile(versionFile)
+	gone, err := removeVersionFile(filepath.Join(versionPath, versionId))
 	if gone {
 		return nil
 	}
@@ -7457,9 +7470,8 @@ func (p *Posix) removeDeletedVersionCopy(bucket, object, versionId string) error
 		return fmt.Errorf("remove obj version: %w", err)
 	}
 	_ = p.meta.DeleteAttributes(versionPath, versionId)
-	versionBucketDir := filepath.Join(p.versioningDir, bucket)
-	p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(object), versionId))
-	return p.syncRemoveParent(versionFile, versionBucketDir)
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), versionId))
+	return nil
 }
 
 // restoreObjVersion makes srcInfo, an entry of the versioning directory at
@@ -7636,10 +7648,14 @@ func (p *Posix) restoreObjVersion(ctx context.Context, bucket, object, versionPa
 		return errVersionGone
 	}
 	_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
-	versionBucketDir := filepath.Join(p.versioningDir, bucket)
-	p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(object), srcVersionId))
-	if err := p.syncRemoveParent(srcPath, versionBucketDir); err != nil {
-		return err
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(object), srcVersionId))
+	// Attributes kept by path are stored below and never flushed: flushing
+	// the removal could leave neither the version nor its attributes after a
+	// crash. The restore is completed even when the flush fails, and that
+	// error is returned after.
+	var syncErr error
+	if onFile {
+		syncErr = p.syncRemovedVersion(bucket, object, srcVersionId)
 	}
 
 	// the restored version has only its own attributes: the ones of the
@@ -7665,8 +7681,11 @@ func (p *Posix) restoreObjVersion(ctx context.Context, bucket, object, versionPa
 	if recordStat && recordErr == nil {
 		recordErr = p.recordEtagStat(etagfi, p.ObjectPath(bucket, object), bucket, object)
 	}
+	if recordErr != nil {
+		return recordErr
+	}
 
-	return recordErr
+	return syncErr
 }
 
 // metaOnFiles reports whether the metadata storer keeps the attributes of an
@@ -7686,9 +7705,18 @@ func (p *Posix) metaOnFiles() bool {
 // passed over for the next newest one, and the delete ends with
 // errObjectGone when another request makes a version current meanwhile, or
 // removes the directory.
-func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, versionId string) error {
+func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, versionId string) (err error) {
 	objpath := p.ObjectPath(bucket, key)
 	versionPath := p.genObjVersionPath(bucket, key)
+
+	// a failed flush of the removed copy doesn't keep the newest version
+	// left from being restored: it's returned once that's done
+	var syncErr error
+	defer func() {
+		if syncErr != nil {
+			err = syncErr
+		}
+	}()
 
 	// made reports that the directory was removed and made again, or
 	// cleared, by this request, or carries a version that another request
@@ -7744,6 +7772,7 @@ func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, v
 				if err != nil {
 					return err
 				}
+				syncErr = p.syncRemovedVersion(bucket, key, versionId)
 				ents = slices.DeleteFunc(ents, isCopy)
 			}
 			if len(ents) == 0 {
@@ -7751,7 +7780,7 @@ func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, v
 					p.removeParents(bucket, key)
 					return p.syncRemoveParent(objpath, p.BucketPath(bucket))
 				}
-				return p.syncObjectMeta(bucket, key)
+				return p.syncDeletedMeta(bucket, key)
 			}
 			if removed {
 				err = p.makeObjectDir(ctx, objpath)
@@ -7779,16 +7808,14 @@ func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, v
 			// that made the version current moves it out of the
 			// versioning directory: it's deleted as the current version.
 			var gone bool
-			versionFile := filepath.Join(versionPath, versionId)
-			gone, err = removeVersionFile(versionFile)
+			gone, err = removeVersionFile(filepath.Join(versionPath, versionId))
 			if err != nil {
 				return fmt.Errorf("remove obj version: %w", err)
 			}
 			if !gone {
 				_ = p.meta.DeleteAttributes(versionPath, versionId)
-				versionBucketDir := filepath.Join(p.versioningDir, bucket)
-				p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(key), versionId))
-				return p.syncRemoveParent(versionFile, versionBucketDir)
+				p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), versionId))
+				return p.syncRemovedVersion(bucket, key, versionId)
 			}
 			err = errVersionGone
 		} else {
@@ -7910,7 +7937,15 @@ func (p *Posix) restoreDirObjVersion(bucket, key, versionPath string, srcInfo fs
 		}
 	}
 
-	if err := p.syncObjectMeta(bucket, key); err != nil {
+	// The restored version keeps its last modified time. Setting it needs
+	// the directory to be owned by the gateway, otherwise it's left as is.
+	_ = os.Chtimes(p.ObjectPath(bucket, key), time.Now(), srcInfo.ModTime())
+
+	err = p.syncObjectMeta(bucket, key)
+	if IsEntryGone(err) {
+		return errObjectGone
+	}
+	if err != nil {
 		return err
 	}
 
@@ -7926,17 +7961,12 @@ func (p *Posix) restoreDirObjVersion(bucket, key, versionPath string, srcInfo fs
 		return errVersionDeleted
 	}
 	_ = p.meta.DeleteAttributes(versionPath, srcVersionId)
-	versionBucketDir := filepath.Join(p.versioningDir, bucket)
-	p.removeParents(versionBucketDir, filepath.Join(genObjVersionKey(key), srcVersionId))
-	if err := p.syncRemoveParent(srcPath, versionBucketDir); err != nil {
-		return err
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), srcVersionId))
+	if !p.metaOnFiles() {
+		// the restored attributes aren't flushed, see restoreObjVersion
+		return nil
 	}
-
-	// The restored version keeps its last modified time. Setting it needs
-	// the directory to be owned by the gateway, otherwise it's left as is.
-	_ = os.Chtimes(p.ObjectPath(bucket, key), time.Now(), srcInfo.ModTime())
-
-	return nil
+	return p.syncRemovedVersion(bucket, key, srcVersionId)
 }
 
 func (p *Posix) removeParents(bucket, object string) {
