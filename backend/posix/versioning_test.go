@@ -248,6 +248,30 @@ func TestDeleteObjectVersionAlreadyDeleted(t *testing.T) {
 	}
 }
 
+// TestDeleteNullVersionIdObjectRemovesEmptyVersionDirs checks that removing
+// the null version also removes the versioning directories it leaves empty,
+// as the other version removals do, so that they don't keep a bucket from
+// being deleted.
+func TestDeleteNullVersionIdObjectRemovesEmptyVersionDirs(t *testing.T) {
+	t.Chdir(t.TempDir())
+	p, err := New(t.TempDir(), meta.XattrMeta{}, PosixOpts{
+		ValidateBucketNames: true,
+		VersioningDir:       t.TempDir(),
+	})
+	require.NoError(t, err)
+	createTestBucket(t, p, "bucket")
+
+	versionPath := filepath.Join(p.genObjVersionPath("bucket", "obj"), nullVersionId)
+	require.NoError(t, os.MkdirAll(filepath.Dir(versionPath), 0o755))
+	require.NoError(t, os.WriteFile(versionPath, nil, 0o644))
+
+	require.NoError(t, p.deleteNullVersionIdObject("bucket", "obj"))
+	_, err = os.Stat(versionPath)
+	assert.ErrorIs(t, err, fs.ErrNotExist, "the null version")
+	_, err = os.Stat(filepath.Dir(versionPath))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "the empty version directories")
+}
+
 // TestLiveObjVersionIdObjectRemoved verifies that a version id lookup for an
 // object removed after the caller's stat reports NoSuchKey, not an internal
 // error: the object is missing, its parent directory is missing, or its

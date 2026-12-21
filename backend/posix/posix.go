@@ -1603,6 +1603,7 @@ func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 	}
 
 	_ = p.meta.DeleteAttributes(versionPath, "")
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), nullVersionId))
 	return nil
 }
 
