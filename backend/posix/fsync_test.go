@@ -639,3 +639,50 @@ func testFsyncSelfCopyInPlace(t *testing.T, replaceTags bool) {
 		t.Fatalf("at the last flush: tags stored %v, metadata stored %v", tagAtSync, metaAtSync)
 	}
 }
+
+// TestFsyncCreateBucket checks that with Fsync set CreateBucket flushes the
+// new bucket directory and the gateway root, and that without it nothing is
+// flushed.
+func TestFsyncCreateBucket(t *testing.T) {
+	for _, fsync := range []bool{false, true} {
+		name := "nofsync"
+		if fsync {
+			name = "fsync"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			p, err := New(root, meta.XattrMeta{}, PosixOpts{
+				AbsolutePaths: true,
+				Fsync:         fsync,
+			})
+			if err != nil {
+				t.Fatalf("new posix: %v", err)
+			}
+			_, dirs := recordSyncs(t)
+
+			bucket := "newbucket"
+			err = p.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: &bucket, CreateBucketConfiguration: &types.CreateBucketConfiguration{}}, []byte{})
+			if err != nil {
+				t.Fatalf("create bucket: %v", err)
+			}
+
+			if !fsync {
+				if len(*dirs) != 0 {
+					t.Fatalf("unexpected dir syncs without fsync: %v", *dirs)
+				}
+				return
+			}
+			for _, want := range []string{filepath.Join(root, bucket), root} {
+				found := false
+				for _, d := range *dirs {
+					if filepath.Clean(d) == want {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("directory %q not synced; synced: %v", want, *dirs)
+				}
+			}
+		})
+	}
+}
