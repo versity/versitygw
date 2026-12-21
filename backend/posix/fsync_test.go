@@ -17,6 +17,7 @@ package posix
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -111,6 +112,33 @@ func TestFsyncPutObject(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestFsyncCreateBucket checks that with Fsync set a new bucket directory and
+// the root directory that holds its entry are flushed.
+func TestFsyncCreateBucket(t *testing.T) {
+	for _, fsync := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fsync=%v", fsync), func(t *testing.T) {
+			root := t.TempDir()
+			p, err := New(root, meta.XattrMeta{}, PosixOpts{
+				AbsolutePaths: true,
+				Fsync:         fsync,
+			})
+			if err != nil {
+				t.Fatalf("new posix: %v", err)
+			}
+			_, dirs := recordSyncs(t)
+			createTestBucket(t, p, "bucket")
+
+			var want []string
+			if fsync {
+				want = []string{filepath.Join(root, "bucket"), root}
+			}
+			if !slices.Equal(*dirs, want) {
+				t.Fatalf("synced directories %v, want %v", *dirs, want)
+			}
+		})
 	}
 }
 

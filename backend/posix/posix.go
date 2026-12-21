@@ -1210,6 +1210,15 @@ func (p *Posix) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, a
 		}
 	}
 
+	if p.fsync {
+		if err := syncDirPath(p.BucketPath(bucket)); err != nil {
+			return fmt.Errorf("fsync bucket: %w", err)
+		}
+		if err := syncDirPath(p.rootPath()); err != nil {
+			return fmt.Errorf("fsync root directory: %w", err)
+		}
+	}
+
 	return nil
 }
 
