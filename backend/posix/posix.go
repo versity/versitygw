@@ -6818,6 +6818,18 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				return nil, err
 			}
 
+			// A delete in a suspended bucket replaces the null version
+			// with the null delete marker. The current version was
+			// archived above, so the old noncurrent null version can
+			// be removed now that the marker is in place. A failed
+			// publish leaves it as it was.
+			if p.isBucketVersioningSuspended(vStatus) {
+				err = p.deleteNullVersionIdObject(bucket, object)
+				if err != nil {
+					return nil, err
+				}
+			}
+
 			return &s3.DeleteObjectOutput{
 				DeleteMarker: getBoolPtr(true),
 				VersionId:    &versionId,
