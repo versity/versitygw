@@ -1594,12 +1594,12 @@ func genObjVersionKey(key string) string {
 func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 	versionPath := filepath.Join(p.genObjVersionPath(bucket, key), nullVersionId)
 
-	err := os.Remove(versionPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	gone, err := removeVersionFile(versionPath)
 	if err != nil {
 		return err
+	}
+	if gone {
+		return nil
 	}
 
 	_ = p.meta.DeleteAttributes(versionPath, "")
