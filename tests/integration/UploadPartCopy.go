@@ -286,6 +286,29 @@ func UploadPartCopy_copy_source_encoded_version_id_separator(s *S3Conf) error {
 			return err
 		}
 
+		if s.azureTests {
+			// the part ETag is the block id in azure, so the copied object is
+			// told by its size
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			res, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:   &bucket,
+				Key:      &dstObj,
+				UploadId: mp.UploadId,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			if len(res.Parts) != 1 {
+				return fmt.Errorf("expected 1 part, instead got %v", len(res.Parts))
+			}
+			if res.Parts[0].Size == nil || *res.Parts[0].Size != 200 {
+				return fmt.Errorf("expected the part size to be 200, the size of %q, instead got %v",
+					literalObj, res.Parts[0].Size)
+			}
+			return nil
+		}
+
 		if getString(out.CopyPartResult.ETag) != getString(r.res.ETag) {
 			return fmt.Errorf("expected the part ETag to be %q, the ETag of %q, instead got %q",
 				getString(r.res.ETag), literalObj, getString(out.CopyPartResult.ETag))
@@ -660,6 +683,8 @@ func UploadPartCopy_by_range_invalid_ranges(s *S3Conf) error {
 			"bytes=aa-12",
 			"bytes=12-aa",
 			"bytes=bb-",
+			"bytes=0-",
+			"bytes=90-",
 		} {
 			err := uploadPartCopy(rg, int32(i+1))
 			if err != nil {

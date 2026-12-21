@@ -589,14 +589,14 @@ func TestUploadPartCopy(ts *TestState) {
 	ts.Run(UploadPartCopy_exceeding_copy_source_range)
 	ts.Run(UploadPartCopy_greater_range_than_obj_size)
 	ts.Run(UploadPartCopy_by_range_success)
+	ts.Run(UploadPartCopy_should_copy_the_checksum)
+	ts.Run(UploadPartCopy_should_not_copy_the_checksum)
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
-		ts.Run(UploadPartCopy_should_copy_the_checksum)
-		ts.Run(UploadPartCopy_should_not_copy_the_checksum)
 		ts.Run(UploadPartCopy_should_calculate_the_checksum)
-		ts.Run(UploadPartCopy_conditional_reads)
-		ts.Run(UploadPartCopy_conditional_reads_date_formats)
 	}
+	ts.Run(UploadPartCopy_conditional_reads)
+	ts.Run(UploadPartCopy_conditional_reads_date_formats)
 	ts.Run(UploadPartCopy_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_incorrect_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_non_empty_body)
@@ -1162,14 +1162,7 @@ func TestFullFlow(ts *TestState) {
 	TestDeleteObjectTagging(ts)
 	TestCreateMultipartUpload(ts)
 	TestUploadPart(ts)
-	// UploadPartCopy maps to Azure StageBlockFromURL, which Azurite does not
-	// implement (returns HTTP 500 InternalError), so the group is skipped in
-	// Azure full-flow. The backend now returns a populated, quoted CopyPartResult
-	// ETag (consistent with UploadPart/ListParts); that path is exercised against
-	// real Azure rather than Azurite.
-	if !ts.conf.azureTests {
-		TestUploadPartCopy(ts)
-	}
+	TestUploadPartCopy(ts)
 	TestListParts(ts)
 	TestGetPart(ts)
 	TestListMultipartUploads(ts)
@@ -2251,11 +2244,7 @@ func TestAccessControl(ts *TestState) {
 	ts.Run(AccessControl_user_PutBucketAcl_with_policy_access)
 	ts.Run(AccessControl_copy_object_with_starting_slash_for_user)
 	ts.Run(AccessControl_UploadPartCopy_malformed_upload_id_without_source_access)
-	// UploadPartCopy maps to Azure StageBlockFromURL, which Azurite does
-	// not implement.
-	if !ts.conf.azureTests {
-		ts.Run(AccessControl_copy_source_version_id_explicit_deny)
-	}
+	ts.Run(AccessControl_copy_source_version_id_explicit_deny)
 	if ts.conf.versioningEnabled {
 		ts.Run(AccessControl_copy_source_version_needs_get_object_version)
 	}
