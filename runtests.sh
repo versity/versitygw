@@ -88,7 +88,7 @@ ECHO "Running the sdk test over https"
 # The gateway closes the connection after every response unless keep-alive
 # is enabled, and over TLS each new connection costs a full handshake. The
 # http stages keep the default, the https ones run with keep-alive.
-GOCOVERDIR=/tmp/https.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" --keep-alive -p :7071 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG /tmp/gw &
+GOCOVERDIR=/tmp/https.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" --tls-min-version 1.3 --tls-groups secp256r1 --keep-alive -p :7071 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG /tmp/gw &
 GW_HTTPS_PID=$!
 
 sleep 1
@@ -274,62 +274,137 @@ fi
 
 kill $GW_LB_ALL_PID
 
+ECHO "Running the gateway iam tests with an encrypted internal IAM"
+# The internal IAM service keeps its accounts file encrypted. It gets an IAM
+# directory of its own, since the other stages share an unencrypted one, and
+# starts on an accounts file that is not encrypted yet, which it has to
+# encrypt before it serves anything.
+# port: 7078
+rm -rf /tmp/gw-iam-encrypted
+mkdir /tmp/gw-iam-encrypted
+openssl rand -base64 32 > /tmp/gw-iam-encrypted.keys
+echo '{"accessAccounts":{}}' > /tmp/gw-iam-encrypted/users.json
+
+GOCOVERDIR=/tmp/covdata ./versitygw -p :7078 -a user -s pass --iam-dir /tmp/gw-iam-encrypted --iam-encryption-keys /tmp/gw-iam-encrypted.keys --iam-encryption-migrate posix $SIDECAR_FLAG /tmp/gw &
+GW_IAM_ENCRYPTED_PID=$!
+
+sleep 1
+
+if ! kill -0 $GW_IAM_ENCRYPTED_PID; then
+	echo "encrypted internal IAM server no longer running"
+	exit 1
+fi
+
+if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7078 gw-iam; then
+	echo "gateway iam tests with an encrypted internal IAM failed"
+	kill $GW_IAM_ENCRYPTED_PID
+	exit 1
+fi
+
+kill $GW_IAM_ENCRYPTED_PID
+
+# The accounts file and its backup are each one line in the encrypted format,
+# which leaves room for nothing but a key id and the ciphertext, and decrypt
+# with the key, in a copy of the directory, to the JSON of the accounts.
+for IAM_FILE in /tmp/gw-iam-encrypted/users.json /tmp/gw-iam-encrypted/users.json.backup; do
+	if [ "$(wc -l < "$IAM_FILE")" -ne 1 ] || ! grep -qxE 'vgwiam1\.[A-Za-z0-9_-]+' "$IAM_FILE"; then
+		echo "$IAM_FILE is not encrypted"
+		exit 1
+	fi
+done
+rm -rf /tmp/gw-iam-decrypted
+cp -R /tmp/gw-iam-encrypted /tmp/gw-iam-decrypted
+if ! ./versitygw utils decrypt-iam --iam-dir /tmp/gw-iam-decrypted --iam-encryption-keys /tmp/gw-iam-encrypted.keys; then
+	echo "the encrypted internal IAM directory does not decrypt"
+	exit 1
+fi
+for IAM_FILE in /tmp/gw-iam-decrypted/users.json /tmp/gw-iam-decrypted/users.json.backup; do
+	if ! grep -q '"accessAccounts"' "$IAM_FILE"; then
+		echo "$IAM_FILE does not decrypt to the accounts"
+		exit 1
+	fi
+done
+
 ECHO "Running the s3 + standalone IAM access control tests"
 # This stage is the only one that runs two versitygw processes at once: a
 # standalone IAM service holding every user, policy and secret, and an s3
 # gateway that reaches it over mTLS for signing keys and policy decisions.
 # ports: 7080 IAM control plane, 7081 IAM private endpoint, 7082 s3 gateway
-rm -rf /tmp/s3iam /tmp/s3iamgw /tmp/s3iamcerts /tmp/s3iam.covdata /tmp/s3iamgw.covdata
-mkdir -p /tmp/s3iam /tmp/s3iamgw /tmp/s3iam.covdata /tmp/s3iamgw.covdata
+#
+# It runs twice. First the IAM service stores every session it issues, which
+# is its default. Then it issues stateless sessions, which live only in their
+# sealed session tokens: the service gets a session token key and
+# --stateless-sessions, and the tests are told which key file it uses, which
+# turns on the tests that only apply to stateless sessions.
+rm -rf /tmp/s3iamcerts /tmp/s3iam.covdata /tmp/s3iamgw.covdata
+mkdir -p /tmp/s3iam.covdata /tmp/s3iamgw.covdata
 
 # The gateway verifies the IAM service's certificate normally, with no
 # hostname override, so the server certificate needs an IP SAN matching the
 # --iam-standalone-endpoint host.
 ./genmtlscerts.sh /tmp/s3iamcerts 127.0.0.1
 
-GOCOVERDIR=/tmp/s3iam.covdata ./versitygw --health /healthz -p :7080 -a user -s pass iam \
-	--dir /tmp/s3iam \
-	--private-ports 127.0.0.1:7081 \
-	--private-cert /tmp/s3iamcerts/iam-server.pem \
-	--private-cert-key /tmp/s3iamcerts/iam-server.key \
-	--private-client-ca /tmp/s3iamcerts/ca.pem &
-IAM_PID=$!
+openssl rand -base64 32 > /tmp/s3iamcerts/session-token.keys
 
-sleep 2
+for S3IAM_SESSIONS in stored stateless; do
+	echo "Running them with $S3IAM_SESSIONS sessions"
+	S3IAM_SESSION_FLAGS=""
+	S3IAM_TEST_FLAGS=""
+	if [ "$S3IAM_SESSIONS" = "stateless" ]; then
+		S3IAM_SESSION_FLAGS="--session-token-keys /tmp/s3iamcerts/session-token.keys --stateless-sessions"
+		S3IAM_TEST_FLAGS="--iam-session-token-keys /tmp/s3iamcerts/session-token.keys"
+	fi
 
-if ! kill -0 $IAM_PID; then
-	echo "standalone IAM service no longer running"
-	exit 1
-fi
+	rm -rf /tmp/s3iam /tmp/s3iamgw
+	mkdir -p /tmp/s3iam /tmp/s3iamgw
 
-# The tests change access keys and policies and expect the very next request
-# to see the change, which a cached signing key or policy decision would hide.
-GOCOVERDIR=/tmp/s3iamgw.covdata ./versitygw -p :7082 -a user -s pass \
-	--iam-cache-disable \
-	--iam-standalone-endpoint 127.0.0.1:7081 \
-	--iam-standalone-client-cert /tmp/s3iamcerts/gw-client.pem \
-	--iam-standalone-client-cert-key /tmp/s3iamcerts/gw-client.key \
-	--iam-standalone-server-ca /tmp/s3iamcerts/ca.pem \
-	posix $SIDECAR_FLAG /tmp/s3iamgw &
-GW_S3IAM_PID=$!
+	GOCOVERDIR=/tmp/s3iam.covdata ./versitygw --health /healthz -p :7080 -a user -s pass iam \
+		--dir /tmp/s3iam \
+		--private-ports 127.0.0.1:7081 \
+		--private-cert /tmp/s3iamcerts/iam-server.pem \
+		--private-cert-key /tmp/s3iamcerts/iam-server.key \
+		--private-client-ca /tmp/s3iamcerts/ca.pem \
+		$S3IAM_SESSION_FLAGS &
+	IAM_PID=$!
 
-sleep 2
+	sleep 2
 
-if ! kill -0 $GW_S3IAM_PID; then
-	echo "s3 gateway backed by standalone IAM no longer running"
-	kill $IAM_PID
-	exit 1
-fi
+	if ! kill -0 $IAM_PID; then
+		echo "standalone IAM service no longer running"
+		exit 1
+	fi
 
-if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7082 --iam-endpoint http://127.0.0.1:7080 s3-iam; then
-	echo "s3 + standalone IAM access control tests failed"
+	# The tests change access keys and policies and expect the very next request
+	# to see the change, which a cached signing key or policy decision would hide.
+	GOCOVERDIR=/tmp/s3iamgw.covdata ./versitygw -p :7082 -a user -s pass \
+		--iam-cache-disable \
+		--iam-standalone-endpoint 127.0.0.1:7081 \
+		--iam-standalone-client-cert /tmp/s3iamcerts/gw-client.pem \
+		--iam-standalone-client-cert-key /tmp/s3iamcerts/gw-client.key \
+		--iam-standalone-server-ca /tmp/s3iamcerts/ca.pem \
+		posix $SIDECAR_FLAG /tmp/s3iamgw &
+	GW_S3IAM_PID=$!
+
+	sleep 2
+
+	if ! kill -0 $GW_S3IAM_PID; then
+		echo "s3 gateway backed by standalone IAM no longer running"
+		kill $IAM_PID
+		exit 1
+	fi
+
+	if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7082 --iam-endpoint http://127.0.0.1:7080 $S3IAM_TEST_FLAGS s3-iam; then
+		echo "s3 + standalone IAM access control tests failed with $S3IAM_SESSIONS sessions"
+		kill $GW_S3IAM_PID
+		kill $IAM_PID
+		exit 1
+	fi
+
+	# Both must be gone before the next round binds the same ports.
 	kill $GW_S3IAM_PID
 	kill $IAM_PID
-	exit 1
-fi
-
-kill $GW_S3IAM_PID
-kill $IAM_PID
+	wait $GW_S3IAM_PID $IAM_PID
+done
 
 exit 0
 

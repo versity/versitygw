@@ -80,47 +80,6 @@ func PutObject_dir_obj_with_data(s *S3Conf) error {
 	})
 }
 
-func PutObject_with_slashes(s *S3Conf) error {
-	testName := "PutObject_with_slashes"
-	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
-		objs, err := putObjects(s3client, []string{
-			"/obj", "foo//bar", "/foo/baz/bar", "////////bar", "foo//////quxx",
-		}, bucket)
-		if err != nil {
-			return err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		res, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket: &bucket,
-		})
-		cancel()
-		if err != nil {
-			return err
-		}
-
-		// it's en expected bahvior in posix to normalize the object pahts,
-		// by removing multiple slashes
-		normalizedObjs := []string{
-			"bar",
-			"foo/bar",
-			"foo/baz/bar",
-			"foo/quxx",
-			"obj",
-		}
-
-		for i := range objs {
-			objs[i].Key = &normalizedObjs[i]
-		}
-
-		if !compareObjects(objs, res.Contents) {
-			return fmt.Errorf("expected the objects to be %vß, instead got %v",
-				objStrings(objs), objStrings(res.Contents))
-		}
-
-		return nil
-	})
-}
-
 func PutObject_windows_reserved_names(s *S3Conf) error {
 	testName := "PutObject_windows_reserved_names"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -825,6 +784,115 @@ func PutObject_race_with_sibling_version_deletes(s *S3Conf) error {
 				}
 			}
 			return nil
+		})
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
+// DeleteObject_race_with_version_deletes races, on each key, the deletes of
+// its latest and its previous version, a put of a new version followed by
+// the delete of that version, and listings of the versions of the key.
+// Deleting the latest version restores the previous one in its place while
+// the other requests remove or replace the versions it reads, and the
+// listings read the versions and the directories of the key while they are
+// removed. Every request must succeed. Every other key is a directory object.
+// The versions left of the key, if any, are listed and deleted after: one
+// left without a current version isn't listed, and keeps the bucket from
+// being deleted.
+func DeleteObject_race_with_version_deletes(s *S3Conf) error {
+	testName := "DeleteObject_race_with_version_deletes"
+	const workers, iterations, listers = 8, 10, 2
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return raceWorkers(workers, iterations, func(w, i int) error {
+			// the key is alone in its parent directory, which is removed
+			// with its last version
+			key := fmt.Sprintf("race/%d/obj-%d", w, i)
+			var data []byte
+			if i%2 == 1 {
+				key += "/"
+			} else {
+				data = siblingRaceData(key)
+			}
+
+			put := func() (string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				defer cancel()
+				out, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket: &bucket,
+					Key:    &key,
+					Body:   bytes.NewReader(data),
+				})
+				if err != nil {
+					return "", fmt.Errorf("put %v: %w", key, err)
+				}
+				return getString(out.VersionId), nil
+			}
+			del := func(versionId string) error {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				defer cancel()
+				_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:    &bucket,
+					Key:       &key,
+					VersionId: &versionId,
+				})
+				if err != nil {
+					return fmt.Errorf("delete %v version %v: %w", key, versionId, err)
+				}
+				return nil
+			}
+
+			var versions []string
+			for range 2 {
+				versionId, err := put()
+				if err != nil {
+					return err
+				}
+				versions = append(versions, versionId)
+			}
+
+			var writers errgroup.Group
+			writers.Go(func() error { return del(versions[1]) })
+			writers.Go(func() error { return del(versions[0]) })
+			writers.Go(func() error {
+				versionId, err := put()
+				if err != nil {
+					return err
+				}
+				return del(versionId)
+			})
+
+			done := make(chan struct{})
+			var readers errgroup.Group
+			for range listers {
+				readers.Go(func() error {
+					for {
+						select {
+						case <-done:
+							return nil
+						default:
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+						_, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+							Bucket: &bucket,
+							Prefix: &key,
+						})
+						cancel()
+						if err != nil {
+							return fmt.Errorf("list object versions %v: %w", key, err)
+						}
+					}
+				})
+			}
+			err := writers.Wait()
+			close(done)
+			if lerr := readers.Wait(); err == nil {
+				err = lerr
+			}
+			if err != nil {
+				return err
+			}
+
+			// remove the versions of the key that are left, if any
+			return deleteKeyVersions(s3client, bucket, key)
 		})
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
@@ -1715,6 +1783,260 @@ func UploadPartCopy_dot_segment_copy_source(s *S3Conf) error {
 			cancel()
 			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, test.object)); err != nil {
 				return fmt.Errorf("%v: %w", test.copySource, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// emptySegmentKeys name the object "foo/bar", or the directory object
+// "foo/", once posix resolves their empty segments.
+var emptySegmentKeys = []string{
+	"foo//bar",
+	"foo//////bar",
+	"/foo/bar",
+	"////////foo/bar",
+	"/foo//bar",
+	"foo/bar//",
+	"foo//",
+	"/foo/",
+}
+
+// S3 takes the empty segments of repeated and leading slashes as part of the
+// key, so "foo//bar" and "/foo/bar" are objects of their own, but posix
+// stores an object at the path of its key, which would resolve them to the
+// object "foo/bar". Such keys are rejected.
+func PutObject_empty_segment_key(s *S3Conf) error {
+	testName := "PutObject_empty_segment_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "foo/bar"
+		objs, err := putObjects(s3client, []string{obj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range emptySegmentKeys {
+			_, err := putObjectWithData(10, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			}, s3client)
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrBadRequest)); err != nil {
+				return fmt.Errorf("%v: %w", key, err)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if !compareObjects(objs, res.Contents) {
+			return fmt.Errorf("expected the objects to be %v, instead got %v",
+				objStrings(objs), objStrings(res.Contents))
+		}
+
+		return nil
+	})
+}
+
+func GetObject_empty_segment_key(s *S3Conf) error {
+	testName := "GetObject_empty_segment_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		_, err := putObjects(s3client, []string{"foo/", "foo/bar"}, bucket)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range emptySegmentKeys {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrBadRequest)); err != nil {
+				return fmt.Errorf("get %v: %w", key, err)
+			}
+
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			cancel()
+			if err == nil {
+				return fmt.Errorf("head %v: expected the request to fail", key)
+			}
+			if err := checkSdkApiErr(err, "BadRequest"); err != nil {
+				return fmt.Errorf("head %v: %w", key, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func DeleteObject_empty_segment_key(s *S3Conf) error {
+	testName := "DeleteObject_empty_segment_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		objs := []string{"foo/", "foo/bar"}
+		_, err := putObjects(s3client, objs, bucket)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range emptySegmentKeys {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrBadRequest)); err != nil {
+				return fmt.Errorf("%v: %w", key, err)
+			}
+		}
+
+		for _, key := range objs {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("head %v: %w", key, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func PostObject_empty_segment_key(s *S3Conf) error {
+	testName := "PostObject_empty_segment_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		for _, obj := range emptySegmentKeys {
+			resp, err := sendPostObject(PostRequestConfig{
+				bucket:      bucket,
+				key:         obj,
+				s3Conf:      s,
+				fileContent: []byte("data"),
+			})
+			if err != nil {
+				return err
+			}
+
+			if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrBadRequest)); err != nil {
+				return fmt.Errorf("%v: %w", obj, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func DeleteObjects_empty_segment_key(s *S3Conf) error {
+	testName := "DeleteObjects_empty_segment_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		objs := []string{"foo/", "foo/bar", "other-obj"}
+		_, err := putObjects(s3client, objs, bucket)
+		if err != nil {
+			return err
+		}
+
+		// A request holding any of the keys is rejected as a whole, so its
+		// valid key isn't deleted either.
+		for _, key := range emptySegmentKeys {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				Bucket: &bucket,
+				Delete: &types.Delete{
+					Objects: []types.ObjectIdentifier{
+						{Key: getPtr("other-obj")},
+						{Key: &key},
+					},
+				},
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrBadRequest)); err != nil {
+				return fmt.Errorf("key %q: %w", key, err)
+			}
+		}
+
+		for _, key := range objs {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("head %v: %w", key, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func CopyObject_empty_segment_copy_source(s *S3Conf) error {
+	testName := "CopyObject_empty_segment_copy_source"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		_, err := putObjects(s3client, []string{"foo/", "foo/bar"}, bucket)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range emptySegmentKeys {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:     &bucket,
+				Key:        getPtr("obj"),
+				CopySource: getPtr(bucket + "/" + key),
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, key)); err != nil {
+				return fmt.Errorf("%v: %w", key, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func UploadPartCopy_empty_segment_copy_source(s *S3Conf) error {
+	testName := "UploadPartCopy_empty_segment_copy_source"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		_, err := putObjects(s3client, []string{"foo/", "foo/bar"}, bucket)
+		if err != nil {
+			return err
+		}
+
+		// A malformed upload ID would be rejected before the copy source
+		// is checked.
+		mp, err := createMp(s3client, bucket, "obj")
+		if err != nil {
+			return err
+		}
+
+		partNumber := int32(1)
+		for _, key := range emptySegmentKeys {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        getPtr("obj"),
+				UploadId:   mp.UploadId,
+				CopySource: getPtr(bucket + "/" + key),
+				PartNumber: &partNumber,
+			})
+			cancel()
+			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, key)); err != nil {
+				return fmt.Errorf("%v: %w", key, err)
 			}
 		}
 

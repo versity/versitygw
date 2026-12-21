@@ -1917,12 +1917,13 @@ func (s *VaultStore) CreateSession(ctx context.Context, session types.Session) (
 
 	path := s.sessionsPath() + "/" + session.AccessKeyId
 
-	// Pin the secret's own TTL to the session's expiration via Vault's
-	// native KV v2 delete_version_after metadata, so an expired session is
-	// eventually purged from storage by Vault itself even if GetSession is
-	// never called again for it (e.g. a session minted once and never
-	// reused) — GetSession's own expired-session delete only reclaims
-	// storage for sessions someone actually looks up again.
+	// Pin the secret's own TTL to the end of the session's retention (its
+	// expiration plus ExpiredSessionRetention) via Vault's native KV v2
+	// delete_version_after metadata, so a session past its retention is
+	// eventually purged from storage by Vault itself even if it is never
+	// looked up again (e.g. a session minted once and never reused) —
+	// GetSession's own delete only reclaims storage for sessions someone
+	// actually looks up again.
 	//
 	// This must happen *before* the version below is written: Vault
 	// computes a version's deletion_time from whatever delete_version_after
@@ -1933,7 +1934,7 @@ func (s *VaultStore) CreateSession(ctx context.Context, session types.Session) (
 	// scheduled for deletion, while one written after was). Best-effort: a
 	// failure here still leaves a fully functional (if not self-cleaning)
 	// session, so it's logged rather than failing the create.
-	if err := s.setSessionTTL(path, session.Expiration); err != nil {
+	if err := s.setSessionTTL(path, session.Expiration.Add(ExpiredSessionRetention)); err != nil {
 		debuglogger.Logf("failed to set Vault session TTL metadata for access key %q: %v", session.AccessKeyId, err)
 	}
 
@@ -1954,10 +1955,10 @@ func (s *VaultStore) CreateSession(ctx context.Context, session types.Session) (
 }
 
 // setSessionTTL sets path's KV v2 delete_version_after metadata to the
-// duration remaining until expiration, so Vault purges the version itself
-// once it's expired.
-func (s *VaultStore) setSessionTTL(path string, expiration time.Time) error {
-	ttl := time.Until(expiration)
+// duration remaining until deleteAt, so Vault purges the version itself
+// then.
+func (s *VaultStore) setSessionTTL(path string, deleteAt time.Time) error {
+	ttl := time.Until(deleteAt)
 	if ttl <= 0 {
 		ttl = time.Second
 	}
@@ -2006,14 +2007,14 @@ func (s *VaultStore) GetSession(_ context.Context, accessKeyID string) (*types.S
 	}
 
 	session, err := parseVaultSession(resp.Data.Data, accessKeyID)
-	if err == nil && session.Expiration.After(time.Now().UTC()) {
+	if err == nil && sessionRetained(session, time.Now().UTC()) {
 		cloned := session
 		return &cloned, nil
 	}
 
-	// Readable but our own Expiration field says it's past due anyway
-	// (should be rare/racy, since setSessionTTL pins Vault's own TTL to
-	// this same value) — purge now rather than waiting on Vault.
+	// Unparseable, or readable past its retention anyway (CreateSession
+	// stores a session even when setSessionTTL fails, and Vault then never
+	// deletes it on its own) — purge now rather than leaving it.
 	s.purgeSession(accessKeyID)
 	return nil, iamutil.ErrSessionNotFound
 }

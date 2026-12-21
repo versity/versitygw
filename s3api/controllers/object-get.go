@@ -364,39 +364,41 @@ func (c S3ApiController) GetObjectAttributes(ctx fiber.Ctx) (*Response, error) {
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
 	isPublicBucket := utils.ContextKeyPublicBucket.IsSet(ctx)
 
-	if err := utils.ValidateVersionId(ctx); err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
+	errResponse := &Response{
+		MetaOpts: &MetaOptions{
+			BucketOwner: parsedAcl.Owner,
+		},
 	}
 
-	err := c.verifyAccess(ctx, auth.AccessOptions{
+	if err := utils.ValidateVersionId(ctx); err != nil {
+		return errResponse, err
+	}
+
+	// The attributes action is checked before the object is looked up, and
+	// the read action only once the object turns out to exist. Both are
+	// evaluated in a single pass, and the read denial is held until then.
+	attributesAction, readAction := auth.ObjectAttributesActions(versionId)
+	accessOpts := auth.AccessOptions{
 		Acl:             parsedAcl,
 		AclPermission:   auth.PermissionRead,
 		IsRoot:          isRoot,
 		Acc:             acct,
 		Bucket:          bucket,
 		Object:          key,
-		Actions:         auth.ObjectAttributesActions(versionId),
+		Actions:         []auth.Action{attributesAction, readAction},
 		IsPublicRequest: isPublicBucket,
-	})
+	}
+	denials, err := c.verifyActionsAccess(ctx, accessOpts)
 	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
+		return errResponse, err
+	}
+	if denials[attributesAction] != nil {
+		return errResponse, denials[attributesAction]
 	}
 
 	ssec, err := c.parseSSECHeaders(ctx)
 	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
+		return errResponse, err
 	}
 
 	var maxParts *int32
@@ -409,11 +411,7 @@ func (c S3ApiController) GetObjectAttributes(ctx fiber.Ctx) (*Response, error) {
 	// parse the object attributes
 	attrs, err := utils.ParseObjectAttributes(ctx)
 	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
+		return errResponse, err
 	}
 
 	objAttrs := make([]types.ObjectAttributes, 0, len(attrs))
@@ -433,6 +431,21 @@ func (c S3ApiController) GetObjectAttributes(ctx fiber.Ctx) (*Response, error) {
 			MaxParts:             maxParts,
 			VersionId:            &versionId,
 		})
+	// A missing key or version, and a delete marker named by the versionId,
+	// are reported as such to a caller allowed to list the bucket, whether
+	// or not the read action is allowed, and as AccessDenied otherwise.
+	// Anything else the backend returns needs the read action.
+	if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) ||
+		errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchVersion)) ||
+		errors.Is(err, s3err.GetAPIError(s3err.ErrMethodNotAllowed)) {
+		accessOpts.Object = ""
+		accessOpts.Actions = []auth.Action{auth.ListBucketAction}
+		if listErr := c.verifyAccess(ctx, accessOpts); listErr != nil {
+			return errResponse, listErr
+		}
+	} else if denials[readAction] != nil {
+		return errResponse, denials[readAction]
+	}
 	if err != nil {
 		headers := map[string]*string{
 			"x-amz-version-id": res.VersionId,

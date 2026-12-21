@@ -25,3 +25,8 @@ const renameInDirSupported = false
 func renameInDir(src string, dir int, objPath string) error {
 	return errors.ErrUnsupported
 }
+
+// linkInDir is unsupported here; callers fall back to linking by path.
+func linkInDir(src string, dir int, objPath string) error {
+	return errors.ErrUnsupported
+}

@@ -263,6 +263,11 @@ func WalkVersions(ctx context.Context, fileSystem fs.FS, prefix, delimiter, keyM
 
 	walkFn := func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			// A directory removed after it was listed, or after the
+			// walk started at it, holds no keys anymore.
+			if d != nil && d.IsDir() && isDirGone(err) {
+				return fs.SkipDir
+			}
 			return err
 		}
 		if ctx.Err() != nil {

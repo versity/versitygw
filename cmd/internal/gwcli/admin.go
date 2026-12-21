@@ -36,6 +36,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/urfave/cli/v2"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/internal/netutil"
 	"github.com/versity/versitygw/s3response"
 )
 
@@ -307,7 +308,10 @@ func getAdminCreds() (string, string, error) {
 
 func initHTTPClient() *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: allowInsecure},
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: allowInsecure,
+			CurvePreferences:   netutil.SupportedTLSGroups(),
+		},
 	}
 	return &http.Client{Transport: tr}
 }

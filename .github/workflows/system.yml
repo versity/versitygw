@@ -63,6 +63,15 @@ jobs:
           name: download
           path: download
 
+      # the Go of go.mod: with GOPROXY off, the go command can't download
+      # a newer toolchain than the runner's. The module cache comes from
+      # the download job: restoring a cache of setup-go's too would clash
+      # with its read-only files.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
       - name: Restore Go dependencies
         env:
           GOPROXY: "off"

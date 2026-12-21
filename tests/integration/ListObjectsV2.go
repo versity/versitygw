@@ -509,6 +509,37 @@ func ListObjectsV2_all_objs_max_keys(s *S3Conf) error {
 	})
 }
 
+func ListObjectsV2_max_keys_0(s *S3Conf) error {
+	testName := "ListObjectsV2_max_keys_0"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		_, err := putObjects(s3client, []string{"foo", "bar", "baz"}, bucket)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:  &bucket,
+			MaxKeys: getPtr(int32(0)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Contents) > 0 {
+			return fmt.Errorf("unexpected output for list objects with max-keys 0")
+		}
+		if out.MaxKeys == nil || *out.MaxKeys != 0 {
+			return fmt.Errorf("expected max-keys to be 0, instead got %v", out.MaxKeys)
+		}
+		if out.IsTruncated == nil || *out.IsTruncated {
+			return fmt.Errorf("expected the result not to be truncated")
+		}
+
+		return nil
+	})
+}
+
 func ListObjectsV2_exceeding_max_keys(s *S3Conf) error {
 	testName := "ListObjectsV2_exceeding_max_keys"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

@@ -15,6 +15,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 
@@ -38,6 +39,13 @@ func runIAM(ctx *cli.Context) error {
 		return err
 	}
 
+	// These encrypt the accounts file of the gateway's internal IAM service.
+	// This command reads the same VGW_IAM_DIR for its own --dir, which they
+	// do not encrypt, so they are refused instead of ignored.
+	if iamEncryptionKeys != "" || iamEncryptionMigrate {
+		return fmt.Errorf("IAM encryption (--iam-encryption-keys, --iam-encryption-migrate) is only supported with the gateway's internal IAM service (--iam-dir), not with the standalone IAM service")
+	}
+
 	return embedgw.RunIAMAPI(ctx.Context, &embedgw.IAMConfig{
 		RootUserAccess:                 gwcli.RootUserAccess,
 		RootUserSecret:                 gwcli.RootUserSecret,
@@ -51,6 +59,8 @@ func runIAM(ctx *cli.Context) error {
 		KeepAlive:                      keepAlive,
 		HealthPath:                     healthPath,
 		SocketPerm:                     socketPerm,
+		TLSMinVersion:                  tlsMinVersion,
+		TLSGroups:                      tlsGroups,
 		ClientIPHeader:                 clientIPHeader,
 		TrustedProxies:                 trustedProxies,
 		PrivatePorts:                   ctx.StringSlice("private-ports"),
@@ -76,6 +86,8 @@ func runIAM(ctx *cli.Context) error {
 		OIDCAllowPrivateEndpoints:      ctx.Bool("oidc-allow-private-endpoints"),
 		OIDCAllowInsecureTransport:     ctx.Bool("oidc-allow-insecure-transport"),
 		OIDCDiscoveryURLs:              ctx.StringSlice("oidc-discovery-url"),
+		SessionTokenKeyFile:            ctx.String("session-token-keys"),
+		StatelessSessions:              ctx.Bool("stateless-sessions"),
 		CORSAllowOrigin:                corsAllowOrigin,
 		Region:                         region,
 		WebuiPorts:                     webuiPorts,

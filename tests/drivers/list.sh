@@ -15,7 +15,7 @@
 # under the License.
 
 check_prefixes_delimiters_and_keys() {
-  if ! check_param_count_gt "data file, enclosing element, individual element, prefix, delimiter, common prefixes, --, keys" 6 $#; then
+  if ! check_param_count_ge "data file, enclosing element, individual element, prefix, delimiter, common prefixes, --, keys" 6 $#; then
     return 1
   fi
   local response xml_data checking_prefixes="true" prefix_count=0 key_count=0

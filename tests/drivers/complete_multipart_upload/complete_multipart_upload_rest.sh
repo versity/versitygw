@@ -15,7 +15,7 @@
 # under the License.
 
 calculate_multipart_checksum() {
-  if ! check_param_count_gt "checksum type, part count, data file, lowercase algorithm, checksums" 4 $#; then
+  if ! check_param_count_ge "checksum type, part count, data file, lowercase algorithm, checksums" 4 $#; then
     return 1
   fi
   local checksum_type="$1" part_count="$2" data_file="$3" lowercase_algorithm="$4" checksums=("${@:5}")
@@ -74,7 +74,7 @@ complete_multipart_upload_with_checksum() {
 
 calculate_composite_checksum() {
   log 5 "algorithm: $1, checksums: ${*:2}"
-  if ! check_param_count_gt "algorithm, at least two checksums" 3 $#; then
+  if ! check_param_count_ge "algorithm, at least two checksums" 3 $#; then
     return 1
   fi
   if ! result=$(truncate -s 0 "$TEST_FILE_FOLDER/all_checksums.bin" 2>&1); then
@@ -106,7 +106,7 @@ calculate_composite_checksum() {
 }
 
 calculate_final_checksum_finish_multipart_and_check_head_object_checksum() {
-  if ! check_param_count_gt "checksum type, algorithm, data file, bucket name, key, upload ID, parts payload, checksums" 9 $#; then
+  if ! check_param_count_ge "checksum type, algorithm, data file, bucket name, key, upload ID, parts payload, checksums" 9 $#; then
     return 1
   fi
   local checksum_type="$1" checksum_algorithm="$2" data_file="$3" bucket_name="$4" key="$5" upload_id="$6" parts_payload="$7" checksums=("${@:8}")
@@ -206,9 +206,18 @@ test_multipart_upload_with_checksum_part_replacement() {
     log 2 "expected checksum mismatch (first set, idx 1 is '${flipped_checksums[1]}', second, idx 0 is '${checksums[0]}'"
   fi
 
+  if ! list_parts_rest "$bucket_name" "$file_name" "$upload_id" "list_parts_check_checksums" "--" "$bucket_name" "$file_name" "$upload_id" "$checksum_algorithm" "${checksums[@]}"; then
+    log 2 "error listing parts and checking checksums"
+    return 1
+  fi
+
   if ! calculate_final_checksum_finish_multipart_and_check_head_object_checksum "$checksum_type" "$checksum_algorithm" "$TEST_FILE_FOLDER/$file_name" \
       "$bucket_name" "$file_name" "$upload_id" "${checksums_and_payload[1]}" "${checksums[@]}"; then
     log 2 "error calculating checksum, completing multipart, and/or verifying checksum with HeadObject"
+    return 1
+  fi
+  if ! download_and_compare_file "$TEST_FILE_FOLDER/$file_name" "$bucket_name" "$file_name" "$TEST_FILE_FOLDER/${file_name}-copy"; then
+    log 2 "error downloading and comparing file"
     return 1
   fi
   return 0
@@ -365,7 +374,7 @@ upload_check_parts() {
 }
 
 perform_multipart_upload_rest_variable_parts() {
-  if ! check_param_count_gt "bucket, key, at least two part locations" 4 $#; then
+  if ! check_param_count_ge "bucket, key, at least two part locations" 4 $#; then
     return 1
   fi
   local bucket="$1" key="$2" parts=("${@:3}")

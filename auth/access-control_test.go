@@ -452,13 +452,14 @@ func TestVerifyAccess_GoneCredentialAnswersAsAuthentication(t *testing.T) {
 	}{
 		{name: "access key gone", err: ErrNoSuchUser, want: s3err.GetInvalidAccessKeyIdErr("testuser")},
 		{name: "session token gone", err: ErrInvalidSessionToken, want: s3err.GetAPIError(s3err.ErrInvalidToken)},
+		{name: "session expired", err: ErrExpiredSessionToken, want: s3err.GetExpiredTokenErr("session-token")},
 		{name: "anything else", err: storeFault, want: storeFault},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pe := newMockPolicyEvaluator(policyDecisionAllow)
 			pe.err = tt.err
-			acc := Account{Access: "testuser", Role: RoleUser}
+			acc := Account{Access: "testuser", Role: RoleUser, SessionToken: "session-token"}
 
 			err := VerifyAccess(testFiberCtx(t), noBucketPolicyBackend{}, AccessOptions{
 				Acc:     acc,

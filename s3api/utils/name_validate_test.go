@@ -22,16 +22,15 @@ import (
 
 func TestIsObjectNameValid(t *testing.T) {
 	tests := []struct {
-		name        string
-		input       string
-		want        bool // for a backend storing objects as files
-		wantDotKeys bool // for a backend storing dot segment keys
+		name         string
+		input        string
+		want         bool // for a backend storing objects as files
+		wantVerbatim bool // for a backend storing every key as given
 	}{
 		{"simple file", "file.txt", true, true},
 		{"nested file", "dir/file.txt", true, true},
-		{"absolute nested file", "/dir/file.txt", true, true},
 		{"trailing slash", "dir/", true, true},
-		{"slash prefix", "/file.txt", true, true},
+		{"nested trailing slash", "a/b/", true, true},
 		{"leading dot", ".hidden", true, true},
 		{"three dots", "...", true, true},
 		{"dots inside segments", "a..b/c.", true, true},
@@ -44,6 +43,14 @@ func TestIsObjectNameValid(t *testing.T) {
 		{"trailing dot dot", "dir/..", false, true},
 		{"escapes the bucket", "../file.txt", false, true},
 		{"escapes the bucket deeper", "dir/../../../file.txt", false, true},
+		{"slash prefix", "/file.txt", false, true},
+		{"absolute nested file", "/dir/file.txt", false, true},
+		{"slashes prefix", "////file.txt", false, true},
+		{"repeated slashes", "a//b", false, true},
+		{"many repeated slashes", "foo//////quxx", false, true},
+		{"repeated trailing slashes", "dir//", false, true},
+		{"repeated slashes before trailing slash", "a//b/", false, true},
+		{"repeated slashes and dot segment", "a//./b", false, true},
 		{"empty", "", false, false},
 		{"slash only", "/", false, false},
 		{"slashes only", "//", false, false},
@@ -54,18 +61,18 @@ func TestIsObjectNameValid(t *testing.T) {
 			if got := IsObjectNameValid(tt.input, backend.New()); got != tt.want {
 				t.Errorf("IsObjectNameValid(%q) = %v, want %v", tt.input, got, tt.want)
 			}
-			if got := IsObjectNameValid(tt.input, dotSegmentBackend{}); got != tt.wantDotKeys {
-				t.Errorf("IsObjectNameValid(%q) with dot segment keys = %v, want %v",
-					tt.input, got, tt.wantDotKeys)
+			if got := IsObjectNameValid(tt.input, verbatimKeyBackend{}); got != tt.wantVerbatim {
+				t.Errorf("IsObjectNameValid(%q) with verbatim keys = %v, want %v",
+					tt.input, got, tt.wantVerbatim)
 			}
 		})
 	}
 }
 
-// dotSegmentBackend stores keys holding "." and ".." segments, like the
-// azure and s3proxy backends.
-type dotSegmentBackend struct {
+// verbatimKeyBackend stores every key as given, like the azure and s3proxy
+// backends.
+type verbatimKeyBackend struct {
 	backend.BackendUnsupported
 }
 
-func (dotSegmentBackend) StoresDotSegmentKeys() bool { return true }
+func (verbatimKeyBackend) StoresKeysVerbatim() bool { return true }

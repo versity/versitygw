@@ -67,6 +67,17 @@ import (
 // with cluster-wide exclusion. The local mode provides only process-local
 // exclusion and is unsafe for conditional writes across gateway processes. The
 // none mode rejects conditional writes.
+//
+// The lock also serializes live-path object deletes with competing puts,
+// copies, and multipart completions: unversioned deletes, versioned deletes
+// that add a delete marker, and deletes of the current version, which restore
+// the previous version at the key. Deletes of noncurrent versions take no lock.
+// With one gateway, or flock or fcntl locks that exclude across gateways, these
+// requests don't interleave on a key. Without such a lock (local or none with
+// more than one gateway sharing the filesystem), they still succeed, without
+// internal errors or versions left out of listings, but when they race on one
+// key a version can be lost, a deleted version can come back as the current
+// one, and sidecar metadata can be left out of step with its object.
 
 const (
 	// objLockDir is the root directory holding object publish lock files.

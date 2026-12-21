@@ -17,7 +17,7 @@
 source ./tests/commands/list_buckets.sh
 
 start_versity_process() {
-  if ! check_param_count_gt "versity app index, command array" 2 $#; then
+  if ! check_param_count_ge "versity app index, command array" 2 $#; then
     exit 1
   fi
   local versity_app_index="$1" command_array=("${@:2}")
@@ -41,7 +41,7 @@ start_versity_process() {
 }
 
 build_run_and_log_command() {
-  if ! check_param_count_gt "versitygw process number (1 or 2), log file, command array" 3 $#; then
+  if ! check_param_count_ge "versitygw process number (1 or 2), log file, command array" 3 $#; then
     return 1
   fi
   local process_number="$1" log_file="$2" command_array=("${@:3}")
@@ -119,7 +119,7 @@ verify_process_started() {
 }
 
 run_versity_app_posix() {
-  if ! check_param_count_gt "access ID, secret key, versitygw app index, optional params" 3 $#; then
+  if ! check_param_count_ge "access ID, secret key, versitygw app index, optional params" 3 $#; then
     return 1
   fi
   local access_id="$1" secret_key="$2" versitygw_app_index="$3" optional_params=("${@:4}")

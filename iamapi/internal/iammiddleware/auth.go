@@ -24,6 +24,7 @@ import (
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/types"
 	"github.com/versity/versitygw/internal/httpctx"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/internal/sigv4auth"
 )
 
@@ -37,7 +38,7 @@ const (
 // counterpart for a temporary (ASIA…) session credential: it additionally
 // requires the session-token header be signed whenever it's present,
 // matching standard AWS SDK behavior — defense in depth on top of the
-// independent, access-key-bound SessionToken equality check in
+// independent check of the token against the access key in
 // resolveSessionIdentity, so the header can't be silently dropped from the
 // canonical request and left unbound to the signature.
 //
@@ -71,11 +72,14 @@ type RootCredentials struct {
 //
 // Three kinds of credential are accepted: the configured root user, a
 // long-term (AKIA…) IAM user access key, or a temporary (ASIA…) session
-// minted by AssumeRoleWithWebIdentity. Whichever it is, the resolved
-// identity (and, for a user/session, its policy documents) is stored via
-// httpctx.ContextKeyCallerIdentity for the policy middleware and controllers
-// to read back. Root bypasses the policy middleware entirely
-func VerifyIAMAuth(service string, root *RootCredentials, store iamutil.IdentityStore) fiber.Handler {
+// minted by AssumeRole or AssumeRoleWithWebIdentity. Whichever it is, the
+// resolved identity (and, for a user/session, its policy documents) is
+// stored via httpctx.ContextKeyCallerIdentity for the policy middleware and
+// controllers to read back. Root bypasses the policy middleware entirely
+//
+// keys opens the session tokens of stateless sessions, and is nil when the
+// service has none (see iamutil.ResolveSessionByToken).
+func VerifyIAMAuth(service string, root *RootCredentials, store iamutil.IdentityStore, keys *sessiontoken.Keyring) fiber.Handler {
 	return func(ctx fiber.Ctx) error {
 		authData, tdate, queryAuth, err := parseIAMAuth(ctx, service)
 		if err != nil {
@@ -101,7 +105,7 @@ func VerifyIAMAuth(service string, root *RootCredentials, store iamutil.Identity
 			return nil
 		}
 
-		identity, secret, err := resolveIdentity(ctx, store, authData, queryAuth)
+		identity, secret, err := resolveIdentity(ctx, store, keys, authData, queryAuth)
 		if err != nil {
 			return err
 		}
@@ -123,10 +127,9 @@ func VerifyIAMAuth(service string, root *RootCredentials, store iamutil.Identity
 			}
 		}
 		// The same, for the role a session credential authenticated as: this
-		// is what GetRole reports as RoleLastUsed. identity.Role is set only
-		// when the session's role still exists *and* is still the same role
-		// the session was minted against, so a session outliving its role
-		// records nothing rather than attributing its use to a same-named replacement.
+		// is what GetRole reports as RoleLastUsed. A session authenticates
+		// only while the very role it was minted against exists, so its use
+		// is never attributed to a same-named replacement.
 		if identity.Role != nil {
 			if err := store.RecordRoleUsage(ctx.Context(), identity.Role.RoleName, SigningRegion, time.Now().UTC()); err != nil {
 				debuglogger.Logf("failed to record role last-used metadata for %q: %v", identity.Role.RoleName, err)
@@ -172,13 +175,13 @@ func VerifyRootOnlySigV4(service string, root *RootCredentials) fiber.Handler {
 // parameter for exactly this. VerifyIAMAuth already rejects a security
 // token paired with any non-temporary credential (root included) before
 // this is ever reached.
-func resolveIdentity(ctx fiber.Ctx, store iamutil.IdentityStore, authData sigv4auth.AuthData, queryAuth bool) (*types.Identity, string, error) {
+func resolveIdentity(ctx fiber.Ctx, store iamutil.IdentityStore, keys *sessiontoken.Keyring, authData sigv4auth.AuthData, queryAuth bool) (*types.Identity, string, error) {
 	if store == nil {
 		return nil, "", iamerr.GetAPIError(iamerr.ErrInvalidClientTokenID)
 	}
 
 	if iamutil.IsTempAccessKeyID(authData.Access) {
-		return resolveSessionIdentity(ctx, store, authData, queryAuth)
+		return resolveSessionIdentity(ctx, store, keys, authData, queryAuth)
 	}
 
 	identity, secret, err := iamutil.ResolveUserIdentity(ctx, store, authData.Access)
@@ -189,14 +192,18 @@ func resolveIdentity(ctx fiber.Ctx, store iamutil.IdentityStore, authData sigv4a
 }
 
 // publicResolveError maps iamutil's identity-resolution sentinels onto the
-// control plane's single public-facing error, which deliberately does not
+// control plane's public-facing errors. One error deliberately does not
 // distinguish "no such identity" from "wrong token" for an unauthenticated
-// caller. Anything else is the store failing rather than a verdict on the
-// credential, so it passes through for GlobalErrorHandler to render as a
-// retryable InternalFailure.
+// caller; an expired session gets ExpiredToken, which only a caller holding
+// its token can be told. Anything else is the store failing rather than a
+// verdict on the credential, so it passes through for GlobalErrorHandler to
+// render as a retryable InternalFailure.
 func publicResolveError(err error) error {
-	if errors.Is(err, iamutil.ErrIdentityNotFound) || errors.Is(err, iamutil.ErrInvalidSessionToken) {
+	switch {
+	case errors.Is(err, iamutil.ErrIdentityNotFound), errors.Is(err, iamutil.ErrInvalidSessionToken):
 		return iamerr.GetAPIError(iamerr.ErrInvalidClientTokenID)
+	case errors.Is(err, iamutil.ErrSessionExpired):
+		return iamerr.GetAPIError(iamerr.ErrExpiredToken)
 	}
 	return err
 }
@@ -204,13 +211,13 @@ func publicResolveError(err error) error {
 // resolveSessionIdentity extracts the security token from wherever this
 // request carries it and delegates to iamutil.ResolveSessionByToken, mapping
 // its errors through publicResolveError.
-func resolveSessionIdentity(ctx fiber.Ctx, store iamutil.IdentityStore, authData sigv4auth.AuthData, queryAuth bool) (*types.Identity, string, error) {
+func resolveSessionIdentity(ctx fiber.Ctx, store iamutil.IdentityStore, keys *sessiontoken.Keyring, authData sigv4auth.AuthData, queryAuth bool) (*types.Identity, string, error) {
 	token := ctx.Get(sigv4auth.HeaderSecurityToken)
 	if queryAuth {
 		token = ctx.Query(sigv4auth.QuerySecurityToken)
 	}
 
-	identity, secret, err := iamutil.ResolveSessionByToken(ctx.Context(), store, authData.Access, token)
+	identity, secret, err := iamutil.ResolveSessionByToken(ctx.Context(), store, keys, authData.Access, token)
 	if err != nil {
 		return nil, "", publicResolveError(err)
 	}

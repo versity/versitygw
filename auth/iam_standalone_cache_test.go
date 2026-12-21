@@ -165,6 +165,40 @@ func TestStandaloneSigningKeyCacheForgetsGoneCredential(t *testing.T) {
 	calls.expect(t, private.DerivePath, 3)
 }
 
+// TestStandaloneSigningKeyCacheForgetsExpiredSession covers a session that
+// expires while its signing key is cached — the gateway's clock and the
+// service's disagree, or the request straddles the expiration: the policy
+// evaluation that finds it expired drops the key, so the next request is
+// refused at authentication with ExpiredToken.
+func TestStandaloneSigningKeyCacheForgetsExpiredSession(t *testing.T) {
+	store, sock := standaloneTestServer(t)
+	session := createStandaloneTestSession(t, store, "reader", "ASIASESSION", "sesssecret", "tok")
+	client, calls, _ := newCachingStandaloneTestClient(t, sock, time.Hour, 0)
+
+	derive := func() error {
+		_, _, err := client.DeriveSigningKey(session.AccessKeyId, session.SessionToken, cacheTestDate, cacheTestRegion, sigv4auth.ServiceS3)
+		return err
+	}
+	if err := derive(); err != nil {
+		t.Fatalf("DeriveSigningKey: %v", err)
+	}
+
+	expireStandaloneTestSession(t, store, session)
+	if err := derive(); err != nil {
+		t.Fatalf("DeriveSigningKey before anything found the session expired: %v", err)
+	}
+	calls.expect(t, private.DerivePath, 1)
+
+	_, err := client.EvaluatePolicy(session.AccessKeyId, session.SessionToken, []Action{"s3:GetObject"}, []string{"arn:aws:s3:::b/k"}, cacheTestConditionContext(time.Now()))
+	if !errors.Is(err, ErrExpiredSessionToken) {
+		t.Fatalf("EvaluatePolicy = %v, want ErrExpiredSessionToken", err)
+	}
+	if err := derive(); !errors.Is(err, ErrExpiredSessionToken) {
+		t.Fatalf("DeriveSigningKey after the evaluation = %v, want ErrExpiredSessionToken", err)
+	}
+	calls.expect(t, private.DerivePath, 2)
+}
+
 // TestStandaloneSigningKeyCacheSkipsFailures covers an access key that does
 // not exist yet: every attempt asks the IAM service again, so the key works
 // as soon as it is created.

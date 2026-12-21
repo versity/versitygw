@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +47,8 @@ import (
 // Unix seconds. A KV LIST returns names only, so putting the expiration in
 // the name is what lets one LIST of a role's directory count its active
 // sessions without reading a single session or marker: a marker whose
-// expiry has passed is skipped, as GetSession would skip its session.
+// expiry has passed is skipped, as its expired session would be, and one
+// ExpiredSessionRetention past its expiry is removed with its session.
 //
 // The count trusts the index, so the index must not miss sessions. A marker
 // is written before its session, and a mint whose marker cannot be written
@@ -67,25 +69,26 @@ import (
 // Vault's policy does not cover the index path, the count reads every
 // session, as it did before.
 //
-// Expired sessions are removed together with their markers, a few at a time
-// by the counts that come across them, and all of them by a sweep of every
-// role's directory that reconciles the index again every
+// Sessions past their retention are removed together with their markers, a
+// few at a time by the counts that come across them, and all of them by a
+// sweep of every role's directory that reconciles the index again every
 // sessionIndexSweepInterval, which reaches the roles no one assumes any more
 // and so no count visits. That keeps doing what the old count did as a side
 // effect of reading every session: Vault's delete_version_after only
-// soft-deletes an expired session's data and leaves its metadata behind, and
-// without that scan nothing would remove the metadata of a session nobody
-// looks up again.
+// soft-deletes a session's data and leaves its metadata behind, and without
+// that scan nothing would remove the metadata of a session nobody looks up
+// again.
 
 // sessionMarkerRoleField is the one field of a session marker: the role ARN
 // its directory encodes, for an operator browsing Vault. Nothing reads it.
 const sessionMarkerRoleField = "roleArn"
 
-// maxSessionPurgesPerCount bounds how many expired sessions one count
-// removes, so that the first mint after many of a role's sessions expired
-// together does not pay for removing all of them. A role's sessions expire
-// at the rate they are minted, so any bound above one per mint keeps up, and
-// what is left over is skipped as expired until a later count removes it.
+// maxSessionPurgesPerCount bounds how many sessions past their retention one
+// count removes, so that the first mint after many of a role's sessions
+// reached the end of it together does not pay for removing all of them. A
+// role's sessions reach it at the rate they are minted, so any bound above
+// one per mint keeps up, and what is left over is skipped as expired until a
+// later count removes it.
 const maxSessionPurgesPerCount = 4
 
 // sessionIndexReconcileTimeout bounds one reconcile as a whole; every Vault
@@ -127,8 +130,8 @@ func (s *VaultStore) sessionRolePath(roleArn string) string {
 
 // sessionMarkerName is the name of the marker of the session with
 // accessKeyID that expires at expiration. The expiry is rounded up to the
-// second, so a marker never says its session has expired before GetSession
-// would.
+// second, so a marker never says its session has expired before the
+// session's own Expiration does.
 func sessionMarkerName(accessKeyID string, expiration time.Time) string {
 	expiry := expiration.Unix()
 	if expiration.Nanosecond() != 0 {
@@ -154,20 +157,25 @@ func parseSessionMarkerName(name string) (accessKeyID string, expiration time.Ti
 }
 
 // splitSessionMarkers sorts the marker names in a role's directory listing
-// into the access key ids of the sessions still active at now and the names
-// of the markers that have expired. Anything else is left out of both.
-func splitSessionMarkers(names []string, now time.Time) (active, expired []string) {
+// by what their sessions are at now: the access key ids of the sessions
+// still active, and of those that have expired but are still kept (see
+// ExpiredSessionRetention), and the names of the markers whose sessions are
+// past their retention and are to be removed. Anything else is left out of
+// all three.
+func splitSessionMarkers(names []string, now time.Time) (active, retained, pastRetention []string) {
 	for _, name := range names {
 		accessKeyID, expiration, ok := parseSessionMarkerName(name)
 		switch {
 		case !ok:
 		case expiration.After(now):
 			active = append(active, accessKeyID)
+		case now.Before(expiration.Add(ExpiredSessionRetention)):
+			retained = append(retained, accessKeyID)
 		default:
-			expired = append(expired, name)
+			pastRetention = append(pastRetention, name)
 		}
 	}
-	return active, expired
+	return active, retained, pastRetention
 }
 
 // sessionIndexCall runs call against the session index path (see
@@ -272,12 +280,12 @@ func (s *VaultStore) settleFailedSessionWrite(ctx context.Context, session types
 	return nil, writeErr
 }
 
-// purgeExpiredSessions removes the expired sessions that the markers names
-// in the role directory rolePath stand for, each followed by its marker. The
-// marker goes last so that a session that could not be removed is tried
-// again by the next purge that lists it. Best-effort: an expired marker is
-// not counted whether it has been removed or not.
-func (s *VaultStore) purgeExpiredSessions(ctx context.Context, rolePath string, names []string) {
+// purgeSessionsPastRetention removes the sessions past their retention that
+// the markers names in the role directory rolePath stand for, each followed
+// by its marker. The marker goes last so that a session that could not be
+// removed is tried again by the next purge that lists it. Best-effort: an
+// expired marker is not counted whether it has been removed or not.
+func (s *VaultStore) purgeSessionsPastRetention(ctx context.Context, rolePath string, names []string) {
 	for _, name := range names {
 		accessKeyID, _, ok := parseSessionMarkerName(name)
 		if !ok {
@@ -312,8 +320,9 @@ func (s *VaultStore) activeSessionCountForRole(ctx context.Context, roleArn stri
 
 // indexedSessionCount counts roleArn's sessions that are active at now from
 // the role's directory in the index: one LIST, however many sessions are
-// stored for this role or any other. It also removes a few of the expired
-// sessions the listing turns up (see maxSessionPurgesPerCount).
+// stored for this role or any other. It also removes a few of the sessions
+// past their retention that the listing turns up (see
+// maxSessionPurgesPerCount).
 func (s *VaultStore) indexedSessionCount(ctx context.Context, roleArn string, now time.Time) (int, error) {
 	rolePath := s.sessionRolePath(roleArn)
 	names, err := s.listSessionIndex(ctx, rolePath)
@@ -321,24 +330,26 @@ func (s *VaultStore) indexedSessionCount(ctx context.Context, roleArn string, no
 		return 0, err
 	}
 
-	active, expired := splitSessionMarkers(names, now)
-	if len(expired) > maxSessionPurgesPerCount {
-		expired = expired[:maxSessionPurgesPerCount]
+	active, _, pastRetention := splitSessionMarkers(names, now)
+	if len(pastRetention) > maxSessionPurgesPerCount {
+		pastRetention = pastRetention[:maxSessionPurgesPerCount]
 	}
-	s.purgeExpiredSessions(ctx, rolePath, expired)
+	s.purgeSessionsPastRetention(ctx, rolePath, pastRetention)
 	return len(active), nil
 }
 
 // scanActiveSessionCount is the count without the index: it lists every
 // session and reads each one, at a cost that grows with the number stored
-// for every role. GetSession removes an expired session it reads, so one is
-// neither counted nor left to slow down the next scan.
+// for every role. An expired session GetSession still returns is not
+// counted, and GetSession removes one past its retention, so that one is
+// not left to slow down the next scan.
 func (s *VaultStore) scanActiveSessionCount(ctx context.Context, roleArn string) (int, error) {
 	accessKeyIDs, err := s.listSessionIDs(ctx)
 	if err != nil {
 		return 0, err
 	}
 
+	now := time.Now().UTC()
 	count := 0
 	for _, accessKeyID := range accessKeyIDs {
 		session, err := s.GetSession(ctx, accessKeyID)
@@ -348,7 +359,7 @@ func (s *VaultStore) scanActiveSessionCount(ctx context.Context, roleArn string)
 			}
 			return 0, err
 		}
-		if session.RoleArn == roleArn {
+		if session.RoleArn == roleArn && session.ActiveAt(now) {
 			count++
 		}
 	}
@@ -418,12 +429,13 @@ func (s *VaultStore) sweepSessionIndex(ctx context.Context) error {
 	return nil
 }
 
-// reconcileSessionIndex writes a marker for every active session that has
-// none: one stored by a version of this service that predates the index,
-// while Vault denied the index, or by a mint whose marker was lost. It also
-// removes every expired session it comes across, with its marker, in every
-// role's directory — including those of roles no one assumes any more, which
-// no count visits — and the metadata left by a session write that failed.
+// reconcileSessionIndex writes a marker for every session still kept, active
+// or expired, that has none: one stored by a version of this service that
+// predates the index, while Vault denied the index, or by a mint whose
+// marker was lost. It also removes every session past its retention it
+// comes across, with its marker, in every role's directory — including those
+// of roles no one assumes any more, which no count visits — and the metadata
+// left by a session write that failed.
 //
 // A session that already has a marker is not read, so once the sessions
 // stored before an upgrade are indexed, a reconcile costs a LIST per role
@@ -450,11 +462,11 @@ func (s *VaultStore) reconcileSessionIndex(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		active, expired := splitSessionMarkers(names, now)
-		for _, accessKeyID := range active {
+		active, retained, pastRetention := splitSessionMarkers(names, now)
+		for _, accessKeyID := range slices.Concat(active, retained) {
 			indexed[accessKeyID] = struct{}{}
 		}
-		s.purgeExpiredSessions(ctx, rolePath, expired)
+		s.purgeSessionsPastRetention(ctx, rolePath, pastRetention)
 	}
 
 	accessKeyIDs, err := s.listSessionIDs(ctx)
@@ -468,8 +480,11 @@ func (s *VaultStore) reconcileSessionIndex(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// GetSession also removes the session if it has expired, or if
-		// Vault has already soft-deleted it.
+		// An expired session still kept gets a marker too, which is what
+		// lets a later reconcile remove it once its retention is over
+		// without reading it again. GetSession itself removes the session
+		// if it is past its retention, or if Vault has already soft-deleted
+		// it.
 		session, err := s.GetSession(ctx, accessKeyID)
 		if errors.Is(err, iamutil.ErrSessionNotFound) {
 			continue

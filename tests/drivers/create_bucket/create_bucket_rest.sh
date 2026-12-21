@@ -190,7 +190,7 @@ setup_bucket_v3() {
 # params:  client, bucket name(s)
 # return 0 for success, 1 for failure
 setup_buckets() {
-  if ! check_param_count_gt "minimum of 1 bucket name" 1 $#; then
+  if ! check_param_count_ge "minimum of 1 bucket name" 1 $#; then
     return 1
   fi
   for name in "$@"; do
@@ -203,7 +203,7 @@ setup_buckets() {
 }
 
 setup_buckets_v2() {
-  if ! check_param_count_gt "minimum of 1 bucket name" 1 $#; then
+  if ! check_param_count_ge "minimum of 1 bucket name" 1 $#; then
     return 1
   fi
   for name in "$@"; do
@@ -216,7 +216,7 @@ setup_buckets_v2() {
 }
 
 setup_buckets_v3() {
-  if ! check_param_count_gt "minimum of 1 bucket env var" 1 $#; then
+  if ! check_param_count_ge "minimum of 1 bucket env var" 1 $#; then
     return 1
   fi
   local buckets=()
@@ -291,7 +291,7 @@ setup_bucket_object_lock_enabled() {
 }
 
 send_curl_command_create_bucket_expect_error() {
-  if ! check_param_count_gt "response code, error code, message, params" 4 $#; then
+  if ! check_param_count_ge "response code, error code, message, params" 4 $#; then
     return 1
   fi
   if ! send_curl_command_create_bucket_expect_error_callback "$1" "$2" "$3" "" "${@:4}"; then
@@ -302,7 +302,7 @@ send_curl_command_create_bucket_expect_error() {
 }
 
 send_curl_command_create_bucket_expect_error_callback() {
-  if ! check_param_count_gt "response code, error code, message, callback, params" 5 $#; then
+  if ! check_param_count_ge "response code, error code, message, callback, params" 5 $#; then
     return 1
   fi
   if ! bucket_name=$(get_bucket_name "$BUCKET_ONE_NAME" 2>&1); then
@@ -350,7 +350,7 @@ check_location_constraint_param() {
 }
 
 create_bucket_and_run_command() {
-  if ! check_param_count_gt "bucket, command, params" 2 $#; then
+  if ! check_param_count_ge "bucket, command, params" 2 $#; then
     return 1
   fi
   if ! bucket_name=$(get_bucket_name "$1" 2>&1); then

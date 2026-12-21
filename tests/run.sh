@@ -93,7 +93,7 @@ get_run_sets_and_files_if_needed() {
 
 # return 0 for complete, 1 for continue checking suites, 2 for error
 run_set_if_matching() {
-  if ! check_param_count_gt "desired run set, current run set name, current file name, test pattern (optional)" 3 $#; then
+  if ! check_param_count_ge "desired run set, current run set name, current file name, test pattern (optional)" 3 $#; then
     return 2
   fi
   local desired_run_set="$1" current_run_set="$2" current_file="$3" test_pattern="$4" bats_executable

@@ -22,7 +22,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -74,10 +73,10 @@ type S3ApiServer struct {
 	routes           []routeMount
 	middlewares      []middlewareMount
 	socketPerm       os.FileMode
+	tlsPolicy        netutil.TLSPolicy
 	wrapListener     func(net.Listener) net.Listener
 	onListen         func()
 	onListenAddrs    func(addrs []net.Addr)
-	listener         atomic.Pointer[netutil.MultiListener]
 	reporterMu       sync.Mutex
 	reporterStop     chan struct{}
 	reporterDone     chan struct{}
@@ -237,11 +236,10 @@ func New(
 	// path unescapes the url
 	app.Use("*", controllers.WrapMiddleware(middlewares.DecodeURL, l, mm))
 
-	// initialize the host-style parser before the debug logger: the logger
+	// initialize the host-style parser, which also drops the extra leading
+	// slash of a path-style path, before the debug logger: the logger
 	// recognizes uploads, whose body it must not read, by the path-style path
-	if server.Router.virtualDomain != "" {
-		app.Use("*", middlewares.HostStyleParser(server.Router.virtualDomain))
-	}
+	app.Use("*", controllers.WrapMiddleware(middlewares.HostStyleParser(server.Router.virtualDomain), l, mm))
 
 	// initialize the debug logger in debug mode
 	if debuglogger.IsDebugEnabled() {
@@ -301,6 +299,12 @@ type Option func(*S3ApiServer)
 // WithTLS sets TLS Credentials
 func WithTLS(cs *netutil.CertStorage) Option {
 	return func(s *S3ApiServer) { s.CertStorage = cs }
+}
+
+// WithTLSPolicy restricts the TLS versions and key exchanges negotiated when
+// TLS is enabled with WithTLS.
+func WithTLSPolicy(p netutil.TLSPolicy) Option {
+	return func(s *S3ApiServer) { s.tlsPolicy = p }
 }
 
 // WithAdminServer runs admin endpoints with the gateway in the same network
@@ -560,7 +564,7 @@ func (sa *S3ApiServer) ServeMultiPort(ports []string) error {
 		var err error
 
 		if sa.CertStorage != nil {
-			ln, err = netutil.NewMultiAddrTLSListener(fiber.NetworkTCP, portSpec, sa.CertStorage.GetCertificate, lnOpts)
+			ln, err = netutil.NewMultiAddrTLSListenerWithOptions(fiber.NetworkTCP, portSpec, netutil.TLSOptions{GetCertificate: sa.CertStorage.GetCertificate, Policy: sa.tlsPolicy}, lnOpts)
 		} else {
 			ln, err = netutil.NewMultiAddrListener(fiber.NetworkTCP, portSpec, lnOpts)
 		}
@@ -577,7 +581,6 @@ func (sa *S3ApiServer) ServeMultiPort(ports []string) error {
 
 	// Combine all listeners
 	finalListener := netutil.NewMultiListener(listeners...)
-	sa.listener.Store(finalListener)
 	sa.startBandwidthReporter()
 
 	if sa.onListen != nil || sa.onListenAddrs != nil {
@@ -662,13 +665,10 @@ func (sa *S3ApiServer) ShutDown() error {
 	sa.ingressLimiter.SetUnlimited(true)
 	sa.egressLimiter.SetUnlimited(true)
 
-	// fasthttp's Shutdown closes only the listeners its Serve has already
-	// registered, and the listen hooks fire before fiber calls Serve. Closing
-	// the listener here makes a ShutDown in that window stop the server too:
-	// Serve's first Accept fails and it returns.
-	if ln := sa.listener.Load(); ln != nil {
-		ln.Close()
-	}
+	// Fiber stops a Listen that hasn't reached Serve yet itself, and keeps a
+	// shutdown that finds none running for the next one, so the listener is
+	// not closed here: that would end the run first and leave the shutdown
+	// pending.
 	err := sa.app.ShutdownWithTimeout(shutDownDuration)
 	sa.stopBandwidthReporter()
 	return err

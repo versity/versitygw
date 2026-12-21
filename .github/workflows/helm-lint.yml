@@ -23,8 +23,12 @@ jobs:
             "--set iam.enabled=true --set iam.type=standalone --set iam.standalone.certificate.existingSecret=iam-client-tls --set iamServer.enabled=true --set iamServer.private.certificate.existingSecret=iam-server-tls --set networkPolicy.enabled=true"
             # cert-manager-issued mTLS, plus TLS on the public control-plane API
             "--set iam.enabled=true --set iam.type=standalone --set iam.standalone.certificate.create=true --set iam.standalone.certificate.issuerRef.name=internal-ca --set iamServer.enabled=true --set iamServer.private.certificate.create=true --set iamServer.private.certificate.issuerRef.name=internal-ca --set iamServer.tls.enabled=true --set iamServer.tls.secretName=iam-public-tls"
+            # TLS policy for private mTLS only; the public API has no TLS
+            "--set iamServer.enabled=true --set iamServer.private.certificate.existingSecret=iam-server-tls --set-string iamServer.tls.minVersion=1.3 --set iamServer.tls.groups={MLKEM1024,X25519MLKEM768}"
             # Vault storage with multiple iamServer replicas
             "--set iamServer.enabled=true --set iamServer.replicaCount=2 --set iamServer.storage.type=vault --set iamServer.storage.vault.endpointUrl=https://vault.example.test --set iamServer.storage.vault.existingSecret=vault-auth --set iamServer.storage.vault.tlsExistingSecret=vault-tls --set iamServer.private.certificate.existingSecret=iam-server-tls"
+            # stateless STS sessions, with the session token keys from a Secret
+            "--set iamServer.enabled=true --set iamServer.private.certificate.existingSecret=iam-server-tls --set iamServer.sessionTokenKeys.existingSecret=iam-session-token-keys --set iamServer.statelessSessions=true"
             # externally managed standalone IAM service (no in-chart iamServer)
             "--set iam.enabled=true --set iam.type=standalone --set iam.standalone.endpoint=iam.example.test:7443 --set iam.standalone.certificate.existingSecret=iam-client-tls"
           )
@@ -49,8 +53,16 @@ jobs:
             "--set iam.enabled=true --set iam.persistence.enabled=true --set iam.persistence.create=false --set iam.persistence.claimName=versitygw-iam"
             # internal IAM listing buckets shared through ACLs and bucket policies
             "--set iam.enabled=true --set gateway.listBucketsScope=accessible"
+            # internal IAM encrypted at rest, with the keys from a Secret
+            "--set iam.enabled=true --set iam.encryption.existingSecret=iam-encryption-keys --set iam.encryption.migrate=true"
+            # internal IAM encrypted at rest, with the keys from a volume
+            "--set iam.enabled=true --set iam.persistence.enabled=true --set iam.encryption.volumeName=iam-keys --set extraVolumes[0].name=iam-keys --set extraVolumes[0].emptyDir.medium=Memory"
             # requests signed for any region
             "--set gateway.allowAnyRegion=true"
+            # TLS with a smaller buffer for object downloads
+            "--set tls.enabled=true --set certificate.secretName=versitygw-tls --set tls.bodyBufferSize=262144"
+            # TLS with a minimum protocol version and a group allow-list
+            "--set tls.enabled=true --set certificate.secretName=versitygw-tls --set-string tls.minVersion=1.3 --set tls.groups={X25519MLKEM768,secp256r1}"
           )
 
           for scenario in "${scenarios[@]}"; do

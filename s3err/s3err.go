@@ -124,6 +124,10 @@ const (
 	ErrInvalidTagKey
 	ErrInvalidTagValue
 	ErrDuplicateTagKey
+	ErrObjectTagKeyAWSPrefix
+	ErrBucketSystemTag
+	ErrBucketTagKeyAWSPrefix
+	ErrCreateBucketTagKeyAWSPrefix
 	ErrBucketTaggingLimited
 	ErrObjectTaggingLimited
 	ErrCannotParseHTTPRequest
@@ -143,6 +147,7 @@ const (
 	ErrContentLengthMismatch
 	ErrInvalidAccessKeyID
 	ErrInvalidToken
+	ErrExpiredToken
 	ErrRequestNotReadyYet
 	ErrMissingDateHeader
 	ErrGetUploadsWithKey
@@ -211,6 +216,7 @@ const (
 	ErrRequestHeaderSectionTooLarge
 	ErrUnsupportedAuthorizationMechanism
 	ErrNoBucketInRequest
+	ErrServiceUnavailable
 
 	// Non-AWS errors
 	ErrExistingObjectIsDirectory
@@ -401,6 +407,26 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Cannot provide multiple Tags with the same key",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
+	ErrObjectTagKeyAWSPrefix: {
+		Code:           "InvalidTag",
+		Description:    "Your TagKey cannot be prefixed with aws:",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrBucketSystemTag: {
+		Code:           "InvalidTag",
+		Description:    "System tags cannot be added/updated by requester",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrBucketTagKeyAWSPrefix: {
+		Code:           "InvalidTag",
+		Description:    `Invalid Tag. Tags cannot start with "aws:"(case insensitive) unless they are System Tags that start with "aws:"(case sensitive)`,
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrCreateBucketTagKeyAWSPrefix: {
+		Code:           "InvalidTag",
+		Description:    `User-defined tag keys can't start with "aws:". This prefix is reserved for system tags. Remove "aws:" from your tag keys and try again.`,
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrBucketTaggingLimited: {
 		Code:           "BadRequest",
 		Description:    "Bucket tag count cannot be greater than 50",
@@ -459,6 +485,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrInvalidToken: {
 		Code:           "InvalidToken",
 		Description:    "The provided token is malformed or otherwise invalid.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrExpiredToken: {
+		Code:           "ExpiredToken",
+		Description:    "The provided token has expired.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrRequestNotReadyYet: {
@@ -809,6 +840,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrSlowDown: {
 		Code:           "SlowDown",
 		Description:    "Please reduce your request rate.",
+		HTTPStatusCode: http.StatusServiceUnavailable,
+	},
+	ErrServiceUnavailable: {
+		Code:           "ServiceUnavailable",
+		Description:    "Service is unable to handle request.",
 		HTTPStatusCode: http.StatusServiceUnavailable,
 	},
 	ErrMetadataTooLarge: {

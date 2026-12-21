@@ -17,7 +17,7 @@
 source ./tests/commands/list_buckets.sh
 
 bucket_exists_in_list() {
-  if ! check_param_count_gt "bucket, buckets in list" 2 $#; then
+  if ! check_param_count_ge "bucket, buckets in list" 2 $#; then
     return 1
   fi
   for bucket in "${@:2}"; do
@@ -29,7 +29,7 @@ bucket_exists_in_list() {
 }
 
 list_check_buckets_rest() {
-  if ! check_param_count_gt "expected buckets" 1 $#; then
+  if ! check_param_count_ge "expected buckets" 1 $#; then
     return 1
   fi
   if ! list_check_buckets_rest_with_params "" "$@"; then
@@ -40,7 +40,7 @@ list_check_buckets_rest() {
 }
 
 list_check_buckets_rest_with_params() {
-  if ! check_param_count_gt "params, expected buckets" 2 $#; then
+  if ! check_param_count_ge "params, expected buckets" 2 $#; then
     return 1
   fi
 
@@ -301,7 +301,7 @@ parse_and_check_time_skew_parameters() {
 }
 
 list_check_buckets_user() {
-  if ! check_param_count_gt "username, password, minimum of one bucket" 3 $#; then
+  if ! check_param_count_ge "username, password, minimum of one bucket" 3 $#; then
     return 1
   fi
   if ! list_check_buckets_rest_with_params "AWS_ACCESS_KEY_ID=$1 AWS_SECRET_ACCESS_KEY=$2" "${@:3}"; then
@@ -327,7 +327,7 @@ verify_bucket_not_in_list() {
 }
 
 list_buckets_bucket_not_in_list() {
-  if ! check_param_count_gt "bucket name, region, other params" 2 $#; then
+  if ! check_param_count_ge "bucket name, region, other params" 2 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "verify_bucket_not_in_list" "-query" "bucket-region=$2" "${@:3}" "--" "$1"; then

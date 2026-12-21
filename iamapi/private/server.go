@@ -36,6 +36,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
 	"github.com/versity/versitygw/iamapi/storage"
+	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/internal/sigv4auth"
 )
 
@@ -91,8 +92,11 @@ const (
 
 // PrivateAPI is the standalone IAM service's private endpoint set
 type PrivateAPI struct {
-	app           *fiber.App
-	store         storage.Storer
+	app   *fiber.App
+	store storage.Storer
+	// sessionKeys opens the session tokens of stateless sessions; nil when
+	// the service has no session token keys.
+	sessionKeys   *sessiontoken.Keyring
 	socketPerm    os.FileMode
 	wrapListener  func(net.Listener) net.Listener
 	quiet         bool
@@ -119,6 +123,16 @@ func WithPrivateWrapListener(wrap func(net.Listener) net.Listener) PrivateAPIOpt
 // flag so the two log streams turn on and off together.
 func WithPrivateQuiet() PrivateAPIOption {
 	return func(p *PrivateAPI) { p.quiet = true }
+}
+
+// WithPrivateSessionTokenKeys makes the private endpoints resolve stateless
+// sessions, whose session tokens carry the session sealed with one of keys.
+// It takes the same keys as iamapi.WithSessionTokenKeys, so that a session
+// the public API issued resolves here for the S3 gateway. The gateway holds
+// no key: it passes the token along with the access key, as it does for a
+// stored session, and nothing about the protocol between the two changes.
+func WithPrivateSessionTokenKeys(keys *sessiontoken.Keyring) PrivateAPIOption {
+	return func(p *PrivateAPI) { p.sessionKeys = keys }
 }
 
 // WithPrivateServerVersion sets the build version the version endpoint

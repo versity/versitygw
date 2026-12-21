@@ -117,6 +117,7 @@ var bucketPolicyConditionKeys = map[string]conditionKeyRule{
 	"aws:username":           {appliesTo: anyAction},
 	"aws:userid":             {appliesTo: anyAction},
 	"aws:multifactorauthage": {appliesTo: anyAction},
+	"aws:tokenissuetime":     {appliesTo: anyAction},
 
 	// Keys describing how the request was signed. AWS accepts these with
 	// any action as well.

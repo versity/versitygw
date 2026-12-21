@@ -55,7 +55,7 @@ head_object_rest_expect_success() {
 }
 
 head_object_rest_expect_success_callback() {
-  if ! check_param_count_gt "bucket, object, env vars, callback, params (optional)" 4 $#; then
+  if ! check_param_count_ge "bucket, object, env vars, callback, params (optional)" 4 $#; then
     return 1
   fi
   local bucket="$1" object="$2" param_env_vars="$3" callback="$4" params=("${@:5}")

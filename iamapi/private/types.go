@@ -44,11 +44,21 @@ type DeriveSigningKeyRequest struct {
 // session. A gateway that reuses the derived key must stop at Expiration.
 // An older service leaves it out, and a gateway then does not reuse a
 // session's key at all.
+//
+// TokenIssueTime is when a session was issued, and is set only for a
+// session. It is the session's aws:TokenIssueTime, which the gateway needs
+// for evaluating bucket policies itself; identity policies get it from this
+// service. An older gateway ignores it. An older service leaves it out, and
+// a gateway then knows a session's issue time only to be unknown, and
+// evaluates a bucket-policy statement that tests it the way that cannot
+// grant more than the statement would: a Deny as if its test held and an
+// Allow as if it failed.
 type DeriveSigningKeyResponse struct {
-	DerivedKey   []byte    `json:"derivedKey"`
-	PrincipalArn string    `json:"principalArn,omitempty"`
-	RoleArn      string    `json:"roleArn,omitempty"`
-	Expiration   time.Time `json:"expiration,omitzero"`
+	DerivedKey     []byte    `json:"derivedKey"`
+	PrincipalArn   string    `json:"principalArn,omitempty"`
+	RoleArn        string    `json:"roleArn,omitempty"`
+	Expiration     time.Time `json:"expiration,omitzero"`
+	TokenIssueTime time.Time `json:"tokenIssueTime,omitzero"`
 }
 
 // ResolvePrincipalsRequest asks whether each string is a principal an S3

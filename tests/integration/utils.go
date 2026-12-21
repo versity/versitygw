@@ -388,6 +388,17 @@ func presignedAuthHandler(s *S3Conf, testName string, handler func(client *s3.Pr
 }
 
 func createSignedReq(method, endpoint, path, access, secret, service, region, overrideSha256 string, body []byte, date time.Time, headers map[string]string) (*http.Request, error) {
+	header := http.Header{}
+	for key, val := range headers {
+		header.Add(key, val)
+	}
+
+	return createSignedReqWithHeader(method, endpoint, path, access, secret, service, region, overrideSha256, body, date, header)
+}
+
+// createSignedReqWithHeader is createSignedReq for requests which repeat a
+// header line
+func createSignedReqWithHeader(method, endpoint, path, access, secret, service, region, overrideSha256 string, body []byte, date time.Time, headers http.Header) (*http.Request, error) {
 	req, err := http.NewRequest(method, fmt.Sprintf("%v/%v", endpoint, path), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to send the request: %w", err)
@@ -407,8 +418,10 @@ func createSignedReq(method, endpoint, path, access, secret, service, region, ov
 	if service == "s3" {
 		req.Header.Set("X-Amz-Content-Sha256", hexPayload)
 	}
-	for key, val := range headers {
-		req.Header.Add(key, val)
+	for key, vals := range headers {
+		for _, val := range vals {
+			req.Header.Add(key, val)
+		}
 	}
 
 	signErr := signer.SignHTTP(req.Context(), aws.Credentials{AccessKeyID: access, SecretAccessKey: secret}, req, hexPayload, service, region, date)
@@ -1793,6 +1806,11 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 	preEpoch := time.Unix(-1, 0)
 	etag := obj.res.ETag
 	etagTrimmed := strings.Trim(*etag, `"`)
+	listLast := `"invalid_etag", ` + *etag
+	listFirst := *etag + `,"invalid_etag"`
+	listNoMatch := `"invalid_etag", "other_etag"`
+	listStar := `"invalid_etag", *`
+	weak := `W/"` + etagTrimmed + `"`
 
 	// the object hasn't been modified since its Last-Modified date
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
@@ -1963,6 +1981,23 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		{nil, getPtr("*"), nil, &before, errIfUnmodSince},
 		{getPtr("invalid_etag"), getPtr("*"), nil, nil, errIfMatch},
 
+		// lists of ETags and weak validators
+		{&listLast, nil, nil, nil, nil},
+		{&listFirst, nil, nil, nil, nil},
+		{&listNoMatch, nil, nil, nil, errIfMatch},
+		{&listStar, nil, nil, nil, nil},
+		{&weak, nil, nil, nil, nil},
+		{nil, &listLast, nil, nil, errIfNoneMatch},
+		{nil, &listFirst, nil, nil, errIfNoneMatch},
+		{nil, &listNoMatch, nil, nil, nil},
+		{nil, &listStar, nil, nil, errIfNoneMatch},
+		{nil, &weak, nil, nil, errIfNoneMatch},
+		{&listLast, getPtr("invalid_etag"), nil, nil, nil},
+		{getPtr("invalid_etag"), &listLast, nil, nil, errIfMatch},
+		{etag, &listLast, nil, nil, errIfNoneMatch},
+		{&listLast, etag, nil, nil, errIfNoneMatch},
+		{&listNoMatch, etag, nil, nil, errIfMatch},
+
 		// dates equal to Last-Modified
 		{nil, nil, nil, &lastModified, nil},
 		{nil, nil, &lastModified, nil, errIfModSince},
@@ -2017,6 +2052,46 @@ func testCopySourcePreconditions(s *S3Conf, s3client *s3.Client, bucket, path st
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("test case %d failed: expected the copy to succeed, instead got %v: %s",
 				i, resp.StatusCode, body)
+		}
+	}
+
+	// the SDK sends a single header line, so sign raw requests repeating the
+	// header, one ETag per line
+	srcPath := fmt.Sprintf("%s/%s", bucket, key)
+	for i, test := range []struct {
+		header string
+		status int
+		err    s3err.S3Error
+	}{
+		{"X-Amz-Copy-Source-If-Match", http.StatusOK, nil},
+		{"X-Amz-Copy-Source-If-None-Match", http.StatusPreconditionFailed, errIfNoneMatch},
+	} {
+		header := http.Header{}
+		header.Set("X-Amz-Copy-Source", srcPath)
+		header.Add(test.header, `"invalid_etag"`)
+		header.Add(test.header, *etag)
+
+		req, err := createSignedReqWithHeader(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+			"s3", s.awsRegion, "", nil, time.Now(), header)
+		if err != nil {
+			return fmt.Errorf("repeated header lines test case %d: %w", i, err)
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("repeated header lines test case %d: %w", i, err)
+		}
+
+		if test.err != nil {
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("repeated header lines test case %d failed: %w", i, err)
+			}
+			continue
+		}
+
+		resp.Body.Close()
+		if resp.StatusCode != test.status {
+			return fmt.Errorf("repeated header lines test case %d failed: expected status %d, instead got %d",
+				i, test.status, resp.StatusCode)
 		}
 	}
 
@@ -2356,6 +2431,11 @@ func containsTag(tag types.Tag, list []types.Tag) bool {
 	return false
 }
 
+// allUsersGroupURI names the AllUsers group in a grant
+const allUsersGroupURI = "http://acs.amazonaws.com/groups/global/AllUsers"
+
+// compareGrants reports whether two grant lists are equal, grantees named by
+// ID or by URI alike
 func compareGrants(grts1, grts2 []types.Grant) bool {
 	if len(grts1) != len(grts2) {
 		return false
@@ -2365,7 +2445,10 @@ func compareGrants(grts1, grts2 []types.Grant) bool {
 		if grt.Permission != grts2[i].Permission {
 			return false
 		}
-		if *grt.Grantee.ID != *grts2[i].Grantee.ID {
+		if getString(grt.Grantee.ID) != getString(grts2[i].Grantee.ID) {
+			return false
+		}
+		if getString(grt.Grantee.URI) != getString(grts2[i].Grantee.URI) {
 			return false
 		}
 		if grt.Grantee.Type != grts2[i].Grantee.Type {
@@ -3037,6 +3120,13 @@ func genRandString(length int) string {
 	return string(result)
 }
 
+// waitUntilPast returns once the clock has passed t.
+func waitUntilPast(t time.Time) {
+	if d := time.Until(t); d >= 0 {
+		time.Sleep(d + 100*time.Millisecond)
+	}
+}
+
 const (
 	credAccess int = iota
 	credDate
@@ -3368,6 +3458,80 @@ func createDeleteMarker(client *s3.Client, bucket, object string) (string, error
 	}
 
 	return *out.VersionId, nil
+}
+
+// createDeletedVersions puts versions of obj, deletes some of them and returns
+// the version ids which don't refer to any version of obj anymore.
+func createDeletedVersions(s3client *s3.Client, bucket, obj, otherObj string) ([]string, error) {
+	versions, err := createObjVersions(s3client, bucket, obj, 3)
+	if err != nil {
+		return nil, err
+	}
+	otherVersions, err := createObjVersions(s3client, bucket, otherObj, 1)
+	if err != nil {
+		return nil, err
+	}
+
+	deleteObj := func(versionId *string) (*s3.DeleteObjectOutput, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		defer cancel()
+		return s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:    &bucket,
+			Key:       &obj,
+			VersionId: versionId,
+		})
+	}
+
+	// a non-latest version and the latest one
+	nonLatest, latest := versions[0].VersionId, versions[2].VersionId
+	for _, versionId := range []*string{nonLatest, latest} {
+		if _, err := deleteObj(versionId); err != nil {
+			return nil, err
+		}
+	}
+
+	// a delete marker
+	markerId, err := createDeleteMarker(s3client, bucket, obj)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := deleteObj(&markerId); err != nil {
+		return nil, err
+	}
+
+	return []string{
+		getString(nonLatest),
+		getString(latest),
+		markerId,
+		// obj has no null version
+		"null",
+		// a version id of another key
+		getString(otherVersions[0].VersionId),
+	}, nil
+}
+
+func listAllObjVersions(s3client *s3.Client, bucket string) (*s3.ListObjectVersionsOutput, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		Bucket: &bucket,
+	})
+}
+
+func checkObjVersionsUnchanged(s3client *s3.Client, bucket string, before *s3.ListObjectVersionsOutput) error {
+	after, err := listAllObjVersions(s3client, bucket)
+	if err != nil {
+		return err
+	}
+	if !compareVersions(before.Versions, after.Versions) {
+		return fmt.Errorf("expected the object versions to be %v, instead got %v",
+			before.Versions, after.Versions)
+	}
+	if !compareDelMarkers(before.DeleteMarkers, after.DeleteMarkers) {
+		return fmt.Errorf("expected the delete markers to be %v, instead got %v",
+			before.DeleteMarkers, after.DeleteMarkers)
+	}
+	return nil
 }
 
 // objDataLen returns the data length to upload for key: a directory
@@ -5289,6 +5453,53 @@ func getStoredContentEncoding(s3client *s3.Client, bucket, object string) (strin
 	return *out.ContentEncoding, nil
 }
 
+// multipartFormBody returns a multipart/form-data body with a text field and
+// a file part, as a browser or fetch(FormData) builds one, and its
+// Content-Type, boundary included.
+func multipartFormBody() ([]byte, string, error) {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	if err := w.WriteField("key", "value"); err != nil {
+		return nil, "", err
+	}
+	part, err := w.CreateFormFile("file", "file.bin")
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := part.Write([]byte("file content")); err != nil {
+		return nil, "", err
+	}
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+
+	return body.Bytes(), w.FormDataContentType(), nil
+}
+
+// checkObjectDataAndContentType checks that an object holds data and that its
+// stored Content-Type is contentType.
+func checkObjectDataAndContentType(s3client *s3.Client, bucket, key string, data []byte, contentType string) error {
+	if err := checkObjectData(s3client, bucket, key, "", data); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	out, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if got := getString(out.ContentType); got != contentType {
+		return fmt.Errorf("expected the stored Content-Type of %v to be %q, instead got %q",
+			key, contentType, got)
+	}
+
+	return nil
+}
+
 // Settings of the races between uploads and deletes of objects that share
 // their parent directories. A delete only removes a directory that no other
 // object is in, so the workers share their directories in pairs: with more
@@ -5325,6 +5536,48 @@ func raceWorkers(workers, iterations int, fn func(worker, iteration int) error) 
 		})
 	}
 	return eg.Wait()
+}
+
+// deleteKeyVersions deletes every version and delete marker of key
+func deleteKeyVersions(s3client *s3.Client, bucket, key string) error {
+	for range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket: &bucket,
+			Prefix: &key,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("list object versions %v: %w", key, err)
+		}
+		var versionIds []*string
+		for _, v := range out.Versions {
+			if getString(v.Key) == key {
+				versionIds = append(versionIds, v.VersionId)
+			}
+		}
+		for _, v := range out.DeleteMarkers {
+			if getString(v.Key) == key {
+				versionIds = append(versionIds, v.VersionId)
+			}
+		}
+		if len(versionIds) == 0 {
+			return nil
+		}
+		for _, versionId := range versionIds {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket:    &bucket,
+				Key:       &key,
+				VersionId: versionId,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("delete %v version %v: %w", key, getString(versionId), err)
+			}
+		}
+	}
+	return fmt.Errorf("versions of %v are still listed after their deletes", key)
 }
 
 // siblingRaceData returns the data uploaded at key: it differs per key, so
@@ -5896,4 +6149,14 @@ func sendGetPartRequest(s *S3Conf, bucket, key, query string, headers map[string
 	}
 
 	return s.httpClient.Do(req)
+}
+
+// overLimitTags returns 51 bucket tags, the last one with the given key
+func overLimitTags(key string) []types.Tag {
+	tags := make([]types.Tag, 0, 51)
+	for i := range 50 {
+		tags = append(tags, types.Tag{Key: getPtr(fmt.Sprintf("key-%v", i)), Value: getPtr("value")})
+	}
+
+	return append(tags, types.Tag{Key: &key, Value: getPtr("value")})
 }

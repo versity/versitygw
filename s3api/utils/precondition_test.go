@@ -76,6 +76,36 @@ func TestParseHTTPDate(t *testing.T) {
 	}
 }
 
+func TestParseETagListHeader(t *testing.T) {
+	str := func(v string) *string { return &v }
+
+	tests := []struct {
+		name   string
+		header string
+		values []string
+		want   *string
+	}{
+		{name: "absent", header: "If-Match"},
+		{name: "empty line", header: "If-Match", values: []string{""}},
+		{name: "single quoted", header: "If-Match", values: []string{`"abc"`}, want: str("abc")},
+		{name: "repeated lines", header: "If-None-Match", values: []string{`"abc"`, `"def"`}, want: str(`abc","def`)},
+		{name: "empty line skipped", header: "If-Match", values: []string{"", "abc", "", "def"}, want: str("abc,def")},
+		{name: "copy source prefix", header: preconditionPrefix(WithCopySource()) + "If-Match", values: []string{"abc", "def"}, want: str("abc,def")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := fiber.New()
+			ctx := app.AcquireCtx(&fasthttp.RequestCtx{})
+			defer app.ReleaseCtx(ctx)
+			for _, v := range tt.values {
+				ctx.Request().Header.Add(tt.header, v)
+			}
+
+			assert.Equal(t, tt.want, parseETagListHeader(ctx, tt.header))
+		})
+	}
+}
+
 func TestParseIfMatchSize(t *testing.T) {
 	size := func(n int64) *int64 { return &n }
 

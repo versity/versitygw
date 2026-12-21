@@ -44,6 +44,7 @@ type S3AdminServer struct {
 	maxConnections  int
 	maxRequests     int
 	socketPerm      os.FileMode
+	tlsPolicy       netutil.TLSPolicy
 	wrapListener    func(net.Listener) net.Listener
 	pathPrefix      string
 	allowAnyRegion  bool
@@ -164,6 +165,12 @@ func WithAdminSrvTLS(cs *netutil.CertStorage) AdminOpt {
 	return func(s *S3AdminServer) { s.CertStorage = cs }
 }
 
+// WithAdminTLSPolicy restricts the TLS versions and key exchanges negotiated
+// when TLS is enabled with WithAdminSrvTLS.
+func WithAdminTLSPolicy(p netutil.TLSPolicy) AdminOpt {
+	return func(s *S3AdminServer) { s.tlsPolicy = p }
+}
+
 // WithQuiet silences default logging output
 func WithAdminQuiet() AdminOpt {
 	return func(s *S3AdminServer) { s.quiet = true }
@@ -261,7 +268,7 @@ func (sa *S3AdminServer) ServeMultiPort(ports []string) error {
 		var err error
 
 		if sa.CertStorage != nil {
-			ln, err = netutil.NewMultiAddrTLSListener(fiber.NetworkTCP, portSpec, sa.CertStorage.GetCertificate, netutil.ListenerOptions{SocketPerm: sa.socketPerm, WrapListener: sa.wrapListener})
+			ln, err = netutil.NewMultiAddrTLSListenerWithOptions(fiber.NetworkTCP, portSpec, netutil.TLSOptions{GetCertificate: sa.CertStorage.GetCertificate, Policy: sa.tlsPolicy}, netutil.ListenerOptions{SocketPerm: sa.socketPerm, WrapListener: sa.wrapListener})
 		} else {
 			ln, err = netutil.NewMultiAddrListener(fiber.NetworkTCP, portSpec, netutil.ListenerOptions{SocketPerm: sa.socketPerm, WrapListener: sa.wrapListener})
 		}

@@ -862,6 +862,60 @@ func TestWalkPrefixDirRemovedDuringWalk(t *testing.T) {
 	}
 }
 
+// readDirGoneFS fails ReadDir of a directory with err, as if the directory
+// was removed after the walk found it.
+type readDirGoneFS struct {
+	fstest.MapFS
+	dir string
+	err error
+}
+
+func (r readDirGoneFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if name == r.dir {
+		return nil, r.err
+	}
+	return r.MapFS.ReadDir(name)
+}
+
+// TestWalkVersionsDirRemovedDuringWalk checks that a directory removed after
+// the walk found it, under the directory the walk starts at or that one
+// itself, holds no keys instead of failing the listing.
+func TestWalkVersionsDirRemovedDuringWalk(t *testing.T) {
+	for name, readErr := range map[string]error{
+		"enoent":  fs.ErrNotExist,
+		"enotdir": syscall.ENOTDIR,
+	} {
+		for _, tc := range []struct {
+			prefix string
+			want   []string
+		}{
+			{"", []string{"a/", "b"}},
+			{"a/", []string{"a/"}},
+		} {
+			t.Run(name+" prefix "+tc.prefix, func(t *testing.T) {
+				fSys := readDirGoneFS{
+					MapFS: fstest.MapFS{"a/file": {}, "b": {}},
+					dir:   "a",
+					err:   &fs.PathError{Op: "open", Path: "a", Err: readErr},
+				}
+
+				res, err := backend.WalkVersions(context.Background(), fSys, tc.prefix, "", "", "", 1000,
+					getVersionsTestFunc, backend.SkipDirs{})
+				if err != nil {
+					t.Fatalf("walk versions: %v", err)
+				}
+				var keys []string
+				for _, v := range res.ObjectVersions {
+					keys = append(keys, *v.Key)
+				}
+				if !slices.Equal(keys, tc.want) {
+					t.Fatalf("expected keys %v, got %v", tc.want, keys)
+				}
+			})
+		}
+	}
+}
+
 func TestWalkDirectoryErrSkipObjContinues(t *testing.T) {
 	fSys := fstest.MapFS{
 		"a/file1.txt": {},

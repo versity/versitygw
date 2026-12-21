@@ -73,6 +73,7 @@ const (
 	actPutUserPolicy    = "iam:PutUserPolicy"
 	actCreateUser       = "iam:CreateUser"
 	actGetRole          = "iam:GetRole"
+	actListRoles        = "iam:ListRoles"
 	actListRolePolicies = "iam:ListRolePolicies"
 )
 

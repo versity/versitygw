@@ -152,7 +152,7 @@ get_bucket_policy_rest() {
 }
 
 get_bucket_policy_rest_go() {
-  if ! check_param_count_gt "bucket, params (optional)" 1 $#; then
+  if ! check_param_count_ge "bucket, params (optional)" 1 $#; then
     return 1
   fi
   local bucket="$1" params=("${@:2}")

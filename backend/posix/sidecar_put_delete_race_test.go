@@ -28,6 +28,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/backend/meta"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
@@ -40,10 +41,9 @@ type pauseMeta struct {
 	afterStoreAttr    string
 	beforeDeleteAttrs bool
 
-	once        sync.Once
-	releaseOnce sync.Once
-	entered     chan struct{}
-	release     chan struct{}
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
 }
 
 func newPauseMeta(base meta.MetadataStorer) *pauseMeta {
@@ -58,12 +58,6 @@ func (m *pauseMeta) pause() {
 	m.once.Do(func() {
 		close(m.entered)
 		<-m.release
-	})
-}
-
-func (m *pauseMeta) releaseNow() {
-	m.releaseOnce.Do(func() {
-		close(m.release)
 	})
 }
 
@@ -101,7 +95,7 @@ func assertSerialized(t *testing.T, p *Posix, hook *pauseMeta, first, second fun
 
 	var secondDone chan error
 	cleanup := func() {
-		hook.releaseNow()
+		close(hook.release)
 		if firstDone != nil {
 			<-firstDone
 		}
@@ -133,7 +127,7 @@ func assertSerialized(t *testing.T, p *Posix, hook *pauseMeta, first, second fun
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	hook.releaseNow()
+	close(hook.release)
 	firstErr := <-firstDone
 	secondErr := <-secondDone
 	p.meta = prevMeta
@@ -221,7 +215,6 @@ func TestConditionalDeleteVsOverwritePreservesReplacement(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					key := "dir/" + tc.name
 					delKey := tc.prefix + key
-					p.meta = partETagsMeta{baseMeta}
 					seedOut, err := testPut(p, bucket, key, []byte("old"), nil, nil)
 					if err != nil {
 						t.Fatalf("seed put: %v", err)
@@ -266,6 +259,63 @@ func TestConditionalDeleteVsOverwritePreservesReplacement(t *testing.T) {
 	}
 }
 
+func TestSuspendedConditionalNullDeleteVsOverwritePreservesReplacement(t *testing.T) {
+	ctx := context.Background()
+	const bucket = "suspended-cond-overwrite-bucket"
+
+	for mode, mkMeta := range metaModes(t) {
+		t.Run(mode, func(t *testing.T) {
+			p := newVersionedTestPosix(t, mkMeta)
+			defer p.Shutdown()
+			createTestBucket(t, p, bucket)
+			if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusSuspended); err != nil {
+				t.Fatalf("PutBucketVersioning(Suspended): %v", err)
+			}
+			baseMeta := p.meta.Unwrap()
+
+			const key = "dir/obj"
+			if _, err := testPut(p, bucket, key, []byte("old"), nil, nil); err != nil {
+				t.Fatalf("seed put: %v", err)
+			}
+
+			hook := newPauseMeta(baseMeta)
+			hook.afterRetrieveAttr = etagkey
+
+			var putOut s3response.PutObjectOutput
+			delErr, putErr := assertSerialized(t, p, hook,
+				func() error {
+					_, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+						Bucket:      aws.String(bucket),
+						Key:         aws.String(key),
+						VersionId:   aws.String(nullVersionId),
+						IfMatchSize: aws.Int64(int64(len("old"))),
+					})
+					return err
+				},
+				func() error {
+					var err error
+					putOut, err = testPut(p, bucket, key, []byte("newer"), nil, nil)
+					return err
+				},
+			)
+			if delErr != nil {
+				t.Fatalf("DeleteObject: %v", delErr)
+			}
+			if putErr != nil {
+				t.Fatalf("PutObject: %v", putErr)
+			}
+
+			gotBody, gotETag := getTestObject(t, p, bucket, key)
+			if !bytes.Equal(gotBody, []byte("newer")) {
+				t.Fatalf("GetObject body = %q, want %q", gotBody, "newer")
+			}
+			if gotETag != putOut.ETag {
+				t.Fatalf("GetObject ETag = %q, want %q", gotETag, putOut.ETag)
+			}
+		})
+	}
+}
+
 func TestSidecarPutDeletePreservesMetadata(t *testing.T) {
 	ctx := context.Background()
 	p := newTestPosix(t, metaModes(t)["sidecar"])
@@ -292,7 +342,6 @@ func TestSidecarPutDeletePreservesMetadata(t *testing.T) {
 
 	t.Run("put-paused-after-meta-store", func(t *testing.T) {
 		const key = "prefix/put-paused"
-		p.meta = partETagsMeta{baseMeta}
 		if _, err := testPut(p, bucket, key, []byte("initial"), nil, nil); err != nil {
 			t.Fatalf("seed put: %v", err)
 		}
@@ -331,7 +380,6 @@ func TestSidecarPutDeletePreservesMetadata(t *testing.T) {
 
 	t.Run("delete-paused-before-meta-delete", func(t *testing.T) {
 		const key = "prefix/del-paused"
-		p.meta = partETagsMeta{baseMeta}
 		if _, err := testPut(p, bucket, key, []byte("initial"), nil, nil); err != nil {
 			t.Fatalf("seed put: %v", err)
 		}

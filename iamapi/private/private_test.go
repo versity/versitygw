@@ -267,6 +267,188 @@ func TestPrivateAPIDeriveSigningKeySessionToken(t *testing.T) {
 	}
 }
 
+// TestPrivateAPISessionOfDeletedRole confirms a session's access key stops
+// existing once its role is deleted, on every endpoint the S3 gateway uses:
+// derive-signing-key and evaluate-policy answer NoSuchIdentity, which the
+// gateway reports as InvalidAccessKeyId just as AWS S3 does, and
+// resolve-identity no longer finds the key. Recreating the role under the
+// same name, which gives it a new RoleID, does not bring the session back.
+func TestPrivateAPISessionOfDeletedRole(t *testing.T) {
+	p, store := newTestServer(t)
+	role := createTestRole(t, store, "doomed", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`)
+	session := createTestSessionForRole(t, store, role, "ASIADOOMEDSESSION", "sessionsecret", "doomed-token", "")
+	date := time.Now().UTC().Format(sigv4auth.YYYYMMDD)
+
+	post := func(t *testing.T, path string, req any) (int, string) {
+		t.Helper()
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		resp := doPrivateRequest(t, p, http.MethodPost, path, testRoot.Access, testRoot.Secret, body)
+		return resp.StatusCode, readBody(t, resp)
+	}
+	derive := DeriveSigningKeyRequest{AccessKeyID: session.AccessKeyId, SessionToken: session.SessionToken, Date: date, Region: "us-east-1", Service: "s3"}
+	evaluate := EvaluatePolicyRequest{AccessKeyID: session.AccessKeyId, SessionToken: session.SessionToken, Actions: []string{"s3:GetObject"}, Resources: []string{"arn:aws:s3:::bucket/obj"}}
+	resolve := ResolveIdentityRequest{AccessKeyIDs: []string{session.AccessKeyId}}
+
+	requireNoSuchIdentity := func(t *testing.T, path string, req any) {
+		t.Helper()
+		status, raw := post(t, path, req)
+		if status != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want %d; body=%s", path, status, http.StatusForbidden, raw)
+		}
+		var errBody struct{ Code, Reason string }
+		if err := json.Unmarshal([]byte(raw), &errBody); err != nil {
+			t.Fatalf("unmarshal error body %s: %v", raw, err)
+		}
+		if errBody.Code != CodeNoSuchIdentity || errBody.Reason != "" {
+			t.Fatalf("%s error code = %q, reason = %q; want %q and none", path, errBody.Code, errBody.Reason, CodeNoSuchIdentity)
+		}
+	}
+	resolved := func(t *testing.T) ResolvedIdentity {
+		t.Helper()
+		status, raw := post(t, ResolveIdentityPath, resolve)
+		if status != http.StatusOK {
+			t.Fatalf("resolve-identity status = %d, body=%s", status, raw)
+		}
+		var out ResolveIdentityResponse
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if len(out.Identities) != 1 {
+			t.Fatalf("Identities = %+v, want 1 entry", out.Identities)
+		}
+		return out.Identities[0]
+	}
+	requireGone := func(t *testing.T) {
+		t.Run("derive-signing-key", func(t *testing.T) { requireNoSuchIdentity(t, DerivePath, derive) })
+		t.Run("evaluate-policy", func(t *testing.T) { requireNoSuchIdentity(t, EvaluatePath, evaluate) })
+		t.Run("resolve-identity", func(t *testing.T) {
+			if got := resolved(t); got.Found {
+				t.Fatalf("resolve-identity = %+v, want the key not found", got)
+			}
+		})
+	}
+
+	t.Run("while the role exists", func(t *testing.T) {
+		if status, raw := post(t, DerivePath, derive); status != http.StatusOK {
+			t.Fatalf("derive-signing-key status = %d, body=%s", status, raw)
+		}
+		if got := evaluateAs(t, p, evaluate); len(got.Decisions) != 1 || len(got.Decisions[0]) != 1 || got.Decisions[0][0] != DecisionAllow {
+			t.Fatalf("evaluate-policy decisions = %v, want allow", got.Decisions)
+		}
+		if got := resolved(t); !got.Found || got.Kind != KindSession {
+			t.Fatalf("resolve-identity = %+v, want the session found", got)
+		}
+	})
+
+	if err := store.DeleteRolePolicy(context.Background(), role.RoleName, "P"); err != nil {
+		t.Fatalf("DeleteRolePolicy: %v", err)
+	}
+	if err := store.DeleteRole(context.Background(), role.RoleName); err != nil {
+		t.Fatalf("DeleteRole: %v", err)
+	}
+	t.Run("after the role was deleted", requireGone)
+
+	if _, err := store.CreateRole(context.Background(), types.Role{
+		RoleName:   role.RoleName,
+		Path:       role.Path,
+		RoleID:     role.RoleID + "RECREATED",
+		Arn:        role.Arn,
+		CreateDate: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("CreateRole: %v", err)
+	}
+	t.Run("after the role was recreated", requireGone)
+}
+
+// TestPrivateAPIExpiredSession covers a session used after it expired. With
+// its own token, the endpoints that authenticate with it answer
+// NoSuchIdentity with ReasonExpiredToken, which the S3 gateway turns into
+// ExpiredToken and an older gateway, not reading the reason, into the
+// InvalidAccessKeyId it always answered. Any other token is InvalidToken, as
+// for an active session, and once the store no longer keeps the session's
+// record it is plainly NoSuchIdentity. resolve-identity, which describes
+// identities rather than authenticating them, never finds it.
+func TestPrivateAPIExpiredSession(t *testing.T) {
+	p, store := newTestServer(t)
+	role := createTestRole(t, store, "lapsed", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`)
+	newSession := func(accessKeyID string, expiration time.Time) types.Session {
+		session := types.Session{
+			AccessKeyId:     accessKeyID,
+			SecretAccessKey: "sessionsecret",
+			SessionToken:    "token-" + accessKeyID,
+			RoleArn:         role.Arn,
+			RoleName:        role.RoleName,
+			RoleID:          role.RoleID,
+			RoleSessionName: "testsession",
+			CreateDate:      expiration.Add(-time.Hour),
+			Expiration:      expiration,
+		}
+		if _, err := store.CreateSession(context.Background(), session); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		return session
+	}
+	expired := newSession("ASIAEXPIREDSESSION", time.Now().UTC().Add(-time.Minute))
+	pastRetention := newSession("ASIAPASTRETENTION", time.Now().UTC().Add(-storage.ExpiredSessionRetention-time.Minute))
+	date := time.Now().UTC().Format(sigv4auth.YYYYMMDD)
+
+	requireError := func(t *testing.T, path string, req any, wantCode, wantReason string) {
+		t.Helper()
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		resp := doPrivateRequest(t, p, http.MethodPost, path, testRoot.Access, testRoot.Secret, body)
+		raw := readBody(t, resp)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want %d; body=%s", path, resp.StatusCode, http.StatusForbidden, raw)
+		}
+		var errBody struct{ Code, Reason string }
+		if err := json.Unmarshal([]byte(raw), &errBody); err != nil {
+			t.Fatalf("unmarshal error body %s: %v", raw, err)
+		}
+		if errBody.Code != wantCode || errBody.Reason != wantReason {
+			t.Fatalf("%s error code = %q, reason = %q; want %q, %q", path, errBody.Code, errBody.Reason, wantCode, wantReason)
+		}
+	}
+	derive := func(session types.Session, token string) DeriveSigningKeyRequest {
+		return DeriveSigningKeyRequest{AccessKeyID: session.AccessKeyId, SessionToken: token, Date: date, Region: "us-east-1", Service: "s3"}
+	}
+	evaluate := func(session types.Session, token string) EvaluatePolicyRequest {
+		return EvaluatePolicyRequest{AccessKeyID: session.AccessKeyId, SessionToken: token, Actions: []string{"s3:GetObject"}, Resources: []string{"arn:aws:s3:::bucket/obj"}}
+	}
+
+	t.Run("derive-signing-key", func(t *testing.T) {
+		requireError(t, DerivePath, derive(expired, expired.SessionToken), CodeNoSuchIdentity, ReasonExpiredToken)
+	})
+	t.Run("evaluate-policy", func(t *testing.T) {
+		requireError(t, EvaluatePath, evaluate(expired, expired.SessionToken), CodeNoSuchIdentity, ReasonExpiredToken)
+	})
+	t.Run("wrong token", func(t *testing.T) {
+		requireError(t, DerivePath, derive(expired, pastRetention.SessionToken), CodeInvalidToken, "")
+		requireError(t, EvaluatePath, evaluate(expired, "other"), CodeInvalidToken, "")
+	})
+	t.Run("past its retention", func(t *testing.T) {
+		requireError(t, DerivePath, derive(pastRetention, pastRetention.SessionToken), CodeNoSuchIdentity, "")
+		requireError(t, EvaluatePath, evaluate(pastRetention, pastRetention.SessionToken), CodeNoSuchIdentity, "")
+	})
+	t.Run("resolve-identity", func(t *testing.T) {
+		body, _ := json.Marshal(ResolveIdentityRequest{AccessKeyIDs: []string{expired.AccessKeyId, pastRetention.AccessKeyId}})
+		resp := doPrivateRequest(t, p, http.MethodPost, ResolveIdentityPath, testRoot.Access, testRoot.Secret, body)
+		raw := readBody(t, resp)
+		var out ResolveIdentityResponse
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if len(out.Identities) != 2 || out.Identities[0].Found || out.Identities[1].Found {
+			t.Fatalf("resolve-identity = %+v, want neither expired session found", out.Identities)
+		}
+	})
+}
+
 // TestPrivateAPIDeriveSigningKeyRejectsTokenWithPermanentKey confirms a
 // session token offered alongside a long-term (AKIA…) key is rejected rather
 // than ignored — accepting it silently would mask a misrouted request.

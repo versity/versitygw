@@ -32,7 +32,7 @@ complete_multipart_upload() {
 }
 
 complete_multipart_upload_rest() {
-  if ! check_param_count_gt "bucket, key, upload ID, parts, additional params" 4 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, parts, additional params" 4 $#; then
     return 1
   fi
   local bucket="$1" key="$2" upload_id="$3" parts_payload="$4" params=("${@:5}")
@@ -47,7 +47,7 @@ complete_multipart_upload_rest() {
 }
 
 complete_multipart_upload_rest_with_checksum() {
-  if ! check_param_count_gt "bucket, key, upload ID, parts payload, checksum type, checksum algorithm, checksum" 7 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, parts payload, checksum type, checksum algorithm, checksum" 7 $#; then
     return 1
   fi
   local bucket="$1" key="$2" upload_id="$3" parts_payload="$4" checksum_type="$5" checksum_algorithm="$6" checksum="$7"
@@ -63,7 +63,7 @@ complete_multipart_upload_rest_with_checksum() {
 }
 
 complete_multipart_upload_rest_expect_error() {
-  if ! check_param_count_gt "bucket, key, upload ID, parts, additional params, response code, error code, message" 8 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, parts, additional params, response code, error code, message" 8 $#; then
     return 1
   fi
   env_vars="BUCKET_NAME=$1 OBJECT_KEY=$2 UPLOAD_ID=$3 PARTS=$4 $5"

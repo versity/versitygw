@@ -54,10 +54,13 @@ type IAMApiRouter struct {
 	// oidc is threaded into the controller and the policy middleware, both
 	// of which validate caller-supplied OIDC provider URLs
 	oidc OIDCConfig
+	// sessions is threaded into the controller, which issues sessions, and
+	// the auth middleware, which resolves them
+	sessions SessionConfig
 }
 
 func (r *IAMApiRouter) Init() {
-	r.Ctrl = NewController(r.store, r.oidc)
+	r.Ctrl = NewController(r.store, r.oidc, r.sessions)
 
 	r.actions = map[string]ActionHandler{
 		// User CRUD
@@ -115,11 +118,11 @@ func (r *IAMApiRouter) Init() {
 	}
 
 	iamRoute := ProcessHandlers(r.routeAction,
-		iammiddleware.VerifyIAMAuth(sigv4auth.ServiceIAM, r.rootCreds, r.store),
+		iammiddleware.VerifyIAMAuth(sigv4auth.ServiceIAM, r.rootCreds, r.store, r.sessions.Keys),
 		iammiddleware.VerifyIAMPolicy(r.store, r.oidc.endpointPolicy()),
 	)
 	stsAuthRoute := ProcessHandlers(r.routeAction,
-		iammiddleware.VerifyIAMAuth(sigv4auth.ServiceSTS, r.rootCreds, r.store),
+		iammiddleware.VerifyIAMAuth(sigv4auth.ServiceSTS, r.rootCreds, r.store, r.sessions.Keys),
 	)
 	stsOpenRoute := ProcessHandlers(r.routeAction)
 

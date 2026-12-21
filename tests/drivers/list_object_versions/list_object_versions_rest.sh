@@ -264,7 +264,7 @@ check_version_page_order() {
 }
 
 list_object_versions_with_prefix_and_delimiter_check_results() {
-  if ! check_param_count_gt "bucket name, prefix, delimiter, expected common prefixes, --, expected keys" 6 $#; then
+  if ! check_param_count_ge "bucket name, prefix, delimiter, expected common prefixes, --, expected keys" 6 $#; then
     return 1
   fi
   if ! send_rest_go_command_callback "200" "check_prefixes_delimiters_and_keys" "-bucketName" "$1" "-query" "versions&delimiter=$3&prefix=$2" "--" "ListVersionsResult" "Version" "${@:2}"; then

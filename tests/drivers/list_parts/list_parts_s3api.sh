@@ -15,7 +15,7 @@
 # under the License.
 
 list_and_check_part_numbers_and_etags() {
-  if ! check_param_count_gt "bucket, key, upload ID, etags in part number order" 4 $#; then
+  if ! check_param_count_ge "bucket, key, upload ID, etags in part number order" 4 $#; then
     return 1
   fi
   local bucket="$1" key="$2" upload_id="$3" etags=("${@:4}")

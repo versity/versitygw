@@ -634,7 +634,7 @@ func newIAMAuthTestApp(t *testing.T) *fiber.App {
 		func(ctx fiber.Ctx) (*Response, error) {
 			return &Response{Status: http.StatusOK}, nil
 		},
-		iammiddleware.VerifyIAMAuth(sigv4auth.ServiceIAM, &testRoot, nil),
+		iammiddleware.VerifyIAMAuth(sigv4auth.ServiceIAM, &testRoot, nil, nil),
 	))
 	return app
 }

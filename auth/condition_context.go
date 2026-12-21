@@ -15,11 +15,13 @@
 package auth
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/internal/condition"
 	"github.com/versity/versitygw/internal/httpctx"
 )
 
@@ -51,7 +53,9 @@ type Signature struct {
 // evaluate against. The identity-derived keys (aws:PrincipalArn,
 // aws:username, aws:PrincipalTag/*, …) are deliberately absent: the S3
 // gateway has no way to know them, so the IAM service fills them in itself
-// when it evaluates an identity policy.
+// when it evaluates an identity policy. The one the gateway does know,
+// aws:TokenIssueTime, is added for bucket policies alone, by
+// accountConditionContext.
 //
 // actions is the action set this request is being authorized under, used by
 // the keys whose applicability AWS defines per action. Pass nil where no
@@ -77,6 +81,34 @@ func requestConditionContext(ctx fiber.Ctx, actions []Action) map[string][]strin
 	addConditionalWriteKeys(ctx, actions, condCtx)
 
 	return condCtx
+}
+
+// accountConditionContext returns condCtx with the condition keys that
+// describe acc itself and that the gateway knows, for evaluating a bucket
+// policy against acc. An identity policy gets them from the IAM service
+// instead, which knows them all, so they are kept out of the context
+// requestConditionContext builds and sends there. The only such key is
+// aws:TokenIssueTime, for a session. condCtx itself is not modified.
+//
+// unknown names the keys that describe acc but whose value the gateway does
+// not know: aws:TokenIssueTime for a session the IAM service reported no
+// issue time for, because it is older than this gateway. The key is not
+// absent for such a session, as it is for a long-term user, so evaluating it
+// as absent would let a statement revoking the session's older peers pass it
+// by. A caller evaluates a statement that tests an unknown key as
+// condition.EvaluateAssuming describes, picking the result that grants
+// least.
+func accountConditionContext(acc Account, condCtx map[string][]string) (withAccount map[string][]string, unknown []string) {
+	if !acc.IsSession {
+		return condCtx, nil
+	}
+	if acc.TokenIssueTime.IsZero() {
+		return condCtx, []string{condition.TokenIssueTimeKey}
+	}
+	withAccount = make(map[string][]string, len(condCtx)+1)
+	maps.Copy(withAccount, condCtx)
+	withAccount[condition.TokenIssueTimeKey] = []string{condition.TokenIssueTimeValue(acc.TokenIssueTime)}
+	return withAccount, nil
 }
 
 // ListBucketsConditionContext builds the condition keys a ListBuckets

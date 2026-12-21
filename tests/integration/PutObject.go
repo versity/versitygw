@@ -23,7 +23,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"sort"
@@ -154,6 +153,9 @@ func PutObject_tagging(s *S3Conf) error {
 			expectedErr error
 		}{
 			// success cases
+			{"AWS:x=value", map[string]string{"AWS:x": "value"}, nil},
+			{"aws=value", map[string]string{"aws": "value"}, nil},
+			{"key=aws:x", map[string]string{"key": "aws:x"}, nil},
 			{"&", map[string]string{}, nil},
 			{"&&&", map[string]string{}, nil},
 			{"key", map[string]string{"key": ""}, nil},
@@ -175,6 +177,9 @@ func PutObject_tagging(s *S3Conf) error {
 			{"key=" + strings.Repeat("v", 255) + "%41%41", nil, s3err.GetAPIError(s3err.ErrInvalidTagValue)},
 			// tag count limit
 			{strings.Join(elevenTags, "&"), nil, s3err.GetAPIError(s3err.ErrObjectTaggingLimited)},
+			// reserved prefix
+			{"aws:x=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
+			{"aws%3Ax=value", nil, s3err.GetAPIError(s3err.ErrObjectTagKeyAWSPrefix)},
 			// invalid tag keys
 			{"key?=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
 			{"key(=val", nil, s3err.GetAPIError(s3err.ErrInvalidTagKey)},
@@ -1418,33 +1423,56 @@ func PutObject_default_content_type(s *S3Conf) error {
 }
 
 // PutObject_multipart_form_data_body stores a body typed multipart/form-data
-// as sent: only POST Object reads a form.
+// as sent, with its Content-Type, whether or not the body is a form: only
+// POST Object reads a form.
 func PutObject_multipart_form_data_body(s *S3Conf) error {
 	testName := "PutObject_multipart_form_data_body"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
-		var body bytes.Buffer
-		w := multipart.NewWriter(&body)
-		if err := w.WriteField("key", "value"); err != nil {
-			return err
-		}
-		if err := w.Close(); err != nil {
-			return err
-		}
-
-		key := "my-obj"
-		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:      &bucket,
-			Key:         &key,
-			Body:        bytes.NewReader(body.Bytes()),
-			ContentType: getPtr(w.FormDataContentType()),
-		})
-		cancel()
+		form, formContentType, err := multipartFormBody()
 		if err != nil {
 			return err
 		}
+		// object data that the boundary does not split into parts
+		notForm := []byte("object data, not a form")
 
-		return checkObjectData(s3client, bucket, key, "", body.Bytes())
+		for i, test := range []struct {
+			body        []byte
+			contentType string
+			contentMD5  bool
+		}{
+			{form, formContentType, false},
+			{notForm, formContentType, false},
+			// Content-MD5 is checked against the body as sent
+			{form, formContentType, true},
+			{notForm, formContentType, true},
+			{notForm, "multipart/form-data", false},
+		} {
+			key := fmt.Sprintf("my-obj-%v", i)
+			input := &s3.PutObjectInput{
+				Bucket:      &bucket,
+				Key:         &key,
+				Body:        bytes.NewReader(test.body),
+				ContentType: getPtr(test.contentType),
+			}
+			if test.contentMD5 {
+				sum := md5.Sum(test.body)
+				input.ContentMD5 = getPtr(base64.StdEncoding.EncodeToString(sum[:]))
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.PutObject(ctx, input)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("test %v failed: %w", i+1, err)
+			}
+
+			err = checkObjectDataAndContentType(s3client, bucket, key, test.body, test.contentType)
+			if err != nil {
+				return fmt.Errorf("test %v failed: %w", i+1, err)
+			}
+		}
+
+		return nil
 	})
 }
 
@@ -1730,6 +1758,78 @@ func PutObject_dot_segment_object_names(s *S3Conf) error {
 			"a/./b",
 			"a/../b",
 			"x/y/../..",
+		}
+		sort.Strings(objs)
+
+		for _, obj := range objs {
+			_, err := putObjectWithData(0, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+				Body:   strings.NewReader(obj),
+			}, s3client)
+			if err != nil {
+				return fmt.Errorf("put %v: %w", obj, err)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(res.Contents) != len(objs) {
+			return fmt.Errorf("expected %v objects, instead got %v", len(objs), len(res.Contents))
+		}
+		for i, obj := range res.Contents {
+			if *obj.Key != objs[i] {
+				return fmt.Errorf("expected the %vth object name to be %s, instead got %s", i+1, objs[i], *obj.Key)
+			}
+		}
+
+		for _, obj := range objs {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			})
+			if err != nil {
+				cancel()
+				return fmt.Errorf("get %v: %w", obj, err)
+			}
+			body, err := io.ReadAll(out.Body)
+			out.Body.Close()
+			cancel()
+			if err != nil {
+				return err
+			}
+			if string(body) != obj {
+				return fmt.Errorf("expected the body of %v to be %q, instead got %q", obj, obj, body)
+			}
+		}
+
+		return nil
+	})
+}
+
+func PutObject_empty_segment_object_names(s *S3Conf) error {
+	testName := "PutObject_empty_segment_object_names"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// S3 takes the empty segments of repeated and leading slashes as
+		// part of the key, so each of these is an object of its own
+		objs := []string{
+			"foo/bar",
+			"foo//bar",
+			"foo//////bar",
+			"/foo/bar",
+			"////////foo/bar",
+			"/foo//bar",
+			"foo/bar//",
+			"foo/",
+			"foo//",
 		}
 		sort.Strings(objs)
 

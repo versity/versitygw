@@ -49,6 +49,18 @@ func TestValidateBucketPolicyCondition(t *testing.T) {
 			actions: actionSet(GetObjectAction),
 		},
 		{
+			// AWS accepts and enforces it in a bucket policy, for revoking
+			// sessions issued before some moment.
+			name:    "aws:TokenIssueTime with any action",
+			raw:     `{"DateLessThan":{"aws:TokenIssueTime":"2026-12-07T08:42:42Z"}}`,
+			actions: actionSet(GetObjectAction, PutObjectAction, ListBucketAction),
+		},
+		{
+			name:    "aws:TokenIssueTime recognized case-insensitively",
+			raw:     `{"Null":{"AWS:TOKENISSUETIME":"true"}}`,
+			actions: actionSet(GetObjectAction),
+		},
+		{
 			// AWS: "AWS:SourceIp" (uppercase prefix) is accepted the same
 			// as "aws:SourceIp" - key names are case-insensitive.
 			name:    "condition key recognized case-insensitively",

@@ -164,6 +164,49 @@ func TestRunIAMAPIRejectsNilConfig(t *testing.T) {
 	}
 }
 
+func TestRunIAMAPITLSPolicy(t *testing.T) {
+	addrs := policyTestAddrs(t, 3)
+	certFile, keyFile, ca := policyTestCertificate(t)
+	caFile := filepath.Join(t.TempDir(), "client-ca.pem")
+	ca.writeCAFile(t, caFile)
+	cfg := IAMConfig{
+		RootUserAccess:      "root",
+		RootUserSecret:      "secret",
+		MaxConnections:      16,
+		MaxRequests:         16,
+		Quiet:               true,
+		IAMDir:              t.TempDir(),
+		CORSAllowOrigin:     "*",
+		Ports:               addrs[0:1],
+		PrivatePorts:        addrs[1:2],
+		WebuiPorts:          addrs[2:3],
+		CertFile:            certFile,
+		KeyFile:             keyFile,
+		PrivateCertFile:     certFile,
+		PrivateKeyFile:      keyFile,
+		PrivateClientCAFile: caFile,
+		TLSMinVersion:       "1.3",
+		TLSGroups:           []string{"secp384r1"},
+	}
+	startPolicyTestServer(t, func(ctx context.Context) error {
+		return RunIAMAPI(ctx, &cfg)
+	})
+
+	for _, listener := range []struct {
+		name       string
+		addr       string
+		clientCert *tls.Certificate
+	}{
+		{"IAM API", addrs[0], nil},
+		{"private", addrs[1], ca.issue(t, "gateway")},
+		{"WebUI", addrs[2], nil},
+	} {
+		t.Run(listener.name, func(t *testing.T) {
+			checkListenerTLSPolicy(t, listener.addr, ca, listener.clientCert)
+		})
+	}
+}
+
 // TestRunIAMAPIReloadsCertsOnSigHup rotates every certificate and CA file the
 // IAM service reads to a new CA and sends one SIGHUP: the public API, the
 // private listener and the hosted WebUI must all serve the new certificates,

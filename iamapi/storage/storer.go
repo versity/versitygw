@@ -87,6 +87,12 @@ type Storer interface {
 	ListOIDCProviderTags(ctx context.Context, input ListOIDCProviderTagsInput) (*ListTagsOutput, error)
 
 	CreateSession(ctx context.Context, session types.Session) (*types.Session, error)
+	// GetSession returns the session accessKeyID names whether or not it has
+	// expired, for as long as the store keeps it: until
+	// ExpiredSessionRetention after its Expiration. It reports
+	// iamutil.ErrSessionNotFound only when there is no record left. It does
+	// not check the session's Expiration: a caller that needs an active
+	// session checks types.Session.ActiveAt itself.
 	GetSession(ctx context.Context, accessKeyID string) (*types.Session, error)
 }
 

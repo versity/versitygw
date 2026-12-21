@@ -70,9 +70,10 @@ type iamConfig struct {
 	// lookup is by exact string, not a case-insensitive human name).
 	OIDCProviders map[string]types.OIDCProvider `json:"oidcProviders"`
 
-	// Sessions is keyed by AccessKeyId. Entries whose Expiration has
-	// passed are pruned opportunistically whenever a new session is
-	// created (see pruneExpiredSessions), rather than on a timer.
+	// Sessions is keyed by AccessKeyId. Entries kept past
+	// ExpiredSessionRetention are pruned opportunistically whenever a new
+	// session is created (see pruneSessionsPastRetention), rather than on a
+	// timer.
 	Sessions map[string]types.Session `json:"sessions"`
 }
 
@@ -1507,8 +1508,8 @@ func (s *InternalStore) CreateSession(_ context.Context, session types.Session) 
 			return nil, err
 		}
 
-		pruneExpiredSessions(conf, session.CreateDate)
-		if activeSessionCountForRole(conf, session.RoleArn) >= MaxActiveSessionsPerRole {
+		pruneSessionsPastRetention(conf, session.CreateDate)
+		if activeSessionCountForRole(conf, session.RoleArn, session.CreateDate) >= MaxActiveSessionsPerRole {
 			return nil, iamerr.GetAPIError(iamerr.ErrThrottling)
 		}
 		conf.Sessions[session.AccessKeyId] = session
@@ -1521,13 +1522,13 @@ func (s *InternalStore) CreateSession(_ context.Context, session types.Session) 
 	return &cloned, nil
 }
 
-// activeSessionCountForRole counts conf's sessions belonging to roleArn.
-// Called after pruneExpiredSessions, so this only ever counts sessions that
-// are still actually active.
-func activeSessionCountForRole(conf iamConfig, roleArn string) int {
+// activeSessionCountForRole counts conf's sessions belonging to roleArn that
+// are still active at now. An expired session the store still keeps (see
+// ExpiredSessionRetention) does not count.
+func activeSessionCountForRole(conf iamConfig, roleArn string, now time.Time) int {
 	count := 0
 	for _, sess := range conf.Sessions {
-		if sess.RoleArn == roleArn {
+		if sess.RoleArn == roleArn && sess.ActiveAt(now) {
 			count++
 		}
 	}
@@ -1543,8 +1544,10 @@ func (s *InternalStore) GetSession(_ context.Context, accessKeyID string) (*type
 		return nil, err
 	}
 
+	// A session kept past its retention is not yet pruned only because no
+	// session has been created since; it is as gone as a pruned one.
 	session, ok := conf.Sessions[accessKeyID]
-	if !ok || !session.Expiration.After(time.Now().UTC()) {
+	if !ok || !sessionRetained(session, time.Now().UTC()) {
 		return nil, iamutil.ErrSessionNotFound
 	}
 
@@ -1552,12 +1555,13 @@ func (s *InternalStore) GetSession(_ context.Context, accessKeyID string) (*type
 	return &cloned, nil
 }
 
-// pruneExpiredSessions removes every session whose Expiration is at or
-// before now. Called from CreateSession so the sessions map never grows
-// unbounded, without needing a separate timer/goroutine.
-func pruneExpiredSessions(conf iamConfig, now time.Time) {
+// pruneSessionsPastRetention removes every session that is no longer kept at
+// now, ExpiredSessionRetention after it expired. Called from CreateSession so
+// the sessions map never grows unbounded, without needing a separate
+// timer/goroutine.
+func pruneSessionsPastRetention(conf iamConfig, now time.Time) {
 	for accessKeyID, session := range conf.Sessions {
-		if !session.Expiration.After(now) {
+		if !sessionRetained(session, now) {
 			delete(conf.Sessions, accessKeyID)
 		}
 	}

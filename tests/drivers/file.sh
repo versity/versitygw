@@ -67,7 +67,7 @@ setup_bucket_and_file_base() {
 }
 
 setup_bucket_and_files() {
-  if ! check_param_count_gt "bucket, file name" 2 $#; then
+  if ! check_param_count_ge "bucket, file name" 2 $#; then
     return 1
   fi
   if ! setup_bucket_and_files_base "$1" "setup_bucket" "${@:2}"; then
@@ -78,7 +78,7 @@ setup_bucket_and_files() {
 }
 
 setup_bucket_and_files_v2() {
-  if ! check_param_count_gt "bucket, file name" 2 $#; then
+  if ! check_param_count_ge "bucket, file name" 2 $#; then
     return 1
   fi
   if ! setup_bucket_and_files_base "$1" "setup_bucket_v2" "${@:2}"; then
@@ -110,7 +110,7 @@ setup_bucket_and_files_v3() {
 }
 
 setup_bucket_and_files_base() {
-  if ! check_param_count_gt "bucket, setup bucket function, file name" 3 $#; then
+  if ! check_param_count_ge "bucket, setup bucket function, file name" 3 $#; then
     return 1
   fi
   if ! "$2" "$1"; then
@@ -270,7 +270,7 @@ get_file_name_with_prefix() {
 }
 
 create_test_files_and_folders() {
-  if ! check_param_count_gt "any test files, including directories" 1 $#; then
+  if ! check_param_count_ge "any test files, including directories" 1 $#; then
     return 1
   fi
 
@@ -338,7 +338,7 @@ get_file_names() {
 # Usage: create_test_files_with_prefix <prefix> [count]
 # Returns: Space-separated list of created filenames
 create_test_files_with_prefix() {
-  if ! check_param_count_gt "prefix, count (optional)" 1 $#; then
+  if ! check_param_count_ge "prefix, count (optional)" 1 $#; then
     return 1
   fi
 
@@ -392,7 +392,7 @@ create_test_files_with_random_names() {
 # Params: filename1 [filename2 ...]
 # Note: Uses $FILE_SIZE if set, otherwise defaults to 10 bytes.  Requires $TEST_FILE_FOLDER.
 create_test_files() {
-  if ! check_param_count_gt "at least one filename" 1 $#; then
+  if ! check_param_count_ge "at least one filename" 1 $#; then
     return 1
   fi
 
@@ -432,7 +432,7 @@ create_test_files() {
 }
 
 create_test_file() {
-  if ! check_param_count_gt "file name, size (optional)" 1 $#; then
+  if ! check_param_count_ge "file name, size (optional)" 1 $#; then
     return 1
   fi
   if ! error=$(FILE_SIZE="${2:-10}" create_test_files "$1" 2>&1); then
@@ -464,7 +464,7 @@ create_file_single_char() {
 # params:  folder name
 # fail if error
 create_test_folder() {
-  if  ! check_param_count_gt "folder names" 1 $#; then
+  if  ! check_param_count_ge "folder names" 1 $#; then
     return 1
   fi
   for name in "$@"; do
@@ -480,7 +480,7 @@ create_test_folder() {
 # params:  filename
 # return:  0 for success, 1 for error
 delete_test_files() {
-  if ! check_param_count_gt "filenames" 1 $#; then
+  if ! check_param_count_ge "filenames" 1 $#; then
     return 1
   fi
   if [ -z "$TEST_FILE_FOLDER" ]; then
@@ -783,7 +783,7 @@ create_test_file_count() {
 }
 
 download_and_compare_file_with_user() {
-  if ! check_param_count_gt "original file, bucket, key, destination, username, password, chunk size (optional)" 6 $#; then
+  if ! check_param_count_ge "original file, bucket, key, destination, username, password, chunk size (optional)" 6 $#; then
     return 1
   fi
   if [ -e "$4" ] && ! error=$(rm -f "$4" 2>&1); then
@@ -803,7 +803,7 @@ download_and_compare_file_with_user() {
 
 download_and_compare_file() {
   log 6 "download_and_compare_file"
-  if ! check_param_count_gt "original file, bucket, key, destination, chunk size (optional)" 4 $#; then
+  if ! check_param_count_ge "original file, bucket, key, destination, chunk size (optional)" 4 $#; then
     return 1
   fi
   if ! download_and_compare_file_with_user "$1" "$2" "$3" "$4" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$5"; then

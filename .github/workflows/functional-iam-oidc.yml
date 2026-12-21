@@ -26,8 +26,20 @@ on:
 
 jobs:
   build:
-    name: RunIAMGitHubOIDCTest
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Stored sessions, the default: every session is a record in the
+          # IAM store.
+          - name: RunIAMGitHubOIDCTest
+            flags: ""
+          # Stateless sessions: a session lives only in its sealed session
+          # token.
+          - name: RunIAMGitHubOIDCTestStatelessSessions
+            flags: --stateless-sessions
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -48,4 +60,4 @@ jobs:
 
       - name: Run GitHub OIDC live web-identity and s3 session tests
         run: |
-          ./runoidctests.sh
+          ./runoidctests.sh ${{ matrix.flags }}
