@@ -19,8 +19,10 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,6 +131,21 @@ func objectNotPublished(t *testing.T, p *Posix, bucket, key string) {
 	}
 }
 
+func noUploadLeft(t *testing.T, p *Posix, bucket, key string) {
+	t.Helper()
+	res, err := p.ListMultipartUploads(context.Background(), &s3.ListMultipartUploadsInput{
+		Bucket:     &bucket,
+		Prefix:     &key,
+		MaxUploads: aws.Int32(1000),
+	})
+	if err != nil {
+		t.Fatalf("list multipart uploads: %v", err)
+	}
+	if len(res.Uploads) != 0 {
+		t.Errorf("got uploads %+v, want none", res.Uploads)
+	}
+}
+
 // TestAttrStoreErr covers the attribute stores that can run out of room in
 // the extended attributes as tags grow. Where a request fails this way,
 // nothing it was creating is left behind. Any other error is still wrapped.
@@ -191,19 +208,36 @@ func TestAttrStoreErr(t *testing.T) {
 						ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
 					})
 					return err
-				}, func(t *testing.T) {
-					res, err := p.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
-						Bucket:     &bucket,
-						Prefix:     aws.String("checksum-algo-mp"),
-						MaxUploads: aws.Int32(1000),
+				}, func(t *testing.T) { noUploadLeft(t, p, bucket, "checksum-algo-mp") }},
+				{"CreateMultipartUpload with metadata", metadataHdr, func() error {
+					_, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+						Bucket:   &bucket,
+						Key:      aws.String("metadata-mp"),
+						Tagging:  aws.String("key=value"),
+						Metadata: map[string]string{"key": "value"},
 					})
-					if err != nil {
-						t.Fatalf("list multipart uploads: %v", err)
-					}
-					if len(res.Uploads) != 0 {
-						t.Errorf("got uploads %+v, want none", res.Uploads)
-					}
-				}},
+					return err
+				}, func(t *testing.T) { noUploadLeft(t, p, bucket, "metadata-mp") }},
+				{"PutObject with metadata", metadataHdr, func() error {
+					_, err := p.PutObject(ctx, s3response.PutObjectInput{
+						Bucket:        &bucket,
+						Key:           aws.String("metadata"),
+						Body:          bytes.NewReader([]byte("data")),
+						ContentLength: aws.Int64(4),
+						Metadata:      map[string]string{"key": "value"},
+					})
+					return err
+				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "metadata") }},
+				{"PutObject with a content type", contentTypeHdr, func() error {
+					_, err := p.PutObject(ctx, s3response.PutObjectInput{
+						Bucket:        &bucket,
+						Key:           aws.String("content-type"),
+						Body:          bytes.NewReader([]byte("data")),
+						ContentLength: aws.Int64(4),
+						ContentType:   aws.String("text/plain"),
+					})
+					return err
+				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "content-type") }},
 				{"CompleteMultipartUpload tags", tagHdr, func() error {
 					return taggedMp.complete(p, bucket)
 				}, func(t *testing.T) { objectNotPublished(t, p, bucket, taggedMp.key) }},
@@ -253,11 +287,15 @@ func TestAttrStoreErrObjectLock(t *testing.T) {
 				t.Fatalf("create bucket: %v", err)
 			}
 			put := func(key string, legalHold types.ObjectLockLegalHoldStatus, lockMode types.ObjectLockMode) error {
+				body := []byte("data")
+				if strings.HasSuffix(key, "/") {
+					body = nil // a directory object
+				}
 				input := s3response.PutObjectInput{
 					Bucket:                    &bucket,
 					Key:                       &key,
-					Body:                      bytes.NewReader([]byte("data")),
-					ContentLength:             aws.Int64(4),
+					Body:                      bytes.NewReader(body),
+					ContentLength:             aws.Int64(int64(len(body))),
 					Tagging:                   aws.String("key=value"),
 					ObjectLockLegalHoldStatus: legalHold,
 					ObjectLockMode:            lockMode,
@@ -281,6 +319,16 @@ func TestAttrStoreErrObjectLock(t *testing.T) {
 				}
 				return newTestUpload(t, p, input)
 			}
+			if err := put("locked", "", ""); err != nil {
+				t.Fatalf("put object: %v", err)
+			}
+			retention, err := json.Marshal(types.ObjectLockRetention{
+				Mode:            types.ObjectLockRetentionModeGovernance,
+				RetainUntilDate: &retainUntil,
+			})
+			if err != nil {
+				t.Fatalf("marshal retention: %v", err)
+			}
 			versionMp := upload("version-mp", "", "")
 			legalHoldMp := upload("legal-hold-mp", types.ObjectLockLegalHoldStatusOn, "")
 			retentionMp := upload("retention-mp", "", types.ObjectLockModeGovernance)
@@ -301,6 +349,29 @@ func TestAttrStoreErrObjectLock(t *testing.T) {
 				{"CompleteMultipartUpload retention", objectRetentionKey, func() error {
 					return retentionMp.complete(p, bucket)
 				}, func(t *testing.T) { objectNotPublished(t, p, bucket, retentionMp.key) }},
+				{"CreateMultipartUpload with a legal hold", mpObjectLockKey, func() error {
+					_, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+						Bucket:                    &bucket,
+						Key:                       aws.String("lock-mp"),
+						Tagging:                   aws.String("key=value"),
+						ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn,
+					})
+					return err
+				}, func(t *testing.T) { noUploadLeft(t, p, bucket, "lock-mp") }},
+				{"PutObjectLegalHold", objectLegalHoldKey, func() error {
+					return p.PutObjectLegalHold(ctx, bucket, "locked", "", true)
+				}, nil},
+				{"PutObjectRetention", objectRetentionKey, func() error {
+					return p.PutObjectRetention(ctx, bucket, "locked", "", retention)
+				}, nil},
+				// a directory object stores its lock settings through
+				// PutObjectLegalHold and PutObjectRetention
+				{"PutObject of a directory object with a legal hold", objectLegalHoldKey, func() error {
+					return put("dir/", types.ObjectLockLegalHoldStatusOn, "")
+				}, nil},
+				{"PutObject of a directory object with a retention", objectRetentionKey, func() error {
+					return put("dir2/", "", types.ObjectLockModeGovernance)
+				}, nil},
 			})
 		})
 	}

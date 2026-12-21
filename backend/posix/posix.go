@@ -2673,7 +2673,7 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 		if err != nil {
 			// cleanup object if returning error
 			_ = p.removeUpload(bucket, object, uploadID)
-			return s3response.InitiateMultipartUploadResult{}, fmt.Errorf("store mp object lock: %w", err)
+			return s3response.InitiateMultipartUploadResult{}, attrStoreErr("store mp object lock", err)
 		}
 	}
 
@@ -3855,49 +3855,49 @@ func (p *Posix) storeObjectMetaProperties(f *os.File, bucket, object string, m m
 	if getString(m.ContentType) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, contentTypeHdr, []byte(*m.ContentType))
 		if err != nil {
-			return fmt.Errorf("set content-type: %w", err)
+			return attrStoreErr("set content-type", err)
 		}
 	}
 	if getString(m.ContentEncoding) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, contentEncHdr, []byte(*m.ContentEncoding))
 		if err != nil {
-			return fmt.Errorf("set content-encoding: %w", err)
+			return attrStoreErr("set content-encoding", err)
 		}
 	}
 	if getString(m.ContentDisposition) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, contentDispHdr, []byte(*m.ContentDisposition))
 		if err != nil {
-			return fmt.Errorf("set content-disposition: %w", err)
+			return attrStoreErr("set content-disposition", err)
 		}
 	}
 	if getString(m.ContentLanguage) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, contentLangHdr, []byte(*m.ContentLanguage))
 		if err != nil {
-			return fmt.Errorf("set content-language: %w", err)
+			return attrStoreErr("set content-language", err)
 		}
 	}
 	if getString(m.CacheControl) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, cacheCtrlHdr, []byte(*m.CacheControl))
 		if err != nil {
-			return fmt.Errorf("set cache-control: %w", err)
+			return attrStoreErr("set cache-control", err)
 		}
 	}
 	if getString(m.Expires) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, expiresHdr, []byte(*m.Expires))
 		if err != nil {
-			return fmt.Errorf("set expires: %w", err)
+			return attrStoreErr("set expires", err)
 		}
 	}
 	if getString(m.WebsiteRedirectLocation) != "" {
 		err := p.meta.StoreAttribute(f, bucket, object, websiteRedirectHdr, []byte(*m.WebsiteRedirectLocation))
 		if err != nil {
-			return fmt.Errorf("set website-redirect-location: %w", err)
+			return attrStoreErr("set website-redirect-location", err)
 		}
 	}
 	if m.Metadata != nil {
 		err := p.storeObjectMetadata(f, bucket, object, m.Metadata)
 		if err != nil {
-			return fmt.Errorf("set metadata: %w", err)
+			return attrStoreErr("set metadata", err)
 		}
 	}
 
@@ -10424,7 +10424,7 @@ func (p *Posix) PutObjectLegalHold(ctx context.Context, bucket, object, versionI
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	if err != nil {
-		return fmt.Errorf("set object lock config: %w", err)
+		return attrStoreErr("set object lock config", err)
 	}
 
 	return nil
@@ -10533,7 +10533,7 @@ func (p *Posix) PutObjectRetention(ctx context.Context, bucket, object, versionI
 
 	err = p.meta.StoreAttribute(nil, bucket, object, objectRetentionKey, retention)
 	if err != nil {
-		return fmt.Errorf("set object lock config: %w", err)
+		return attrStoreErr("set object lock config", err)
 	}
 
 	return nil
