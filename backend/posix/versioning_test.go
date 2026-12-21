@@ -1303,6 +1303,59 @@ func TestDeleteObjectSuspendedRemovesNullVersionDirObject(t *testing.T) {
 	}
 }
 
+// TestDeleteObjectSuspendedRemovesNullVersionEncodedKey covers the suspended
+// delete with encodeKeys: the key's stored name differs from its S3 key, and
+// the null version the delete removes is the one archived under the encoded
+// name.
+func TestDeleteObjectSuspendedRemovesNullVersionEncodedKey(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	for name, mkMeta := range metaModes(t) {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
+				storer, opts := mkMeta(t)
+				opts.VersioningDir = t.TempDir()
+				return storer, opts
+			})
+			p.encodeKeys = true
+
+			ctx := context.Background()
+			bucket, key := "bucket", "question?.txt"
+			createTestBucket(t, p, bucket)
+			setStatus := func(status types.BucketVersioningStatus) {
+				t.Helper()
+				if err := p.PutBucketVersioning(ctx, bucket, status); err != nil {
+					t.Fatalf("put bucket versioning %v: %v", status, err)
+				}
+			}
+
+			setStatus(types.BucketVersioningStatusEnabled)
+			v1 := putVersion(t, p, key, "v1")
+			setStatus(types.BucketVersioningStatusSuspended)
+			putVersion(t, p, key, "null-data")
+			setStatus(types.BucketVersioningStatusEnabled)
+			v3 := putVersion(t, p, key, "v3")
+			setStatus(types.BucketVersioningStatusSuspended)
+
+			nullPath := filepath.Join(p.genObjVersionPath(bucket, p.encodeKey(key)), nullVersionId)
+			_, err := os.Stat(nullPath)
+			require.NoError(t, err, "the noncurrent null version")
+
+			out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String(key),
+			})
+			require.NoError(t, err)
+			assert.True(t, aws.ToBool(out.DeleteMarker), "the delete made a delete marker")
+			assert.Equal(t, nullVersionId, aws.ToString(out.VersionId), "the delete marker version")
+
+			_, err = os.Stat(nullPath)
+			assert.ErrorIs(t, err, fs.ErrNotExist, "the old null version")
+			assert.ElementsMatch(t, []string{nullVersionId, v3, v1}, listVersionIds(t, p, key))
+		})
+	}
+}
+
 // TestDeleteObjectNullVersionCases covers the versioning statuses around the
 // suspended delete: an enabled delete keeps the noncurrent null version, a
 // suspended delete works when the current version is null or no null version
