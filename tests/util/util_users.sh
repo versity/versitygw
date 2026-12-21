@@ -353,7 +353,7 @@ list_users_versitygw_v2() {
 }
 
 delete_users_if_they_exist() {
-  if ! check_param_count_gt "usernames" 1 $#; then
+  if ! check_param_count_ge "usernames" 1 $#; then
     return 1
   fi
   local username_array=("$@") response users
