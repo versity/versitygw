@@ -4489,6 +4489,229 @@ func Versioning_DeleteObject_suspended(s *S3Conf) error {
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
 
+// putNoncurrentNullVersion puts v1 with versioning enabled, replaces it with
+// the null version while versioning is suspended, and puts v3 with versioning
+// enabled again, archiving the null version. Versioning is left suspended.
+// It returns the versions expected after a suspended delete: v3, then v1.
+func putNoncurrentNullVersion(client *s3.Client, bucket, obj string) ([]types.ObjectVersion, error) {
+	if err := putBucketVersioningStatus(client, bucket, types.BucketVersioningStatusEnabled); err != nil {
+		return nil, err
+	}
+
+	v1Len := objDataLen(obj, 1000)
+	v1, err := putObjectWithData(v1Len, &s3.PutObjectInput{
+		Bucket: &bucket,
+		Key:    &obj,
+	}, client)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := putBucketVersioningStatus(client, bucket, types.BucketVersioningStatusSuspended); err != nil {
+		return nil, err
+	}
+	_, err = putObjectWithData(objDataLen(obj, 2000), &s3.PutObjectInput{
+		Bucket: &bucket,
+		Key:    &obj,
+	}, client)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := putBucketVersioningStatus(client, bucket, types.BucketVersioningStatusEnabled); err != nil {
+		return nil, err
+	}
+	v3Len := objDataLen(obj, 3000)
+	v3, err := putObjectWithData(v3Len, &s3.PutObjectInput{
+		Bucket: &bucket,
+		Key:    &obj,
+	}, client)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := putBucketVersioningStatus(client, bucket, types.BucketVersioningStatusSuspended); err != nil {
+		return nil, err
+	}
+
+	version := func(out *putObjectOutput, size int64) types.ObjectVersion {
+		return types.ObjectVersion{
+			ETag:         out.res.ETag,
+			IsLatest:     getBoolPtr(false),
+			Key:          &obj,
+			Size:         &size,
+			VersionId:    out.res.VersionId,
+			StorageClass: types.ObjectVersionStorageClassStandard,
+		}
+	}
+	return []types.ObjectVersion{version(v3, v3Len), version(v1, v1Len)}, nil
+}
+
+// checkSuspendedDeleteNullVersion checks the state after a suspended delete
+// removed a noncurrent null version: v3 and v1 are the only listed versions,
+// the single null delete marker is the latest version, getting versionId
+// null names the delete marker (405), and MaxKeys 1 paging finishes on the
+// third page.
+func checkSuspendedDeleteNullVersion(client *s3.Client, bucket, obj string, versions []types.ObjectVersion) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	res, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		Bucket: &bucket,
+		Prefix: &obj,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+
+	if !compareVersions(versions, res.Versions) {
+		return fmt.Errorf("expected the versions to be %v, instead got %v",
+			sprintVersions(versions), sprintVersions(res.Versions))
+	}
+	delMarkers := []types.DeleteMarkerEntry{
+		{
+			IsLatest:  getBoolPtr(true),
+			Key:       &obj,
+			VersionId: getPtr(nullVersionId),
+		},
+	}
+	if !compareDelMarkers(delMarkers, res.DeleteMarkers) {
+		return fmt.Errorf("expected the delete markers to be %v, instead got %v",
+			delMarkers, res.DeleteMarkers)
+	}
+
+	ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:    &bucket,
+		Key:       &obj,
+		VersionId: getPtr(nullVersionId),
+	})
+	cancel()
+	if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrMethodNotAllowed)); err != nil {
+		return err
+	}
+
+	var keyMarker, versionIdMarker *string
+	var versionIds, markerIds []string
+	for page := 1; ; page++ {
+		if page > 3 {
+			return fmt.Errorf("expected the version listing to finish after 3 pages")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		res, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket:          &bucket,
+			Prefix:          &obj,
+			MaxKeys:         getPtr(int32(1)),
+			KeyMarker:       keyMarker,
+			VersionIdMarker: versionIdMarker,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("page %d: %w", page, err)
+		}
+
+		for _, v := range res.Versions {
+			versionIds = append(versionIds, getString(v.VersionId))
+		}
+		for _, dm := range res.DeleteMarkers {
+			markerIds = append(markerIds, getString(dm.VersionId))
+		}
+		if res.IsTruncated == nil {
+			return fmt.Errorf("page %d: expected IsTruncated to be set", page)
+		}
+		if !*res.IsTruncated {
+			if page != 3 {
+				return fmt.Errorf("expected the listing to finish on page 3, finished on page %d", page)
+			}
+			break
+		}
+
+		keyMarker, versionIdMarker = res.NextKeyMarker, res.NextVersionIdMarker
+	}
+
+	if len(versionIds) != 2 || versionIds[0] != getString(versions[0].VersionId) ||
+		versionIds[1] != getString(versions[1].VersionId) {
+		return fmt.Errorf("expected the paged versions to be %v, instead got %v",
+			sprintVersions(versions), versionIds)
+	}
+	if len(markerIds) != 1 || markerIds[0] != nullVersionId {
+		return fmt.Errorf("expected the paged delete markers to be [%v], instead got %v",
+			nullVersionId, markerIds)
+	}
+
+	return nil
+}
+
+func Versioning_DeleteObject_suspended_null_version(s *S3Conf) error {
+	testName := "Versioning_DeleteObject_suspended_null_version"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachKey([]string{"my-obj", "my-dir/"}, func(obj string) error {
+			versions, err := putNoncurrentNullVersion(s3client, bucket, obj)
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			if out.DeleteMarker == nil || !*out.DeleteMarker {
+				return fmt.Errorf("expected the delete to create a delete marker")
+			}
+			if getString(out.VersionId) != nullVersionId {
+				return fmt.Errorf("expected the delete marker versionId to be %v, instead got %v",
+					nullVersionId, getString(out.VersionId))
+			}
+
+			return checkSuspendedDeleteNullVersion(s3client, bucket, obj, versions)
+		})
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
+func Versioning_DeleteObjects_suspended_null_version(s *S3Conf) error {
+	testName := "Versioning_DeleteObjects_suspended_null_version"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachKey([]string{"my-obj", "my-dir/"}, func(obj string) error {
+			versions, err := putNoncurrentNullVersion(s3client, bucket, obj)
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				Bucket: &bucket,
+				Delete: &types.Delete{
+					Objects: []types.ObjectIdentifier{{Key: &obj}},
+				},
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			if len(out.Errors) != 0 {
+				return fmt.Errorf("errors occurred during the deletion: %v", out.Errors)
+			}
+			delResult := []types.DeletedObject{
+				{
+					Key:          &obj,
+					DeleteMarker: getBoolPtr(true),
+				},
+			}
+			if !compareDelObjects(delResult, out.Deleted) {
+				return fmt.Errorf("expected the deleted objects to be %v, instead got %v",
+					delResult, out.Deleted)
+			}
+
+			return checkSuspendedDeleteNullVersion(s3client, bucket, obj, versions)
+		})
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
 func Versioning_DeleteObject_never_versioned_bucket(s *S3Conf) error {
 	testName := "Versioning_DeleteObject_never_versioned_bucket"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

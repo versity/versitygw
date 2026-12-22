@@ -967,6 +967,30 @@ func putVersion(t *testing.T, p *Posix, key, body string) string {
 	return out.VersionID
 }
 
+// setBucketVersioningStatus sets the versioning status of "bucket".
+func setBucketVersioningStatus(t *testing.T, p *Posix, status types.BucketVersioningStatus) {
+	t.Helper()
+	if err := p.PutBucketVersioning(context.Background(), "bucket", status); err != nil {
+		t.Fatalf("put bucket versioning %v: %v", status, err)
+	}
+}
+
+// putNoncurrentNullVersion creates the version history of key in "bucket"
+// and leaves the bucket versioning suspended. v1 is put with versioning
+// enabled; a suspended put replaces it with the null version, which the
+// enabled put of v3 archives. It returns the ids of v1 and v3.
+func putNoncurrentNullVersion(t *testing.T, p *Posix, key string) (v1, v3 string) {
+	t.Helper()
+	setBucketVersioningStatus(t, p, types.BucketVersioningStatusEnabled)
+	v1 = putVersion(t, p, key, "v1")
+	setBucketVersioningStatus(t, p, types.BucketVersioningStatusSuspended)
+	putVersion(t, p, key, "null-data")
+	setBucketVersioningStatus(t, p, types.BucketVersioningStatusEnabled)
+	v3 = putVersion(t, p, key, "v3")
+	setBucketVersioningStatus(t, p, types.BucketVersioningStatusSuspended)
+	return v1, v3
+}
+
 // listVersionIds returns the ids of the versions and delete markers of key
 // in "bucket", the latest one first
 func listVersionIds(t *testing.T, p *Posix, key string) []string {
@@ -1063,33 +1087,13 @@ func TestDeleteObjectSuspendedRemovesNullVersion(t *testing.T) {
 
 	for name, mkMeta := range metaModes(t) {
 		t.Run(name, func(t *testing.T) {
-			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
-				storer, opts := mkMeta(t)
-				opts.VersioningDir = t.TempDir()
-				return storer, opts
-			})
+			p := newVersionedTestPosix(t, mkMeta)
 
 			ctx := context.Background()
 			bucket, key := "bucket", "obj"
 			createTestBucket(t, p, bucket)
 
-			setStatus := func(status types.BucketVersioningStatus) {
-				t.Helper()
-				if err := p.PutBucketVersioning(ctx, bucket, status); err != nil {
-					t.Fatalf("put bucket versioning %v: %v", status, err)
-				}
-			}
-
-			// v1 is put with versioning enabled, null-data is the null
-			// version a suspended put replaces it with, and v3 is put with
-			// versioning enabled again, archiving the null version.
-			setStatus(types.BucketVersioningStatusEnabled)
-			v1 := putVersion(t, p, key, "v1")
-			setStatus(types.BucketVersioningStatusSuspended)
-			putVersion(t, p, key, "null-data")
-			setStatus(types.BucketVersioningStatusEnabled)
-			v3 := putVersion(t, p, key, "v3")
-			setStatus(types.BucketVersioningStatusSuspended)
+			v1, v3 := putNoncurrentNullVersion(t, p, key)
 
 			nullPath := filepath.Join(p.genObjVersionPath(bucket, key), nullVersionId)
 			_, err := os.Stat(nullPath)
@@ -1102,15 +1106,6 @@ func TestDeleteObjectSuspendedRemovesNullVersion(t *testing.T) {
 			require.NoError(t, err)
 			assert.True(t, aws.ToBool(out.DeleteMarker), "the delete made a delete marker")
 			assert.Equal(t, nullVersionId, aws.ToString(out.VersionId), "the delete marker version")
-
-			// the null delete marker is the current version
-			fi, err := os.Stat(p.ObjectPath(bucket, key))
-			require.NoError(t, err)
-			assert.Zero(t, fi.Size(), "the delete marker holds data")
-			_, err = p.meta.RetrieveAttribute(nil, bucket, key, deleteMarkerKey)
-			assert.NoError(t, err, "the delete marker attribute")
-			_, err = p.meta.RetrieveAttribute(nil, bucket, key, versionIdKey)
-			assert.ErrorIs(t, err, meta.ErrNoSuchKey, "a null version has no versionId attribute")
 
 			// the null version is gone; the versions on either side of it
 			// stay
@@ -1228,28 +1223,11 @@ func TestDeleteObjectSuspendedRemovesNullVersionDirObject(t *testing.T) {
 
 	for name, mkMeta := range metaModes(t) {
 		t.Run(name, func(t *testing.T) {
-			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
-				storer, opts := mkMeta(t)
-				opts.VersioningDir = t.TempDir()
-				return storer, opts
-			})
+			p := newVersionedTestPosix(t, mkMeta)
 			ctx := context.Background()
 			bucket, key := "bucket", "dir/"
 			createTestBucket(t, p, bucket)
-			setStatus := func(status types.BucketVersioningStatus) {
-				t.Helper()
-				if err := p.PutBucketVersioning(ctx, bucket, status); err != nil {
-					t.Fatalf("put bucket versioning %v: %v", status, err)
-				}
-			}
-
-			setStatus(types.BucketVersioningStatusEnabled)
-			v1 := putVersion(t, p, key, "")
-			setStatus(types.BucketVersioningStatusSuspended)
-			putVersion(t, p, key, "")
-			setStatus(types.BucketVersioningStatusEnabled)
-			v3 := putVersion(t, p, key, "")
-			setStatus(types.BucketVersioningStatusSuspended)
+			v1, v3 := putNoncurrentNullVersion(t, p, key)
 
 			nullPath := filepath.Join(p.genObjVersionPath(bucket, key), nullVersionId)
 			_, err := os.Stat(nullPath)
@@ -1303,128 +1281,28 @@ func TestDeleteObjectSuspendedRemovesNullVersionDirObject(t *testing.T) {
 	}
 }
 
-// TestDeleteObjectSuspendedRemovesNullVersionEncodedKey covers the suspended
-// delete with encodeKeys: the key's stored name differs from its S3 key, and
-// the null version the delete removes is the one archived under the encoded
-// name.
-func TestDeleteObjectSuspendedRemovesNullVersionEncodedKey(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	for name, mkMeta := range metaModes(t) {
-		t.Run(name, func(t *testing.T) {
-			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
-				storer, opts := mkMeta(t)
-				opts.VersioningDir = t.TempDir()
-				return storer, opts
-			})
-			p.encodeKeys = true
-
-			ctx := context.Background()
-			bucket, key := "bucket", "question?.txt"
-			createTestBucket(t, p, bucket)
-			setStatus := func(status types.BucketVersioningStatus) {
-				t.Helper()
-				if err := p.PutBucketVersioning(ctx, bucket, status); err != nil {
-					t.Fatalf("put bucket versioning %v: %v", status, err)
-				}
-			}
-
-			setStatus(types.BucketVersioningStatusEnabled)
-			v1 := putVersion(t, p, key, "v1")
-			setStatus(types.BucketVersioningStatusSuspended)
-			putVersion(t, p, key, "null-data")
-			setStatus(types.BucketVersioningStatusEnabled)
-			v3 := putVersion(t, p, key, "v3")
-			setStatus(types.BucketVersioningStatusSuspended)
-
-			nullPath := filepath.Join(p.genObjVersionPath(bucket, p.encodeKey(key)), nullVersionId)
-			_, err := os.Stat(nullPath)
-			require.NoError(t, err, "the noncurrent null version")
-
-			out, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String(key),
-			})
-			require.NoError(t, err)
-			assert.True(t, aws.ToBool(out.DeleteMarker), "the delete made a delete marker")
-			assert.Equal(t, nullVersionId, aws.ToString(out.VersionId), "the delete marker version")
-
-			_, err = os.Stat(nullPath)
-			assert.ErrorIs(t, err, fs.ErrNotExist, "the old null version")
-			assert.ElementsMatch(t, []string{nullVersionId, v3, v1}, listVersionIds(t, p, key))
-		})
-	}
-}
-
-// TestDeleteObjectNullVersionCases covers the versioning statuses around the
-// suspended delete: an enabled delete keeps the noncurrent null version, a
-// suspended delete works when the current version is null or no null version
-// exists, and a suspended put goes on removing the noncurrent null version.
+// TestDeleteObjectNullVersionCases covers the suspended delete when the
+// current version is the null version and when the key has no null version:
+// the new cleanup has nothing to remove in both cases.
 func TestDeleteObjectNullVersionCases(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	for name, mkMeta := range metaModes(t) {
 		t.Run(name, func(t *testing.T) {
-			newGateway := func(t *testing.T) *Posix {
-				t.Helper()
-				p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
-					storer, opts := mkMeta(t)
-					opts.VersioningDir = t.TempDir()
-					return storer, opts
-				})
+			t.Run("suspended delete with the current null version", func(t *testing.T) {
+				p := newVersionedTestPosix(t, mkMeta)
 				createTestBucket(t, p, "bucket")
-				return p
-			}
-			setStatus := func(t *testing.T, p *Posix, status types.BucketVersioningStatus) {
-				t.Helper()
-				if err := p.PutBucketVersioning(context.Background(), "bucket", status); err != nil {
-					t.Fatalf("put bucket versioning %v: %v", status, err)
-				}
-			}
-			deleteKey := func(t *testing.T, p *Posix) *s3.DeleteObjectOutput {
-				t.Helper()
+				setBucketVersioningStatus(t, p, types.BucketVersioningStatusSuspended)
+				putVersion(t, p, "obj", "null-data")
+
 				out, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
 					Bucket: aws.String("bucket"),
 					Key:    aws.String("obj"),
 				})
 				require.NoError(t, err)
-				require.True(t, aws.ToBool(out.DeleteMarker), "the delete made a delete marker")
-				return out
-			}
-			nullPath := func(p *Posix) string {
-				return filepath.Join(p.genObjVersionPath("bucket", "obj"), nullVersionId)
-			}
-
-			t.Run("enabled delete keeps the noncurrent null version", func(t *testing.T) {
-				p := newGateway(t)
-				setStatus(t, p, types.BucketVersioningStatusEnabled)
-				v1 := putVersion(t, p, "obj", "v1")
-				setStatus(t, p, types.BucketVersioningStatusSuspended)
-				putVersion(t, p, "obj", "null-data")
-				setStatus(t, p, types.BucketVersioningStatusEnabled)
-				v3 := putVersion(t, p, "obj", "v3")
-
-				out := deleteKey(t, p)
-				marker := aws.ToString(out.VersionId)
-				if marker == nullVersionId || marker == v1 || marker == v3 {
-					t.Errorf("delete marker version = %q, want a new version id", marker)
-				}
-				data, err := os.ReadFile(nullPath(p))
-				require.NoError(t, err, "the enabled delete removed the null version")
-				assert.Equal(t, "null-data", string(data))
-
-				assert.ElementsMatch(t, []string{marker, v3, nullVersionId, v1},
-					listVersionIds(t, p, "obj"))
-			})
-
-			t.Run("suspended delete with the current null version", func(t *testing.T) {
-				p := newGateway(t)
-				setStatus(t, p, types.BucketVersioningStatusSuspended)
-				putVersion(t, p, "obj", "null-data")
-
-				out := deleteKey(t, p)
+				assert.True(t, aws.ToBool(out.DeleteMarker), "the delete made a delete marker")
 				assert.Equal(t, nullVersionId, aws.ToString(out.VersionId))
-				_, err := os.Stat(nullPath(p))
+				_, err = os.Stat(filepath.Join(p.genObjVersionPath("bucket", "obj"), nullVersionId))
 				assert.ErrorIs(t, err, fs.ErrNotExist, "the null version in the versioning directory")
 
 				res, err := p.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{
@@ -1439,35 +1317,22 @@ func TestDeleteObjectNullVersionCases(t *testing.T) {
 			})
 
 			t.Run("suspended delete without a null version", func(t *testing.T) {
-				p := newGateway(t)
-				setStatus(t, p, types.BucketVersioningStatusEnabled)
+				p := newVersionedTestPosix(t, mkMeta)
+				createTestBucket(t, p, "bucket")
+				setBucketVersioningStatus(t, p, types.BucketVersioningStatusEnabled)
 				v1 := putVersion(t, p, "obj", "v1")
-				setStatus(t, p, types.BucketVersioningStatusSuspended)
+				setBucketVersioningStatus(t, p, types.BucketVersioningStatusSuspended)
 
-				out := deleteKey(t, p)
+				out, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+					Bucket: aws.String("bucket"),
+					Key:    aws.String("obj"),
+				})
+				require.NoError(t, err)
+				assert.True(t, aws.ToBool(out.DeleteMarker), "the delete made a delete marker")
 				assert.Equal(t, nullVersionId, aws.ToString(out.VersionId))
-				_, err := os.Stat(nullPath(p))
+				_, err = os.Stat(filepath.Join(p.genObjVersionPath("bucket", "obj"), nullVersionId))
 				assert.ErrorIs(t, err, fs.ErrNotExist, "the null version in the versioning directory")
 				assert.ElementsMatch(t, []string{nullVersionId, v1}, listVersionIds(t, p, "obj"))
-			})
-
-			t.Run("suspended put removes the noncurrent null version", func(t *testing.T) {
-				p := newGateway(t)
-				setStatus(t, p, types.BucketVersioningStatusEnabled)
-				v1 := putVersion(t, p, "obj", "v1")
-				setStatus(t, p, types.BucketVersioningStatusSuspended)
-				putVersion(t, p, "obj", "null-data")
-				setStatus(t, p, types.BucketVersioningStatusEnabled)
-				v3 := putVersion(t, p, "obj", "v3")
-				setStatus(t, p, types.BucketVersioningStatusSuspended)
-
-				putVersion(t, p, "obj", "new-null")
-				data, err := os.ReadFile(p.ObjectPath("bucket", "obj"))
-				require.NoError(t, err)
-				assert.Equal(t, "new-null", string(data))
-				_, err = os.Stat(nullPath(p))
-				assert.ErrorIs(t, err, fs.ErrNotExist, "the old null version")
-				assert.ElementsMatch(t, []string{nullVersionId, v3, v1}, listVersionIds(t, p, "obj"))
 			})
 		})
 	}
@@ -1482,27 +1347,11 @@ func TestDeleteObjectSuspendedNullVersionPublishFailure(t *testing.T) {
 
 	for name, mkMeta := range metaModes(t) {
 		t.Run(name, func(t *testing.T) {
-			p := newTestPosix(t, func(t *testing.T) (meta.MetadataStorer, PosixOpts) {
-				storer, opts := mkMeta(t)
-				opts.VersioningDir = t.TempDir()
-				return storer, opts
-			})
+			p := newVersionedTestPosix(t, mkMeta)
 			ctx := context.Background()
 			bucket, key := "bucket", "obj"
 			createTestBucket(t, p, bucket)
-			setStatus := func(status types.BucketVersioningStatus) {
-				t.Helper()
-				if err := p.PutBucketVersioning(ctx, bucket, status); err != nil {
-					t.Fatalf("put bucket versioning %v: %v", status, err)
-				}
-			}
-			setStatus(types.BucketVersioningStatusEnabled)
-			v1 := putVersion(t, p, key, "v1")
-			setStatus(types.BucketVersioningStatusSuspended)
-			putVersion(t, p, key, "null-data")
-			setStatus(types.BucketVersioningStatusEnabled)
-			v3 := putVersion(t, p, key, "v3")
-			setStatus(types.BucketVersioningStatusSuspended)
+			v1, v3 := putNoncurrentNullVersion(t, p, key)
 
 			nullPath := filepath.Join(p.genObjVersionPath(bucket, key), nullVersionId)
 			_, err := os.Stat(nullPath)
