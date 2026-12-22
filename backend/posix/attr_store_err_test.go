@@ -156,6 +156,7 @@ func TestAttrStoreErr(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p := newTestPosix(t, mkMeta)
+			p.copyObjectThreshold = 4 << 20
 			bucket, key := "bucket", "object"
 			createTestBucket(t, p, bucket)
 			if _, err := testPut(p, bucket, key, []byte("data"), nil, nil); err != nil {
@@ -170,7 +171,7 @@ func TestAttrStoreErr(t *testing.T) {
 			}
 			taggedMp, checksumMp, etagMp, mpMetaMp := upload("tagged-mp"), upload("checksum-mp"), upload("etag-mp"), upload("mp-meta-mp")
 
-			runAttrStoreCases(t, p, []attrStoreCase{
+			cases := []attrStoreCase{
 				{"PutObjectTagging", tagHdr, func() error {
 					return p.PutObjectTagging(ctx, bucket, key, "", tags)
 				}, nil},
@@ -218,26 +219,6 @@ func TestAttrStoreErr(t *testing.T) {
 					})
 					return err
 				}, func(t *testing.T) { noUploadLeft(t, p, bucket, "metadata-mp") }},
-				{"PutObject with metadata", metadataHdr, func() error {
-					_, err := p.PutObject(ctx, s3response.PutObjectInput{
-						Bucket:        &bucket,
-						Key:           aws.String("metadata"),
-						Body:          bytes.NewReader([]byte("data")),
-						ContentLength: aws.Int64(4),
-						Metadata:      map[string]string{"key": "value"},
-					})
-					return err
-				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "metadata") }},
-				{"PutObject with a content type", contentTypeHdr, func() error {
-					_, err := p.PutObject(ctx, s3response.PutObjectInput{
-						Bucket:        &bucket,
-						Key:           aws.String("content-type"),
-						Body:          bytes.NewReader([]byte("data")),
-						ContentLength: aws.Int64(4),
-						ContentType:   aws.String("text/plain"),
-					})
-					return err
-				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "content-type") }},
 				{"CompleteMultipartUpload tags", tagHdr, func() error {
 					return taggedMp.complete(p, bucket)
 				}, func(t *testing.T) { objectNotPublished(t, p, bucket, taggedMp.key) }},
@@ -250,7 +231,61 @@ func TestAttrStoreErr(t *testing.T) {
 				{"CompleteMultipartUpload multipart metadata", mpMetaKey, func() error {
 					return mpMetaMp.complete(p, bucket)
 				}, func(t *testing.T) { objectNotPublished(t, p, bucket, mpMetaMp.key) }},
-			})
+				// a self-copy with another checksum algorithm stores the
+				// new checksum before the metadata
+				{"CopyObject onto itself with another checksum algorithm", checksumsKey, func() error {
+					_, err := p.CopyObject(ctx, s3response.CopyObjectInput{
+						Bucket:              &bucket,
+						Key:                 &key,
+						CopySource:          aws.String(bucket + "/" + key),
+						ExpectedBucketOwner: aws.String(""),
+						MetadataDirective:   types.MetadataDirectiveReplace,
+						ChecksumAlgorithm:   types.ChecksumAlgorithmSha512,
+					})
+					return err
+				}, nil},
+			}
+
+			// every store of PutObject, on the staged file of an object
+			// and on a directory object
+			for _, a := range []struct {
+				attr  string
+				input s3response.PutObjectInput
+			}{
+				{contentTypeHdr, s3response.PutObjectInput{ContentType: aws.String("text/plain")}},
+				{contentEncHdr, s3response.PutObjectInput{ContentEncoding: aws.String("gzip")}},
+				{contentDispHdr, s3response.PutObjectInput{ContentDisposition: aws.String("inline")}},
+				{contentLangHdr, s3response.PutObjectInput{ContentLanguage: aws.String("en")}},
+				{cacheCtrlHdr, s3response.PutObjectInput{CacheControl: aws.String("no-cache")}},
+				{expiresHdr, s3response.PutObjectInput{Expires: aws.String("Wed, 21 Oct 2026 07:28:00 GMT")}},
+				{websiteRedirectHdr, s3response.PutObjectInput{WebsiteRedirectLocation: aws.String("/other")}},
+				{metadataHdr, s3response.PutObjectInput{Metadata: map[string]string{"key": "value"}}},
+				{checksumsKey, s3response.PutObjectInput{}},
+				{etagkey, s3response.PutObjectInput{}},
+			} {
+				for _, dir := range []bool{false, true} {
+					obj, body, name := "put-"+a.attr, []byte("data"), "PutObject "+a.attr
+					if dir {
+						if a.attr == contentEncHdr || a.attr == contentDispHdr || a.attr == contentLangHdr || a.attr == cacheCtrlHdr || a.attr == expiresHdr {
+							continue // a directory object doesn't store these
+						}
+						obj, body, name = obj+"-dir/", nil, name+" of a directory object"
+					}
+					input := a.input
+					input.Bucket, input.Key = &bucket, &obj
+					input.Body, input.ContentLength = bytes.NewReader(body), aws.Int64(int64(len(body)))
+					cases = append(cases, attrStoreCase{name, a.attr, func() error {
+						_, err := p.PutObject(ctx, input)
+						return err
+					}, func(t *testing.T) {
+						if !dir {
+							objectNotPublished(t, p, bucket, obj)
+						}
+					}})
+				}
+			}
+
+			runAttrStoreCases(t, p, cases)
 
 			// any other S3 error, such as the MethodNotAllowed of a
 			// read-only file system, is still wrapped
@@ -372,6 +407,27 @@ func TestAttrStoreErrObjectLock(t *testing.T) {
 				{"PutObject of a directory object with a retention", objectRetentionKey, func() error {
 					return put("dir2/", "", types.ObjectLockModeGovernance)
 				}, nil},
+				{"PutObject version id", versionIdKey, func() error {
+					return put("version", "", "")
+				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "version") }},
+				{"PutObject of a directory object, version id", versionIdKey, func() error {
+					return put("dir3/", "", "")
+				}, nil},
+				// the default lock configuration is stored after the tags
+				{"CreateBucket with tags and Object Lock", bucketLockKey, func() error {
+					return p.CreateBucket(ctx, &s3.CreateBucketInput{
+						Bucket:                     aws.String("locked-bucket"),
+						ObjectLockEnabledForBucket: aws.Bool(true),
+						CreateBucketConfiguration: &types.CreateBucketConfiguration{
+							Tags: []types.Tag{{Key: aws.String("key"), Value: aws.String("value")}},
+						},
+					}, []byte{})
+				}, func(t *testing.T) {
+					_, err := p.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("locked-bucket")})
+					if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchBucket)) {
+						t.Errorf("head bucket: got %v, want NoSuchBucket", err)
+					}
+				}},
 			})
 		})
 	}

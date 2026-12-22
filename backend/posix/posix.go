@@ -1206,7 +1206,7 @@ func (p *Posix) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, a
 
 		err = p.meta.StoreAttribute(nil, bucket, "", bucketLockKey, defaultLockParsed)
 		if err != nil {
-			return fmt.Errorf("set default bucket lock: %w", err)
+			return attrStoreErr("set default bucket lock", err)
 		}
 	}
 
@@ -6148,40 +6148,40 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 
 			err = p.storeObjectMetadata(nil, *po.Bucket, object, po.Metadata)
 			if err != nil {
-				return fmt.Errorf("set object metadata: %w", err)
+				return attrStoreErr("set object metadata", err)
 			}
 
 			// set etag attribute to signify this dir was specifically put
 			err = p.meta.StoreAttribute(nil, *po.Bucket, object, etagkey,
 				[]byte(dirETag))
 			if err != nil {
-				return fmt.Errorf("set etag attr: %w", err)
+				return attrStoreErr("set etag attr", err)
 			}
 
 			// set "application/x-directory" content-type
 			err = p.meta.StoreAttribute(nil, *po.Bucket, object, contentTypeHdr,
 				[]byte(backend.DirContentType))
 			if err != nil {
-				return fmt.Errorf("set content-type attr: %w", err)
+				return attrStoreErr("set content-type attr", err)
 			}
 
 			if getString(po.WebsiteRedirectLocation) != "" {
 				err = p.meta.StoreAttribute(nil, *po.Bucket, object, websiteRedirectHdr,
 					[]byte(*po.WebsiteRedirectLocation))
 				if err != nil {
-					return fmt.Errorf("set website-redirect-location attr: %w", err)
+					return attrStoreErr("set website-redirect-location attr", err)
 				}
 			}
 
 			err = p.storeChecksums(nil, *po.Bucket, object, checksum)
 			if err != nil {
-				return fmt.Errorf("store checksum: %w", err)
+				return attrStoreErr("store checksum", err)
 			}
 
 			if versionID != "" {
 				err = p.meta.StoreAttribute(nil, *po.Bucket, object, versionIdKey, []byte(versionID))
 				if err != nil {
-					return fmt.Errorf("set versionId attr: %w", err)
+					return attrStoreErr("set versionId attr", err)
 				}
 			}
 			return nil
@@ -6458,12 +6458,12 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 	checksum.SetSum(checksumAlgorithm, &sum)
 	err = p.storeChecksums(f.File(), *po.Bucket, object, checksum)
 	if err != nil {
-		return s3response.PutObjectOutput{}, fmt.Errorf("store checksum: %w", err)
+		return s3response.PutObjectOutput{}, attrStoreErr("store checksum", err)
 	}
 
 	err = p.meta.StoreAttribute(f.File(), *po.Bucket, object, etagkey, []byte(etag))
 	if err != nil {
-		return s3response.PutObjectOutput{}, fmt.Errorf("set etag attr: %w", err)
+		return s3response.PutObjectOutput{}, attrStoreErr("set etag attr", err)
 	}
 
 	err = p.storeObjectMetaProperties(f.File(), *po.Bucket, object,
@@ -6484,7 +6484,7 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 	if versionID != "" && versionID != nullVersionId {
 		err := p.meta.StoreAttribute(f.File(), *po.Bucket, object, versionIdKey, []byte(versionID))
 		if err != nil {
-			return s3response.PutObjectOutput{}, fmt.Errorf("set versionId attr: %w", err)
+			return s3response.PutObjectOutput{}, attrStoreErr("set versionId attr", err)
 		}
 	}
 
@@ -9266,7 +9266,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 
 				err = p.storeChecksums(f, dstBucket, dstObject, checksums)
 				if err != nil {
-					return s3response.CopyObjectOutput{}, fmt.Errorf("store checksum: %w", err)
+					return s3response.CopyObjectOutput{}, attrStoreErr("store checksum", err)
 				}
 			}
 		}
