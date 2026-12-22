@@ -680,3 +680,30 @@ func DeleteObject_expected_bucket_owner(s *S3Conf) error {
 func DeleteObject_empty_version_id(s *S3Conf) error {
 	return testEmptyVersionId(s, "DeleteObject_empty_version_id", http.MethodDelete, "", nil)
 }
+
+// The size in a condition is that of the object, not of what is stored.
+func DeleteObject_sse_conditional_size(s *S3Conf) error {
+	testName := "DeleteObject_sse_conditional_size"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			obj, size := "my-obj", int64(100_000)
+			if _, err := putObjectSSE(s3client, bucket, obj, size, e); err != nil {
+				return err
+			}
+			deleteIfSize := func(size int64) error {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				defer cancel()
+				_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{
+					Bucket:      &bucket,
+					Key:         &obj,
+					IfMatchSize: &size,
+				})
+				return err
+			}
+			if err := checkApiErr(deleteIfSize(size+1), s3err.GetAPIError(s3err.ErrPreconditionFailed)); err != nil {
+				return err
+			}
+			return deleteIfSize(size)
+		})
+	})
+}

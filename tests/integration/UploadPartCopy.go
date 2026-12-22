@@ -1321,3 +1321,231 @@ func UploadPartCopy_whole_composite_source_complete(s *S3Conf) error {
 		return err
 	})
 }
+
+func UploadPartCopy_sse(s *S3Conf) error {
+	testName := "UploadPartCopy_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, obj := "src-obj", "my-obj"
+		return forEachSSE(s, func(src objectSSE) error {
+			put, err := putObjectSSE(s3client, bucket, srcObj, 300_000, src)
+			if err != nil {
+				return err
+			}
+			return forEachSSE(s, func(dst objectSSE) error {
+				for _, r := range []struct {
+					sourceRange *string
+					data        []byte
+				}{
+					{nil, put.data},
+					{getPtr("bytes=0-99"), put.data[:100]},
+					{getPtr("bytes=65000-200000"), put.data[65000:200001]},
+				} {
+					mp, err := createMp(s3client, bucket, obj, withSSE(dst))
+					if err != nil {
+						return err
+					}
+					input := &s3.UploadPartCopyInput{
+						Bucket:          &bucket,
+						Key:             &obj,
+						UploadId:        mp.UploadId,
+						PartNumber:      getPtr(int32(1)),
+						CopySource:      getPtr(bucket + "/" + srcObj),
+						CopySourceRange: r.sourceRange,
+					}
+					src.applyCopySource(input)
+					dst.apply(input)
+					ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+					out, err := s3client.UploadPartCopy(ctx, input)
+					cancel()
+					if err != nil {
+						return err
+					}
+					if err := dst.check(out); err != nil {
+						return err
+					}
+					if err := dst.checkETag(out.CopyPartResult.ETag, r.data); err != nil {
+						return err
+					}
+
+					_, err = completeMp(s3client, bucket, obj, *mp.UploadId, []types.Part{
+						{ETag: out.CopyPartResult.ETag, PartNumber: input.PartNumber},
+					})
+					if err != nil {
+						return err
+					}
+					if err := checkObjectSSE(s3client, bucket, obj, "", r.data, dst); err != nil {
+						return fmt.Errorf("source range %q: %w", getString(r.sourceRange), err)
+					}
+				}
+
+				// more is stored than the data, which a source range can't reach
+				mp, err := createMp(s3client, bucket, obj, withSSE(dst))
+				if err != nil {
+					return err
+				}
+				input := &s3.UploadPartCopyInput{
+					Bucket:          &bucket,
+					Key:             &obj,
+					UploadId:        mp.UploadId,
+					PartNumber:      getPtr(int32(1)),
+					CopySource:      getPtr(bucket + "/" + srcObj),
+					CopySourceRange: getPtr(fmt.Sprintf("bytes=%d-%d", len(put.data), len(put.data)+10)),
+				}
+				src.applyCopySource(input)
+				dst.apply(input)
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err = s3client.UploadPartCopy(ctx, input)
+				cancel()
+				return checkApiErr(err, s3err.GetInvalidArgExceedingRange(int64(len(put.data))))
+			})
+		})
+	})
+}
+
+func UploadPartCopy_sse_c_invalid_keys(s *S3Conf) error {
+	testName := "UploadPartCopy_sse_c_invalid_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		copyPart := func(ctx context.Context, srcKey, key, uploadId string, src, dst objectSSE) error {
+			input := &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        &key,
+				UploadId:   &uploadId,
+				PartNumber: getPtr(int32(1)),
+				CopySource: getPtr(bucket + "/" + srcKey),
+			}
+			src.applyCopySource(input)
+			dst.apply(input)
+			_, err := s3client.UploadPartCopy(ctx, input)
+			return err
+		}
+
+		tests, err := sseCReadCases(s3client, bucket, s3err.ErrSSECKeyMismatch)
+		if err != nil {
+			return err
+		}
+		mp, err := createMp(s3client, bucket, "my-obj")
+		if err != nil {
+			return err
+		}
+		for _, test := range tests {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			err := copyPart(ctx, test.key, "my-obj", *mp.UploadId, test.sse, objectSSE{})
+			cancel()
+			if err := checkApiErr(err, test.err); err != nil {
+				return fmt.Errorf("source %v: %w", test.key, err)
+			}
+		}
+
+		return checkSSECUploadKeys(s3client, bucket, func(ctx context.Context, key, uploadId string, e objectSSE) error {
+			return copyPart(ctx, "sse-c-obj", key, uploadId, sseC, e)
+		})
+	})
+}
+
+// A copied part has the encryption of its multipart upload.
+func UploadPartCopy_sse_policy_conditions(s *S3Conf) error {
+	testName := "UploadPartCopy_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// the key of the source isn't a key that the request encrypts with
+		srcObj, src := "src-obj", objectSSE{}
+		if s.sseCEnabled() {
+			src = sseC
+		}
+		if _, err := putObjectSSE(s3client, bucket, srcObj, 100, src); err != nil {
+			return err
+		}
+		return checkSSEPolicyConditions(s, s3client, bucket, true, func(u ssePolicyUpload) error {
+			input := &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        &u.key,
+				UploadId:   &u.uploadId,
+				PartNumber: getPtr(int32(2)),
+				CopySource: getPtr(bucket + "/" + srcObj),
+			}
+			src.applyCopySource(input)
+			u.sse.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := u.client.UploadPartCopy(ctx, input)
+			return err
+		})
+	})
+}
+
+func UploadPartCopy_sse_unsupported_headers(s *S3Conf) error {
+	testName := "UploadPartCopy_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, obj := "src-obj", "my-obj"
+		if _, err := putObjects(s3client, []string{srcObj}, bucket); err != nil {
+			return err
+		}
+		mp, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        &obj,
+				UploadId:   mp.UploadId,
+				PartNumber: getPtr(int32(1)),
+				CopySource: getPtr(bucket + "/" + srcObj),
+			}, opts...)
+			return err
+		})
+	})
+}
+
+func UploadPartCopy_sse_c_blocked(s *S3Conf) error {
+	testName := "UploadPartCopy_sse_c_blocked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, obj := "src-obj", "my-obj"
+		put, err := putObjectSSE(s3client, bucket, srcObj, 100, sseC)
+		if err != nil {
+			return err
+		}
+		withKey, err := createMp(s3client, bucket, obj, withSSE(sseC))
+		if err != nil {
+			return err
+		}
+		withoutKey, err := createMp(s3client, bucket, obj, withSSE(sseS3))
+		if err != nil {
+			return err
+		}
+		if err := blockSSEC(s3client, bucket); err != nil {
+			return err
+		}
+
+		copyPart := func(uploadId *string, dst objectSSE) (*s3.UploadPartCopyOutput, error) {
+			input := &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        &obj,
+				UploadId:   uploadId,
+				PartNumber: getPtr(int32(1)),
+				CopySource: getPtr(bucket + "/" + srcObj),
+			}
+			sseC.applyCopySource(input)
+			dst.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			return s3client.UploadPartCopy(ctx, input)
+		}
+		_, err = copyPart(withKey.UploadId, sseC)
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECBlocked)); err != nil {
+			return err
+		}
+
+		// the key of the source is not blocked
+		out, err := copyPart(withoutKey.UploadId, sseS3)
+		if err != nil {
+			return err
+		}
+		_, err = completeMp(s3client, bucket, obj, *withoutKey.UploadId, []types.Part{
+			{ETag: out.CopyPartResult.ETag, PartNumber: getPtr(int32(1))},
+		})
+		if err != nil {
+			return err
+		}
+		return checkObjectSSE(s3client, bucket, obj, "", put.data, sseS3)
+	})
+}

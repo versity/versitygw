@@ -21,6 +21,7 @@ import (
 	"crypto/md5"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -2012,15 +2013,15 @@ func putObjectAborted(s *S3Conf, bucket, obj string, declared int, body []byte, 
 		addr = net.JoinHostPort(req.URL.Hostname(), port)
 	}
 
-	var conn net.Conn
-	if req.URL.Scheme == "https" {
-		dialer := &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: s.tlsStatus}}
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}
+	conn, err := dialRetry(ctx, "tcp", addr)
 	if err != nil {
 		return 0, fmt.Errorf("connect to %v: %w", addr, err)
+	}
+	if req.URL.Scheme == "https" {
+		conn = tls.Client(conn, &tls.Config{
+			ServerName:         req.URL.Hostname(),
+			InsecureSkipVerify: s.tlsStatus,
+		})
 	}
 	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -2229,5 +2230,240 @@ func PutObject_unsigned_payload_with_aws_chunked_content_encoding(s *S3Conf) err
 		}
 
 		return nil
+	})
+}
+
+func PutObject_sse(s *S3Conf) error {
+	testName := "PutObject_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			for _, size := range sseObjectSizes {
+				// the last one is a directory object
+				for _, key := range []string{"my-obj", "dir/my-obj", "my-dir/"} {
+					size := objDataLen(key, size)
+					out, err := putObjectSSE(s3client, bucket, key, size, e)
+					if err != nil {
+						return err
+					}
+					if err := e.check(out.res); err != nil {
+						return err
+					}
+					if err := e.checkETag(out.res.ETag, out.data); err != nil {
+						return err
+					}
+					if err := checkObjectSSE(s3client, bucket, key, "", out.data, e); err != nil {
+						return fmt.Errorf("%v bytes: %w", size, err)
+					}
+				}
+			}
+			return nil
+		})
+	})
+}
+
+// A bucket encrypts the objects that are uploaded without a choice.
+func PutObject_sse_bucket_default(s *S3Conf) error {
+	testName := "PutObject_sse_bucket_default"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		check := func() error {
+			out, err := putObjectSSE(s3client, bucket, "my-obj", 100_000, objectSSE{})
+			if err != nil {
+				return err
+			}
+			if err := sseS3.check(out.res); err != nil {
+				return err
+			}
+			return checkObjectSSE(s3client, bucket, "my-obj", "", out.data, sseS3)
+		}
+
+		if err := check(); err != nil {
+			return fmt.Errorf("no configuration: %w", err)
+		}
+		if err := putBucketEncryption(s3client, bucket, defaultEncryptionRule()); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return fmt.Errorf("explicit configuration: %w", err)
+		}
+		return nil
+	})
+}
+
+func PutObject_sse_kms_bucket_default(s *S3Conf) error {
+	testName := "PutObject_sse_kms_bucket_default"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEKMSBucketDefaults(s, s3client, bucket, func(request, expected objectSSE) error {
+			out, err := putObjectSSE(s3client, bucket, "my-obj", 100, request)
+			if err != nil {
+				return err
+			}
+			if err := expected.check(out.res); err != nil {
+				return err
+			}
+			return checkObjectSSE(s3client, bucket, "my-obj", "", out.data, expected)
+		})
+	})
+}
+
+func PutObject_sse_kms_context(s *S3Conf) error {
+	testName := "PutObject_sse_kms_context"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEKMSContexts(bucket, "my-obj", func(request, expected objectSSE) error {
+			out, err := putObjectSSE(s3client, bucket, "my-obj", 100, request)
+			if err != nil {
+				return err
+			}
+			if err := expected.check(out.res); err != nil {
+				return err
+			}
+			return checkObjectSSE(s3client, bucket, "my-obj", "", out.data, expected)
+		})
+	})
+}
+
+func PutObject_sse_c_blocked(s *S3Conf) error {
+	testName := "PutObject_sse_c_blocked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		put, err := putObjectSSE(s3client, bucket, obj, 100, sseC)
+		if err != nil {
+			return err
+		}
+		if err := blockSSEC(s3client, bucket); err != nil {
+			return err
+		}
+
+		_, err = putObjectSSE(s3client, bucket, obj, 100, sseC)
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECBlocked)); err != nil {
+			return err
+		}
+		// the object uploaded before can still be read
+		if err := checkObjectSSE(s3client, bucket, obj, "", put.data, sseC); err != nil {
+			return err
+		}
+
+		if err := putBucketEncryption(s3client, bucket, defaultEncryptionRule()); err != nil {
+			return err
+		}
+		_, err = putObjectSSE(s3client, bucket, obj, 100, sseC)
+		return err
+	})
+}
+
+func PutObject_sse_policy_conditions(s *S3Conf) error {
+	testName := "PutObject_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEPolicyConditions(s, s3client, bucket, false, func(u ssePolicyUpload) error {
+			_, err := putObjectSSE(u.client, bucket, u.key, 100, u.sse)
+			return err
+		})
+	})
+}
+
+// A statement that allows uploads by their encryption is the only grant of
+// the user: any other upload isn't allowed by it.
+func PutObject_sse_policy_condition_allow(s *S3Conf) error {
+	testName := "PutObject_sse_policy_condition_allow"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		userClient := s.getUserClient(testuser)
+		kmsBucket := encryptionRule(types.ServerSideEncryptionAwsKms, "", false, types.EncryptionTypeNone)
+
+		for _, test := range []struct {
+			condition string
+			bucket    types.ServerSideEncryptionRule
+			allowed   []objectSSE
+			denied    []objectSSE
+		}{
+			{fmt.Sprintf(`{"StringEquals":{%q:["aws:kms","aws:kms:dsse"]}}`, sseConditionKey), kmsBucket,
+				[]objectSSE{sseKMS, sseDualLayer}, []objectSSE{{}, sseS3, sseC}},
+			{fmt.Sprintf(`{"StringEquals":{%q:%q}}`, sseKMSKeyIDConditionKey, defaultKMSKey), kmsBucket,
+				[]objectSSE{{}, sseKMS, sseDualLayer}, []objectSSE{sseS3, sseC}},
+			{fmt.Sprintf(`{"StringEquals":{%q:%q}}`, sseKMSKeyIDConditionKey, defaultKMSKey), defaultEncryptionRule(),
+				[]objectSSE{sseKMS}, []objectSSE{{}, sseS3, sseC}},
+			{fmt.Sprintf(`{"StringEquals":{%q:"AES256"}}`, sseCustomerConditionKey), defaultEncryptionRule(),
+				[]objectSSE{sseC}, []objectSSE{{}, sseS3, sseKMS}},
+			{fmt.Sprintf(`{"Null":{%q:"true",%q:"true"}}`, sseConditionKey, sseCustomerConditionKey), defaultEncryptionRule(),
+				[]objectSSE{{}}, []objectSSE{sseS3, sseKMS, sseC}},
+		} {
+			if err := putBucketEncryption(s3client, bucket, test.bucket); err != nil {
+				return err
+			}
+			err := putBucketPolicyDoc(s, bucket, bucketStatement{
+				Effect:    "Allow",
+				Principal: testuser.access,
+				Action:    "s3:PutObject",
+				Resource:  fmt.Sprintf("arn:aws:s3:::%s/*", bucket),
+				Condition: json.RawMessage(test.condition),
+			})
+			if err != nil {
+				return fmt.Errorf("policy condition %v: %w", test.condition, err)
+			}
+
+			for i, e := range append(test.allowed, test.denied...) {
+				if e.customerKey != "" && !s.sseCEnabled() {
+					continue
+				}
+				_, err := putObjectSSE(userClient, bucket, "my-obj", 100, e)
+				if i >= len(test.allowed) {
+					err = checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
+				}
+				if err != nil {
+					return fmt.Errorf("policy condition %v, bucket with %v, request with %+v: %w",
+						test.condition, sprintEncryptionRules(test.bucket), e, err)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func PutObject_sse_invalid_headers(s *S3Conf) error {
+	testName := "PutObject_sse_invalid_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkInvalidSSEHeaders(s, s3client, bucket, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    getPtr("my-obj"),
+			}, opts...)
+			return err
+		})
+	})
+}
+
+// The checksum of an object is the one of the uploaded data, whichever way it
+// is encrypted.
+func PutObject_sse_checksums(s *S3Conf) error {
+	testName := "PutObject_sse_checksums"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		return forEachSSE(s, func(e objectSSE) error {
+			for _, algo := range []types.ChecksumAlgorithm{
+				types.ChecksumAlgorithmCrc32,
+				types.ChecksumAlgorithmSha256,
+				types.ChecksumAlgorithmCrc64nvme,
+			} {
+				input := &s3.PutObjectInput{Bucket: &bucket, Key: &obj, ChecksumAlgorithm: algo}
+				e.apply(input)
+				out, err := putObjectWithData(100_000, input, s3client)
+				if err != nil {
+					return err
+				}
+				expected, err := objectChecksum(algo, types.ChecksumTypeFullObject, nil, out.data)
+				if err != nil {
+					return err
+				}
+				if got := getString(getPutObjectChecksum(out.res, algo)); got != expected {
+					return fmt.Errorf("expected the %v checksum to be %v, instead got %v", algo, expected, got)
+				}
+				if err := checkHeadChecksumSSE(s3client, bucket, obj, e, algo, expected); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	})
 }

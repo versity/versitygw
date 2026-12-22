@@ -78,6 +78,9 @@ func TestPresignedAuthentication(ts *TestState) {
 	ts.Run(PresignedAuth_CopyObject_strips_aws_chunked_content_encoding)
 	ts.Run(PresignedAuth_CreateMultipartUpload_strips_aws_chunked_content_encoding)
 	ts.Run(PresignedAuth_Put_GetObject_with_data)
+	if ts.conf.sseEnabled {
+		ts.Run(PresignedAuth_Put_GetObject_sse)
+	}
 	if !ts.conf.azureTests {
 		ts.Run(PresignedAuth_Put_GetObject_with_UTF8_chars)
 	}
@@ -228,8 +231,9 @@ func TestPutObject(ts *TestState) {
 		ts.Run(PutObject_with_metadata)
 	}
 	ts.Run(PutObject_success)
-	ts.Run(PutObject_sse_c_invalid_headers)
-	ts.Run(PutObject_unsupported_sse_not_implemented)
+	if ts.conf.tlsStatus {
+		ts.Run(PutObject_sse_c_invalid_headers)
+	}
 	ts.Run(PutObject_default_content_type)
 	ts.Run(PutObject_multipart_form_data_body)
 	ts.Run(PutObject_overwrite_resets_attributes)
@@ -249,6 +253,23 @@ func TestPutObject(ts *TestState) {
 	ts.Run(PutObject_object_acl_not_supported)
 	ts.Run(PutObject_long_metadata)
 	ts.Run(PutObject_invalid_website_redirect_location)
+	ts.Run(PutObject_sse_invalid_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(PutObject_sse)
+		ts.Run(PutObject_sse_bucket_default)
+		ts.Run(PutObject_sse_kms_context)
+		ts.Run(PutObject_sse_policy_conditions)
+		ts.Run(PutObject_sse_policy_condition_allow)
+		ts.Run(PutObject_sse_checksums)
+	} else {
+		ts.Run(PutObject_unsupported_sse_not_implemented)
+	}
+	if ts.conf.sseKMSEnabled() {
+		ts.Run(PutObject_sse_kms_bucket_default)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(PutObject_sse_c_blocked)
+	}
 }
 
 func TestHeadObject(ts *TestState) {
@@ -272,7 +293,9 @@ func TestHeadObject(ts *TestState) {
 		ts.Run(HeadObject_ranged_with_checksum_mode)
 	}
 	ts.Run(HeadObject_success)
-	ts.Run(HeadObject_sse_c_invalid_headers)
+	if ts.conf.tlsStatus {
+		ts.Run(HeadObject_sse_c_invalid_headers)
+	}
 	ts.Run(HeadObject_overrides_success)
 	ts.Run(HeadObject_overrides_presign_success)
 	ts.Run(HeadObject_overrides_fail_public)
@@ -283,6 +306,10 @@ func TestHeadObject(ts *TestState) {
 	ts.Run(HeadObject_non_mp_part_number_1_success)
 	ts.Run(HeadObject_empty_object_part_number_1)
 	ts.Run(HeadObject_empty_version_id)
+	ts.Run(HeadObject_sse_unsupported_headers)
+	if ts.conf.sseCEnabled() {
+		ts.Run(HeadObject_sse_c_invalid_keys)
+	}
 }
 
 func TestGetObjectAttributes(ts *TestState) {
@@ -299,6 +326,13 @@ func TestGetObjectAttributes(ts *TestState) {
 	}
 	ts.Run(GetObjectAttributes_multipart_parts_count)
 	ts.Run(GetObjectAttributes_empty_version_id)
+	ts.Run(GetObjectAttributes_sse_unsupported_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(GetObjectAttributes_sse)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(GetObjectAttributes_sse_c_invalid_keys)
+	}
 }
 
 func TestGetObject(ts *TestState) {
@@ -336,6 +370,11 @@ func TestGetObject(ts *TestState) {
 	ts.Run(GetObject_non_mp_part_number_1_success)
 	ts.Run(GetObject_empty_object_part_number_1)
 	ts.Run(GetObject_empty_version_id)
+	ts.Run(GetObject_sse_unsupported_headers)
+	if ts.conf.sseCEnabled() {
+		ts.Run(GetObject_sse_c_invalid_keys)
+		ts.Run(GetObject_sse_c_conditions)
+	}
 }
 
 func TestListObjects(ts *TestState) {
@@ -363,6 +402,9 @@ func TestListObjects(ts *TestState) {
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
 		ts.Run(ListObjects_with_checksum)
+	}
+	if ts.conf.sseEnabled {
+		ts.Run(ListObjects_sse)
 	}
 }
 
@@ -394,6 +436,9 @@ func TestListObjectsV2(ts *TestState) {
 	ts.Run(ListObjectsV2_mp_masking_truncation)
 	ts.Run(ListObjectsV2_mp_masking_delimiter)
 	ts.Run(ListObjectsV2_ignores_request_body)
+	if ts.conf.sseEnabled {
+		ts.Run(ListObjectsV2_sse)
+	}
 }
 
 // VD stands for Versioning Disabled
@@ -421,6 +466,9 @@ func TestDeleteObject(ts *TestState) {
 	ts.Run(DeleteObject_incorrect_expected_bucket_owner)
 	ts.Run(DeleteObject_expected_bucket_owner)
 	ts.Run(DeleteObject_empty_version_id)
+	if ts.conf.sseEnabled {
+		ts.Run(DeleteObject_sse_conditional_size)
+	}
 }
 
 func TestDeleteObjects(ts *TestState) {
@@ -443,7 +491,6 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_not_owned_source_bucket)
 	ts.Run(CopyObject_incorrect_expected_bucket_owner)
 	ts.Run(CopyObject_expected_bucket_owner)
-	ts.Run(CopyObject_copy_to_itself)
 	ts.Run(CopyObject_copy_to_itself_invalid_directive)
 	ts.Run(CopyObject_should_replace_tagging)
 	ts.Run(CopyObject_should_copy_tagging)
@@ -483,11 +530,31 @@ func TestCopyObject(ts *TestState) {
 	}
 	ts.Run(CopyObject_with_special_characters)
 	ts.Run(CopyObject_success)
-	ts.Run(CopyObject_sse_c_invalid_copy_source_headers)
+	if ts.conf.tlsStatus {
+		ts.Run(CopyObject_sse_c_invalid_copy_source_headers)
+	}
 	ts.Run(CopyObject_cross_bucket_server_side_copy)
 	ts.Run(CopyObject_source_bucket_expected_owner)
 	ts.Run(CopyObject_incorrect_source_bucket_expected_owner)
 	ts.Run(CopyObject_non_empty_body)
+	ts.Run(CopyObject_sse_invalid_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(CopyObject_sse)
+		ts.Run(CopyObject_sse_unchanged_copy_to_itself)
+		ts.Run(CopyObject_sse_kms_context)
+		ts.Run(CopyObject_sse_policy_conditions)
+	} else {
+		ts.Run(CopyObject_copy_to_itself)
+		ts.Run(CopyObject_unsupported_sse_not_implemented)
+	}
+	if ts.conf.sseKMSEnabled() {
+		ts.Run(CopyObject_sse_kms_bucket_default)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(CopyObject_sse_c_invalid_source_keys)
+		ts.Run(CopyObject_sse_c_key_rotation)
+		ts.Run(CopyObject_sse_c_blocked)
+	}
 }
 
 func TestPutObjectTagging(ts *TestState) {
@@ -541,6 +608,20 @@ func TestCreateMultipartUpload(ts *TestState) {
 	}
 	ts.Run(CreateMultipartUpload_success)
 	ts.Run(CreateMultipartUpload_non_empty_body)
+	ts.Run(CreateMultipartUpload_sse_invalid_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(CreateMultipartUpload_sse)
+		ts.Run(CreateMultipartUpload_sse_policy_conditions)
+		ts.Run(CreateMultipartUpload_sse_kms_context)
+	} else {
+		ts.Run(CreateMultipartUpload_unsupported_sse_not_implemented)
+	}
+	if ts.conf.sseKMSEnabled() {
+		ts.Run(CreateMultipartUpload_sse_kms_bucket_default)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(CreateMultipartUpload_sse_c_blocked)
+	}
 }
 
 func TestUploadPart(ts *TestState) {
@@ -570,6 +651,15 @@ func TestUploadPart(ts *TestState) {
 	ts.Run(UploadPart_etag_quoting_consistency)
 	ts.Run(UploadPart_object_lock_checksum_required)
 	ts.Run(UploadPart_default_retention_checksum_required)
+	ts.Run(UploadPart_sse_unsupported_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(UploadPart_sse)
+		ts.Run(UploadPart_sse_policy_conditions)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(UploadPart_sse_c_invalid_keys)
+		ts.Run(UploadPart_sse_c_blocked)
+	}
 }
 
 func TestUploadPartCopy(ts *TestState) {
@@ -603,6 +693,15 @@ func TestUploadPartCopy(ts *TestState) {
 	ts.Run(UploadPartCopy_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_incorrect_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_non_empty_body)
+	ts.Run(UploadPartCopy_sse_unsupported_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(UploadPartCopy_sse)
+		ts.Run(UploadPartCopy_sse_policy_conditions)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(UploadPartCopy_sse_c_invalid_keys)
+		ts.Run(UploadPartCopy_sse_c_blocked)
+	}
 }
 
 func TestListParts(ts *TestState) {
@@ -622,6 +721,16 @@ func TestListParts(ts *TestState) {
 		ts.Run(ListParts_null_checksums)
 	}
 	ts.Run(ListParts_success)
+	ts.Run(ListParts_sse_unsupported_headers)
+	if ts.conf.tlsStatus {
+		ts.Run(ListParts_sse_c_invalid_headers)
+	}
+	if ts.conf.sseEnabled {
+		ts.Run(ListParts_sse)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(ListParts_sse_c_checksum_key)
+	}
 }
 
 func TestGetPart(ts *TestState) {
@@ -675,6 +784,13 @@ func TestGetPart(ts *TestState) {
 		ts.Run(GetPart_versioning_version_id)
 		ts.Run(GetPart_versioning_null_version)
 		ts.Run(GetPart_policy_versioning_actions)
+	}
+	ts.Run(GetPart_sse_unsupported_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(GetPart_sse)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(GetPart_sse_c_not_supported)
 	}
 }
 
@@ -767,6 +883,16 @@ func TestCompleteMultipartUpload(ts *TestState) {
 		ts.Run(CompleteMultipartUpload_racey_data_integrity)
 	}
 	ts.Run(CompleteMultipartUpload_body_size_limit)
+	ts.Run(CompleteMultipartUpload_sse_unsupported_headers)
+	if ts.conf.sseEnabled {
+		ts.Run(CompleteMultipartUpload_sse)
+		ts.Run(CompleteMultipartUpload_sse_checksums)
+		ts.Run(CompleteMultipartUpload_sse_small_part)
+		ts.Run(CompleteMultipartUpload_sse_policy_conditions)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(CompleteMultipartUpload_sse_c_keys)
+	}
 }
 
 func TestPutBucketAcl(ts *TestState) {
@@ -837,6 +963,7 @@ func TestPutBucketPolicy(ts *TestState) {
 	ts.Run(PutBucketPolicy_condition_invalid_key)
 	ts.Run(PutBucketPolicy_condition_action_mismatch)
 	ts.Run(PutBucketPolicy_condition_conditional_write_keys)
+	ts.Run(PutBucketPolicy_condition_encryption_keys)
 	ts.Run(PutBucketPolicy_condition_signature_keys)
 	ts.Run(PutBucketPolicy_condition_invalid_ip)
 	ts.Run(PutBucketPolicy_normalized_size_limit)
@@ -1039,9 +1166,11 @@ func TestNotImplementedActions(ts *TestState) {
 	ts.Run(ListBucketAnalyticsConfiguration_not_implemented)
 	ts.Run(DeleteBucketAnalyticsConfiguration_not_implemented)
 	// bucket encryption actions
-	ts.Run(PutBucketEncryption_not_implemented)
-	ts.Run(GetBucketEncryption_not_implemented)
-	ts.Run(DeleteBucketEncryption_not_implemented)
+	if !ts.conf.sseEnabled {
+		ts.Run(PutBucketEncryption_not_implemented)
+		ts.Run(GetBucketEncryption_not_implemented)
+		ts.Run(DeleteBucketEncryption_not_implemented)
+	}
 	// bucket intelligent tierieng actions
 	ts.Run(PutBucketIntelligentTieringConfiguration_not_implemented)
 	ts.Run(GetBucketIntelligentTieringConfiguration_not_implemented)
@@ -1102,10 +1231,13 @@ func TestSSECNotImplemented(ts *TestState) {
 
 func TestSSECTransport(ts *TestState) {
 	if ts.conf.tlsStatus {
-		TestSSECNotImplemented(ts)
+		if !ts.conf.sseEnabled {
+			TestSSECNotImplemented(ts)
+		}
 		return
 	}
 	ts.Run(PutObject_sse_c_requires_tls)
+	ts.Run(GetObject_sse_c_requires_tls)
 }
 
 func TestWORMProtection(ts *TestState) {
@@ -1189,6 +1321,11 @@ func TestFullFlow(ts *TestState) {
 	TestPutBucketWebsite(ts)
 	TestGetBucketWebsite(ts)
 	TestDeleteBucketWebsite(ts)
+	if ts.conf.sseEnabled {
+		TestPutBucketEncryption(ts)
+		TestGetBucketEncryption(ts)
+		TestDeleteBucketEncryption(ts)
+	}
 	TestPreflightOPTIONSEndpoint(ts)
 	TestPutObjectLockConfiguration(ts)
 	TestGetObjectLockConfiguration(ts)
@@ -1322,6 +1459,11 @@ func TestScoutfs(ts *TestState) {
 	TestPutBucketPolicy(ts)
 	TestGetBucketPolicy(ts)
 	TestDeleteBucketPolicy(ts)
+	if ts.conf.sseEnabled {
+		TestPutBucketEncryption(ts)
+		TestGetBucketEncryption(ts)
+		TestDeleteBucketEncryption(ts)
+	}
 	TestPutObjectLockConfiguration(ts)
 	TestGetObjectLockConfiguration(ts)
 	TestPutObjectRetention(ts)
@@ -2136,6 +2278,9 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMAccessControl_condition_if_match_bucket_level_write)
 	ts.Run(S3IAMAccessControl_condition_if_match_ignores_delete_objects)
 	ts.Run(S3IAMAccessControl_condition_signature_keys)
+	if ts.conf.sseEnabled {
+		ts.Run(S3IAMAccessControl_condition_encryption_keys)
+	}
 	ts.Run(S3IAMAccessControl_inactive_and_deleted_credentials)
 	ts.Run(S3IAMAccessControl_access_key_last_used_records_s3)
 	ts.Run(S3IAMPrincipal_accepted_forms)
@@ -2333,6 +2478,10 @@ func TestPublicBuckets(ts *TestState) {
 	ts.Run(PublicBucket_post_object_tagging)
 	ts.Run(PublicBucket_post_object_lock)
 	ts.Run(PublicBucket_get_object_attributes)
+	if ts.conf.sseEnabled {
+		ts.Run(PublicBucket_sse_kms)
+		ts.Run(PublicBucket_sse_policy_conditions)
+	}
 	if ts.conf.versioningEnabled {
 		ts.Run(PublicBucket_object_version_actions)
 		ts.Run(PublicBucket_object_version_actions_public_acl)
@@ -2460,6 +2609,11 @@ func TestVersioning(ts *TestState) {
 	ts.Run(ListObjectVersions_single_null_versionId_object)
 	ts.Run(ListObjectVersions_checksum)
 	ts.Run(ListObjectVersions_url_encoding)
+	if ts.conf.sseEnabled {
+		ts.Run(ListObjectVersions_sse)
+		ts.Run(Versioning_GetObject_sse_versions)
+		ts.Run(Versioning_CopyObject_sse_from_version)
+	}
 	// Multipart upload
 	ts.Run(Versioning_Multipart_Upload_success)
 	ts.Run(Versioning_Multipart_Upload_overwrite_an_object)
@@ -2602,6 +2756,20 @@ func TestPostObject(ts *TestState) {
 		ts.Run(PostObject_multiple_checksum_headers)
 		ts.Run(PostObject_checksums_success)
 	}
+	ts.Run(PostObject_sse_invalid_fields)
+	if ts.conf.sseEnabled {
+		ts.Run(PostObject_sse)
+		ts.Run(PostObject_sse_kms_context)
+		ts.Run(PostObject_sse_policy_conditions)
+	} else {
+		ts.Run(PostObject_unsupported_sse_not_implemented)
+	}
+	if ts.conf.sseKMSEnabled() {
+		ts.Run(PostObject_sse_kms_bucket_default)
+	}
+	if ts.conf.sseCEnabled() {
+		ts.Run(PostObject_sse_c_blocked)
+	}
 }
 
 func TestServer(ts *TestState) {
@@ -2691,6 +2859,33 @@ func TestDataIntegrityETag(ts *TestState) {
 	ts.Run(UploadPartCopy_data_integrity_etag)
 	ts.Run(CompleteMultipartUpload_data_integrity_etag)
 	ts.Run(GetPart_data_integrity_etag)
+}
+
+func TestPutBucketEncryption(ts *TestState) {
+	ts.Run(PutBucketEncryption_non_existing_bucket)
+	ts.Run(PutBucketEncryption_empty_body)
+	ts.Run(PutBucketEncryption_malformed_body)
+	ts.Run(PutBucketEncryption_invalid_algorithm)
+	ts.Run(PutBucketEncryption_invalid_kms_key_id)
+	ts.Run(PutBucketEncryption_invalid_blocked_encryption_types)
+	ts.Run(PutBucketEncryption_fills_in_defaults)
+	ts.Run(PutBucketEncryption_success)
+	ts.Run(PutBucketEncryption_access_control)
+	ts.Run(PutBucketEncryption_anonymous)
+	ts.Run(PutBucketEncryption_body_size_limit)
+}
+
+func TestGetBucketEncryption(ts *TestState) {
+	ts.Run(GetBucketEncryption_non_existing_bucket)
+	ts.Run(GetBucketEncryption_default_configuration)
+	ts.Run(GetBucketEncryption_access_control)
+}
+
+func TestDeleteBucketEncryption(ts *TestState) {
+	ts.Run(DeleteBucketEncryption_non_existing_bucket)
+	ts.Run(DeleteBucketEncryption_unset_configuration)
+	ts.Run(DeleteBucketEncryption_resets_to_default)
+	ts.Run(DeleteBucketEncryption_access_control)
 }
 
 type IntTest func(s3 *S3Conf) error
@@ -2784,6 +2979,7 @@ func GetIntTests() IntTests {
 		"S3IAMAccessControl_condition_if_match_bucket_level_write":                         S3IAMAccessControl_condition_if_match_bucket_level_write,
 		"S3IAMAccessControl_condition_if_match_ignores_delete_objects":                     S3IAMAccessControl_condition_if_match_ignores_delete_objects,
 		"S3IAMAccessControl_condition_signature_keys":                                      S3IAMAccessControl_condition_signature_keys,
+		"S3IAMAccessControl_condition_encryption_keys":                                     S3IAMAccessControl_condition_encryption_keys,
 		"S3IAMAccessControl_inactive_and_deleted_credentials":                              S3IAMAccessControl_inactive_and_deleted_credentials,
 		"S3IAMSession_bucket_policy_role_arn_covers_every_session":                         S3IAMSession_bucket_policy_role_arn_covers_every_session,
 		"S3IAMSession_bucket_policy_names_one_session":                                     S3IAMSession_bucket_policy_names_one_session,
@@ -3986,6 +4182,7 @@ func GetIntTests() IntTests {
 		"PutBucketPolicy_condition_action_mismatch":                                        PutBucketPolicy_condition_action_mismatch,
 		"PutBucketPolicy_condition_conditional_write_keys":                                 PutBucketPolicy_condition_conditional_write_keys,
 		"PutBucketPolicy_condition_signature_keys":                                         PutBucketPolicy_condition_signature_keys,
+		"PutBucketPolicy_condition_encryption_keys":                                        PutBucketPolicy_condition_encryption_keys,
 		"PutBucketPolicy_condition_invalid_ip":                                             PutBucketPolicy_condition_invalid_ip,
 		"GetBucketPolicy_non_existing_bucket":                                              GetBucketPolicy_non_existing_bucket,
 		"GetBucketPolicy_not_set":                                                          GetBucketPolicy_not_set,
@@ -4124,6 +4321,98 @@ func GetIntTests() IntTests {
 		"GetBucketAnalyticsConfiguration_not_implemented":                                  GetBucketAnalyticsConfiguration_not_implemented,
 		"ListBucketAnalyticsConfiguration_not_implemented":                                 ListBucketAnalyticsConfiguration_not_implemented,
 		"DeleteBucketAnalyticsConfiguration_not_implemented":                               DeleteBucketAnalyticsConfiguration_not_implemented,
+		"PutBucketEncryption_non_existing_bucket":                                          PutBucketEncryption_non_existing_bucket,
+		"PutBucketEncryption_empty_body":                                                   PutBucketEncryption_empty_body,
+		"PutBucketEncryption_malformed_body":                                               PutBucketEncryption_malformed_body,
+		"PutBucketEncryption_invalid_algorithm":                                            PutBucketEncryption_invalid_algorithm,
+		"PutBucketEncryption_invalid_kms_key_id":                                           PutBucketEncryption_invalid_kms_key_id,
+		"PutBucketEncryption_invalid_blocked_encryption_types":                             PutBucketEncryption_invalid_blocked_encryption_types,
+		"PutBucketEncryption_fills_in_defaults":                                            PutBucketEncryption_fills_in_defaults,
+		"PutBucketEncryption_success":                                                      PutBucketEncryption_success,
+		"PutBucketEncryption_access_control":                                               PutBucketEncryption_access_control,
+		"PutBucketEncryption_anonymous":                                                    PutBucketEncryption_anonymous,
+		"PutBucketEncryption_body_size_limit":                                              PutBucketEncryption_body_size_limit,
+		"GetBucketEncryption_non_existing_bucket":                                          GetBucketEncryption_non_existing_bucket,
+		"GetBucketEncryption_default_configuration":                                        GetBucketEncryption_default_configuration,
+		"GetBucketEncryption_access_control":                                               GetBucketEncryption_access_control,
+		"DeleteBucketEncryption_non_existing_bucket":                                       DeleteBucketEncryption_non_existing_bucket,
+		"DeleteBucketEncryption_unset_configuration":                                       DeleteBucketEncryption_unset_configuration,
+		"DeleteBucketEncryption_resets_to_default":                                         DeleteBucketEncryption_resets_to_default,
+		"PresignedAuth_Put_GetObject_sse":                                                  PresignedAuth_Put_GetObject_sse,
+		"PutObject_sse_checksums":                                                          PutObject_sse_checksums,
+		"GetObjectAttributes_sse_unsupported_headers":                                      GetObjectAttributes_sse_unsupported_headers,
+		"CopyObject_unsupported_sse_not_implemented":                                       CopyObject_unsupported_sse_not_implemented,
+		"CreateMultipartUpload_unsupported_sse_not_implemented":                            CreateMultipartUpload_unsupported_sse_not_implemented,
+		"PostObject_unsupported_sse_not_implemented":                                       PostObject_unsupported_sse_not_implemented,
+		"UploadPartCopy_sse_c_blocked":                                                     UploadPartCopy_sse_c_blocked,
+		"ListParts_sse_unsupported_headers":                                                ListParts_sse_unsupported_headers,
+		"ListParts_sse_c_invalid_headers":                                                  ListParts_sse_c_invalid_headers,
+		"CompleteMultipartUpload_sse_checksums":                                            CompleteMultipartUpload_sse_checksums,
+		"CompleteMultipartUpload_sse_small_part":                                           CompleteMultipartUpload_sse_small_part,
+		"GetObject_sse_c_requires_tls":                                                     GetObject_sse_c_requires_tls,
+		"Versioning_GetObject_sse_versions":                                                Versioning_GetObject_sse_versions,
+		"Versioning_CopyObject_sse_from_version":                                           Versioning_CopyObject_sse_from_version,
+		"PostObject_sse_c_blocked":                                                         PostObject_sse_c_blocked,
+		"DeleteBucketEncryption_access_control":                                            DeleteBucketEncryption_access_control,
+		"PutObject_sse_invalid_headers":                                                    PutObject_sse_invalid_headers,
+		"PutObject_sse":                                                                    PutObject_sse,
+		"PutObject_sse_bucket_default":                                                     PutObject_sse_bucket_default,
+		"PutObject_sse_kms_context":                                                        PutObject_sse_kms_context,
+		"PutObject_sse_kms_bucket_default":                                                 PutObject_sse_kms_bucket_default,
+		"HeadObject_sse_unsupported_headers":                                               HeadObject_sse_unsupported_headers,
+		"GetObjectAttributes_sse":                                                          GetObjectAttributes_sse,
+		"GetObject_sse_unsupported_headers":                                                GetObject_sse_unsupported_headers,
+		"ListObjects_sse":                                                                  ListObjects_sse,
+		"ListObjectsV2_sse":                                                                ListObjectsV2_sse,
+		"PutObject_sse_c_blocked":                                                          PutObject_sse_c_blocked,
+		"HeadObject_sse_c_invalid_keys":                                                    HeadObject_sse_c_invalid_keys,
+		"GetObjectAttributes_sse_c_invalid_keys":                                           GetObjectAttributes_sse_c_invalid_keys,
+		"GetObject_sse_c_invalid_keys":                                                     GetObject_sse_c_invalid_keys,
+		"GetObject_sse_c_conditions":                                                       GetObject_sse_c_conditions,
+		"CopyObject_sse_c_invalid_source_keys":                                             CopyObject_sse_c_invalid_source_keys,
+		"CopyObject_sse_c_key_rotation":                                                    CopyObject_sse_c_key_rotation,
+		"CopyObject_sse_c_blocked":                                                         CopyObject_sse_c_blocked,
+		"CreateMultipartUpload_sse_c_blocked":                                              CreateMultipartUpload_sse_c_blocked,
+		"UploadPart_sse_c_invalid_keys":                                                    UploadPart_sse_c_invalid_keys,
+		"UploadPart_sse_c_blocked":                                                         UploadPart_sse_c_blocked,
+		"UploadPartCopy_sse_c_invalid_keys":                                                UploadPartCopy_sse_c_invalid_keys,
+		"ListParts_sse_c_checksum_key":                                                     ListParts_sse_c_checksum_key,
+		"GetPart_sse_c_not_supported":                                                      GetPart_sse_c_not_supported,
+		"CompleteMultipartUpload_sse_c_keys":                                               CompleteMultipartUpload_sse_c_keys,
+		"DeleteObject_sse_conditional_size":                                                DeleteObject_sse_conditional_size,
+		"CopyObject_sse_invalid_headers":                                                   CopyObject_sse_invalid_headers,
+		"CopyObject_sse":                                                                   CopyObject_sse,
+		"CopyObject_sse_unchanged_copy_to_itself":                                          CopyObject_sse_unchanged_copy_to_itself,
+		"CopyObject_sse_kms_context":                                                       CopyObject_sse_kms_context,
+		"CopyObject_sse_kms_bucket_default":                                                CopyObject_sse_kms_bucket_default,
+		"CreateMultipartUpload_sse_invalid_headers":                                        CreateMultipartUpload_sse_invalid_headers,
+		"CreateMultipartUpload_sse":                                                        CreateMultipartUpload_sse,
+		"CreateMultipartUpload_sse_kms_context":                                            CreateMultipartUpload_sse_kms_context,
+		"CreateMultipartUpload_sse_kms_bucket_default":                                     CreateMultipartUpload_sse_kms_bucket_default,
+		"UploadPart_sse_unsupported_headers":                                               UploadPart_sse_unsupported_headers,
+		"UploadPart_sse":                                                                   UploadPart_sse,
+		"UploadPartCopy_sse_unsupported_headers":                                           UploadPartCopy_sse_unsupported_headers,
+		"UploadPartCopy_sse":                                                               UploadPartCopy_sse,
+		"ListParts_sse":                                                                    ListParts_sse,
+		"GetPart_sse_unsupported_headers":                                                  GetPart_sse_unsupported_headers,
+		"GetPart_sse":                                                                      GetPart_sse,
+		"CompleteMultipartUpload_sse_unsupported_headers":                                  CompleteMultipartUpload_sse_unsupported_headers,
+		"CompleteMultipartUpload_sse":                                                      CompleteMultipartUpload_sse,
+		"PostObject_sse_invalid_fields":                                                    PostObject_sse_invalid_fields,
+		"PostObject_sse":                                                                   PostObject_sse,
+		"PutObject_sse_policy_conditions":                                                  PutObject_sse_policy_conditions,
+		"PutObject_sse_policy_condition_allow":                                             PutObject_sse_policy_condition_allow,
+		"CopyObject_sse_policy_conditions":                                                 CopyObject_sse_policy_conditions,
+		"CreateMultipartUpload_sse_policy_conditions":                                      CreateMultipartUpload_sse_policy_conditions,
+		"UploadPart_sse_policy_conditions":                                                 UploadPart_sse_policy_conditions,
+		"UploadPartCopy_sse_policy_conditions":                                             UploadPartCopy_sse_policy_conditions,
+		"CompleteMultipartUpload_sse_policy_conditions":                                    CompleteMultipartUpload_sse_policy_conditions,
+		"PostObject_sse_policy_conditions":                                                 PostObject_sse_policy_conditions,
+		"PublicBucket_sse_kms":                                                             PublicBucket_sse_kms,
+		"PublicBucket_sse_policy_conditions":                                               PublicBucket_sse_policy_conditions,
+		"PostObject_sse_kms_context":                                                       PostObject_sse_kms_context,
+		"PostObject_sse_kms_bucket_default":                                                PostObject_sse_kms_bucket_default,
+		"ListObjectVersions_sse":                                                           ListObjectVersions_sse,
 		"PutBucketEncryption_not_implemented":                                              PutBucketEncryption_not_implemented,
 		"GetBucketEncryption_not_implemented":                                              GetBucketEncryption_not_implemented,
 		"DeleteBucketEncryption_not_implemented":                                           DeleteBucketEncryption_not_implemented,

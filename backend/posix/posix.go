@@ -46,6 +46,9 @@ import (
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/backend/meta"
 	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/internal/keyring"
+	"github.com/versity/versitygw/internal/kms"
+	"github.com/versity/versitygw/internal/sse"
 	"github.com/versity/versitygw/s3api/middlewares"
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
@@ -176,6 +179,13 @@ type Posix struct {
 	//   multipart composite: "ALGO-<composite-checksum>-<part-count>"
 	dataIntegrityEtag bool
 
+	// sseKeys encrypt the keys of the objects stored encrypted. It's nil
+	// when encryption is not enabled, see PosixOpts.SSEKeyFile.
+	sseKeys *keyring.Keyring
+	// kms has the keys of SSE-KMS that requests name. It's nil without
+	// PosixOpts.SSEKMSKeyFile.
+	kms kms.Provider
+
 	// skipDirs are the directories the listing walks never descend into:
 	// the gateway's metadata directory at the bucket root, and the
 	// PosixOpts.ExcludeDirs entries at any depth. It is built once in New
@@ -235,6 +245,8 @@ const (
 	objectLegalHoldKey = "object-legal-hold"
 	corskey            = "cors"
 	websitekey         = "website"
+	encryptionkey      = "encryption"
+	ssekey             = "sse"
 	versioningKey      = "versioning"
 	deleteMarkerKey    = "delete-marker"
 	versionIdKey       = "version-id"
@@ -404,6 +416,15 @@ type PosixOpts struct {
 	// For CRC64NVME full-object checksums, the composable whole-file checksum is
 	// used; other algorithms embed the part count (e.g. "SHA256-<composite>-<N>").
 	DataIntegrityEtag bool
+	// SSEKeyFile enables server side encryption with the keys in this file,
+	// one per line: 32 random bytes in base64. The first key encrypts, and
+	// every key decrypts, so a key has to stay in the file for as long as
+	// there are objects encrypted with it. Without it, the encryption
+	// requests are refused with NotImplemented. It needs a metadata storer.
+	SSEKeyFile string
+	// SSEKMSKeyFile has the named keys of SSE-KMS, see kms.File. It needs
+	// SSEKeyFile.
+	SSEKMSKeyFile string
 	// ExcludeDirs lists directory names that the ListObjects, ListObjectsV2
 	// and ListObjectVersions walks never descend into and never report as
 	// objects. Each entry is a single path segment, not a path. Use it for
@@ -456,6 +477,14 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 	// is at the object's path, and without metadata nothing is recorded.
 	if _, ok := ms.(meta.XattrMeta); opts.DetectStaleEtag && !ok {
 		return nil, fmt.Errorf("detecting stale etags needs xattr metadata (not --sidecar or --nometa)")
+	}
+	sseKeys, err := newSSEKeys(ms, opts.SSEKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	kmsKeys, err := newKMS(opts.SSEKMSKeyFile, sseKeys)
+	if err != nil {
+		return nil, err
 	}
 	ioBufferSize := ioBufferSizeOrDefault(opts.IOBufferSize)
 	skipDirs, err := listingSkipDirs(opts.ExcludeDirs)
@@ -526,6 +555,10 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 
 	if versioningdirAbs != "" {
 		fmt.Println("Bucket versioning enabled with directory:", versioningdirAbs)
+	}
+
+	if sseKeys != nil {
+		fmt.Println("Server side encryption enabled with keys:", strings.Join(sseKeys.Keys().IDs(), ", "))
 	}
 
 	if sidecardirAbs != "" {
@@ -603,6 +636,8 @@ func New(rootdir string, ms meta.MetadataStorer, opts PosixOpts) (*Posix, error)
 			return &b
 		}},
 		dataIntegrityEtag: opts.DataIntegrityEtag,
+		sseKeys:           sseKeys,
+		kms:               kmsKeys,
 		skipDirs:          skipDirs,
 		objLockSlots:      newObjLockSlots(),
 	}
@@ -1628,6 +1663,7 @@ var dirObjectAttrs = []string{
 	objectRetentionKey,
 	versionIdKey,
 	deleteMarkerKey,
+	ssekey,
 }
 
 // isDirObject reports whether the directory at bucket/key is a directory
@@ -2213,12 +2249,6 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				return nil, fmt.Errorf("get fileinfo: %w", err)
 			}
 
-			size := fi.Size()
-			if d.IsDir() {
-				// directory objects don't contain data
-				size = 0
-			}
-
 			isDel, err := p.isObjDeleteMarker(bucket, path)
 			if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) || IsEntryGone(err) {
 				return nil, backend.ErrSkipObj
@@ -2244,8 +2274,12 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 					return nil, fmt.Errorf("get checksum: %w", err)
 				}
 				if e, sfi, stale := p.staleEntry(p.ObjectPath(bucket, path), bucket, path, fi); stale {
-					etag, fi, size = e, sfi, sfi.Size()
+					etag, fi = e, sfi
 					checksum = s3response.Checksum{}
+				}
+				size, err := p.objectSize(bucket, path, fi)
+				if err != nil {
+					return nil, backend.ErrSkipObj
 				}
 
 				objects = append(objects, s3response.ObjectVersion{
@@ -2331,7 +2365,6 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				// note: meta.ErrNoSuchKey will return etagBytes = []byte{}
 				// so this will just set etag to "" if its not already set
 				etag := string(etagBytes)
-				size := nf.Size()
 				// Retrieve checksum
 				checksum, err := p.retrieveChecksums(nil, versionPath, nullVersionId)
 				if IsEntryGone(err) {
@@ -2343,8 +2376,12 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				// the version holds the content of the object when it was
 				// archived, which may have been changed outside of the gateway
 				if e, sfi, stale := p.staleEntry(filepath.Join(versionPath, nullVersionId), versionPath, nullVersionId, nf); stale {
-					etag, nf, size = e, sfi, sfi.Size()
+					etag, nf = e, sfi
 					checksum = s3response.Checksum{}
+				}
+				size, err := p.objectSize(versionPath, nullVersionId, nf)
+				if err != nil {
+					return nil
 				}
 
 				nullVersionIdObj = &s3response.ObjectVersion{
@@ -2423,7 +2460,6 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 				}
 			}
 			versionId := f.Name()
-			size := f.Size()
 
 			if !pastVersionIdMarker {
 				pastVersionIdMarker = versionId == versionIdMarker
@@ -2469,8 +2505,12 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 					return nil, fmt.Errorf("get checksum: %w", err)
 				}
 				if e, sfi, stale := p.staleEntry(filepath.Join(versionPath, versionId), versionPath, versionId, f); stale {
-					etag, f, size = e, sfi, sfi.Size()
+					etag, f = e, sfi
 					checksum = s3response.Checksum{}
+				}
+				size, err := p.objectSize(versionPath, versionId, f)
+				if err != nil {
+					continue
 				}
 				objects = append(objects, s3response.ObjectVersion{
 					ETag:              &etag,
@@ -2504,7 +2544,7 @@ func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
 func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.CreateMultipartUploadInput) (_ s3response.InitiateMultipartUploadResult, err error) {
 	defer backend.MapPermissionErr(&err)
 
-	if backend.HasSSEC(mpu.SSECustomerAlgorithm, mpu.SSECustomerKey, mpu.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(mpu.SSECustomerAlgorithm, mpu.SSECustomerKey, mpu.SSECustomerKeyMD5) {
 		return s3response.InitiateMultipartUploadResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -2543,6 +2583,17 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 
 	// parse object tags
 	tags, err := backend.ParseObjectTags(getString(mpu.Tagging))
+	if err != nil {
+		return s3response.InitiateMultipartUploadResult{}, err
+	}
+
+	dataKey, err := p.newDataKey(bucket, object, encryptionRequest{
+		algorithm:   mpu.ServerSideEncryption,
+		customerKey: mpu.SSECustomerKey,
+		kmsKeyID:    mpu.SSEKMSKeyId,
+		kmsContext:  mpu.SSEKMSEncryptionContext,
+		bucketKey:   mpu.BucketKeyEnabled,
+	})
 	if err != nil {
 		return s3response.InitiateMultipartUploadResult{}, err
 	}
@@ -2600,6 +2651,14 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 			WebsiteRedirectLocation: mpu.WebsiteRedirectLocation,
 			Metadata:                mpu.Metadata,
 		})
+	if err != nil {
+		// cleanup object if returning error
+		_ = p.removeUpload(bucket, object, uploadID)
+		return s3response.InitiateMultipartUploadResult{}, err
+	}
+
+	// every part is encrypted with the data key of the object
+	err = p.storeEncryption(nil, bucket, filepath.Join(objdir, uploadID), dataKey.Envelope(), 0, 0)
 	if err != nil {
 		// cleanup object if returning error
 		_ = p.removeUpload(bucket, object, uploadID)
@@ -2694,6 +2753,13 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 		Bucket:   bucket,
 		Key:      object,
 		UploadId: uploadID,
+
+		ServerSideEncryption:    dataKey.Envelope().ServerSideEncryption(),
+		SSEKMSKeyId:             dataKey.Envelope().ReportedKMSKeyID(),
+		SSEKMSEncryptionContext: dataKey.Envelope().ReportedKMSContext(),
+		BucketKeyEnabled:        dataKey.Envelope().ReportedBucketKey(),
+		SSECustomerAlgorithm:    mpu.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:       mpu.SSECustomerKeyMD5,
 	}, nil
 }
 
@@ -2796,7 +2862,7 @@ type CustomCopyFunc func(from *os.File, to *os.File) (bool, error)
 func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.CompleteMultipartUploadInput, customCopy CustomCopyFunc) (_ s3response.CompleteMultipartUploadResult, _ string, err error) {
 	defer backend.MapPermissionErr(&err)
 
-	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
 		return s3response.CompleteMultipartUploadResult{}, "", s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -2879,6 +2945,14 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	objdir := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", sum))
 
 	predictDataIntegrityFinalETag := func(uploadName string) (string, error) {
+		envelope, err := p.loadEnvelope(bucket, filepath.Join(objdir, uploadName))
+		if err != nil {
+			return "", err
+		}
+		if envelope.OpaqueETag() {
+			return multipartClaimToken, nil
+		}
+
 		checksums, err := p.retrieveChecksums(nil, bucket, filepath.Join(objdir, uploadName))
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 			return "", fmt.Errorf("get mp checksums: %w", err)
@@ -2927,7 +3001,11 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 				if i == 0 {
 					composableCsum = pcs
 				} else {
-					composableCsum, err = utils.AddCRCChecksum(checksums.Algorithm, composableCsum, pcs, fi.Size())
+					size, err := p.objectSize(bucket, partObjPath, fi)
+					if err != nil {
+						return "", fmt.Errorf("get size of part %v: %w", *part.PartNumber, err)
+					}
+					composableCsum, err = utils.AddCRCChecksum(checksums.Algorithm, composableCsum, pcs, size)
 					if err != nil {
 						return "", fmt.Errorf("add part %v checksum: %w", *part.PartNumber, err)
 					}
@@ -2974,11 +3052,21 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 					return res, "", err
 				}
 			}
+			envelope, err := p.completedEnvelope(bucket, filepath.Join(objdir, activeUploadName), input.SSECustomerKey)
+			if err != nil {
+				return res, "", err
+			}
 			// Still in progress — treat as success for idempotency.
 			return s3response.CompleteMultipartUploadResult{
 				Bucket: &bucket,
 				ETag:   &etag,
 				Key:    &key,
+
+				ServerSideEncryption: envelope.ServerSideEncryption(),
+				SSEKMSKeyId:          envelope.ReportedKMSKeyID(),
+				BucketKeyEnabled:     envelope.ReportedBucketKey(),
+				SSECustomerAlgorithm: envelope.CustomerAlgorithm(),
+				SSECustomerKeyMD5:    input.SSECustomerKeyMD5,
 			}, "", nil
 		}
 		// Directory is gone: a completed upload is linked before its
@@ -3034,11 +3122,21 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 			return res, "", fmt.Errorf("get object version id: %w", err)
 		}
+		envelope, err := p.completedEnvelope(bucket, object, input.SSECustomerKey)
+		if err != nil {
+			return res, "", err
+		}
 
 		return s3response.CompleteMultipartUploadResult{
 			Bucket: &bucket,
 			ETag:   &etag,
 			Key:    &key,
+
+			ServerSideEncryption: envelope.ServerSideEncryption(),
+			SSEKMSKeyId:          envelope.ReportedKMSKeyID(),
+			BucketKeyEnabled:     envelope.ReportedBucketKey(),
+			SSECustomerAlgorithm: envelope.CustomerAlgorithm(),
+			SSECustomerKeyMD5:    input.SSECustomerKeyMD5,
 		}, string(versionID), nil
 	}
 	if err != nil {
@@ -3127,9 +3225,21 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		}
 	}
 
+	envelope, err := p.completeEnvelope(bucket, filepath.Join(objdir, activeUploadName),
+		input.SSECustomerKey, mpChecksumType != "")
+	if err != nil {
+		return res, "", err
+	}
+	// objLayout is the layout of the file an encrypted object is assembled in
+	var objLayout *sse.Layout
+	if envelope != nil {
+		objLayout = &sse.Layout{Envelope: *envelope}
+	}
+
 	// check all parts ok
 	last := len(parts) - 1
-	var totalsize int64
+	// totalsize is the size of the object, and stagedSize of its file
+	var totalsize, stagedSize int64
 	// cumulative byte offsets: partSizes[i] = sum of sizes of parts 1..i+1
 	var partSizes []int64
 	var partETags []string
@@ -3161,12 +3271,23 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 			return res, "", s3err.GetInvalidPartErr(uploadID, *part.PartNumber, backend.GetStringFromPtr(part.ETag))
 		}
 
-		totalsize += fi.Size()
+		partSize := fi.Size()
+		if objLayout != nil {
+			layout, err := p.partLayout(fullPartPath)
+			if err != nil {
+				return res, "", fmt.Errorf("read part %v: %w", *part.PartNumber, err)
+			}
+			objLayout.AppendFile(layout, fi.Size())
+			partSize = layout.Size()
+		}
+
+		stagedSize += fi.Size()
+		totalsize += partSize
 		partSizes = append(partSizes, totalsize)
 		// all parts except the last need to be greater, than or equal to
 		// the minimum allowed size (5 Mib)
-		if i < last && fi.Size() < backend.MinPartSize {
-			return res, "", s3err.GetEntityTooSmallErr(fi.Size(), backend.MinPartSize)
+		if i < last && partSize < backend.MinPartSize {
+			return res, "", s3err.GetEntityTooSmallErr(partSize, backend.MinPartSize)
 		}
 
 		b, err := p.meta.RetrieveAttribute(nil, bucket, partObjPath, etagkey)
@@ -3209,7 +3330,7 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 			if i == 0 {
 				composableCsum = pcs
 			} else {
-				composableCsum, err = utils.AddCRCChecksum(checksums.Algorithm, composableCsum, pcs, fi.Size())
+				composableCsum, err = utils.AddCRCChecksum(checksums.Algorithm, composableCsum, pcs, partSize)
 				if err != nil {
 					return res, "", fmt.Errorf("add part %v checksum: %w", *part.PartNumber, err)
 				}
@@ -3308,12 +3429,12 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	//   composite other algo:   "ALGO-<composite-checksum>-<part-count>"
 	//   full-object other algo: "ALGO-<whole-file-checksum>"
 	finalEtag := multipartClaimToken
-	if p.dataIntegrityEtag && checksums.Algorithm != "" && value != "" {
+	if p.dataIntegrityEtag && !envelope.OpaqueETag() && checksums.Algorithm != "" && value != "" {
 		finalEtag = fmt.Sprintf("\"%s-%s\"", strings.ToUpper(string(checksums.Algorithm)), value)
 	}
 
 	f, err := p.openObjectTmpFile(bucket, object,
-		totalsize, acct, skipFalloc, odirectNotAllowed)
+		stagedSize, acct, skipFalloc, odirectNotAllowed)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
 			return res, "", s3err.GetAPIError(s3err.ErrQuotaExceeded)
@@ -3373,6 +3494,14 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 			}
 			return res, "", fmt.Errorf("copy part %v: %v", part.PartNumber, err)
 		}
+	}
+
+	if objLayout != nil {
+		footerSize, err := p.writeFooter(f.File(), objLayout)
+		if err != nil {
+			return res, "", err
+		}
+		stagedSize += footerSize
 	}
 
 	// The parts are fully assembled into the staging file; serialize the
@@ -3435,6 +3564,9 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	// whether or not they were archived above: the null version and the
 	// unversioned object are replaced without a snapshot.
 	keep := []string{etagkey, checksumsKey, mpMetaKey}
+	if envelope != nil {
+		keep = append(keep, ssekey)
+	}
 	if p.versioningEnabled() && vEnabled {
 		keep = append(keep, versionIdKey)
 	}
@@ -3496,6 +3628,11 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 	err = p.storeChecksums(f.File(), bucket, object, checksums)
 	if err != nil {
 		return res, "", fmt.Errorf("store object checksum: %w", err)
+	}
+
+	err = p.storeEncryption(f.File(), bucket, object, envelope, totalsize, stagedSize)
+	if err != nil {
+		return res, "", err
 	}
 
 	// load and set retention
@@ -3568,6 +3705,12 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		ChecksumXXHASH3:   xxhash3,
 		ChecksumXXHASH128: xxhash128,
 		ChecksumType:      &checksums.Type,
+
+		ServerSideEncryption: envelope.ServerSideEncryption(),
+		SSEKMSKeyId:          envelope.ReportedKMSKeyID(),
+		BucketKeyEnabled:     envelope.ReportedBucketKey(),
+		SSECustomerAlgorithm: envelope.CustomerAlgorithm(),
+		SSECustomerKeyMD5:    input.SSECustomerKeyMD5,
 	}, versionID, nil
 }
 
@@ -4279,7 +4422,12 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
 		return lpr, fmt.Errorf("get mp checksum: %w", err)
 	}
-	if checksum.Algorithm == "" {
+	if checksum.Algorithm != "" {
+		err = p.checkListPartsKey(bucket, filepath.Join(objdir, uploadID), input.SSECustomerKey)
+		if err != nil {
+			return lpr, err
+		}
+	} else {
 		checksum.Algorithm = types.ChecksumAlgorithm("null")
 	}
 	if checksum.Type == "" {
@@ -4320,12 +4468,16 @@ func (p *Posix) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3resp
 		if err != nil {
 			continue
 		}
+		size, err := p.objectSize(bucket, partPath, fi)
+		if err != nil {
+			continue
+		}
 
 		parts = append(parts, s3response.Part{
 			PartNumber:        pn,
 			ETag:              etag,
 			LastModified:      fi.ModTime(),
-			Size:              fi.Size(),
+			Size:              size,
 			ChecksumCRC32:     checksum.CRC32,
 			ChecksumCRC32C:    checksum.CRC32C,
 			ChecksumSHA1:      checksum.SHA1,
@@ -4523,7 +4675,11 @@ func (p *Posix) getUploadPart(bucket, mpPath string, input *s3.GetPartInput) (*s
 	}
 	etag := string(b)
 
-	size := fi.Size()
+	data, err := p.openPartData(f, bucket, partPath, fi)
+	if err != nil {
+		return found, err
+	}
+	size := data.size
 	start, length, isValid, err := backend.ParseObjectRange(size, getString(input.Range))
 	if err != nil {
 		return found, err
@@ -4559,7 +4715,9 @@ func (p *Posix) getUploadPart(bucket, mpPath string, input *s3.GetPartInput) (*s
 		}
 	}
 
-	body, err := buildGetObjectBody(f, fullPartPath, start, length, size, p.enableODirect, p.ioBufferSize)
+	body, err := data.reader(start, length, func(off, length int64) (io.ReadCloser, error) {
+		return buildGetObjectBody(f, fullPartPath, off, length, fi.Size(), p.enableODirect, p.ioBufferSize)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("build part body: %w", err)
 	}
@@ -4584,6 +4742,9 @@ func (p *Posix) getUploadPart(bucket, mpPath string, input *s3.GetPartInput) (*s
 		ChecksumXXHASH64:      checksums.XXHASH64,
 		ChecksumXXHASH3:       checksums.XXHASH3,
 		ChecksumXXHASH128:     checksums.XXHASH128,
+		ServerSideEncryption:  data.envelope.ServerSideEncryption(),
+		SSEKMSKeyId:           data.envelope.ReportedKMSKeyID(),
+		BucketKeyEnabled:      data.envelope.ReportedBucketKey(),
 	}, nil
 }
 
@@ -4664,6 +4825,11 @@ func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, inp
 		}
 	}
 
+	data, err := p.openPartData(f, upload.bucket, upload.object, upload.fi)
+	if err != nil {
+		return found, err
+	}
+
 	// Only the parts of a composite checksum are checksums of their own
 	var algo types.ChecksumAlgorithm
 	if input.ChecksumMode == types.ChecksumModeEnabled && length == size {
@@ -4684,7 +4850,7 @@ func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, inp
 	}
 	var checksums s3response.Checksum
 	if etag == "" || algo != "" {
-		hashedETag, sum, err := p.hashObjectPart(f, offset, size, etag == "", algo)
+		hashedETag, sum, err := p.hashObjectPart(f, data, offset, size, etag == "", algo)
 		if err != nil {
 			return nil, err
 		}
@@ -4696,7 +4862,9 @@ func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, inp
 		}
 	}
 
-	body, err := buildGetObjectBody(f, upload.path, offset+start, length, upload.size, false, p.ioBufferSize)
+	body, err := data.reader(offset+start, length, func(off, length int64) (io.ReadCloser, error) {
+		return buildGetObjectBody(f, upload.path, off, length, upload.fi.Size(), false, p.ioBufferSize)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("build part body: %w", err)
 	}
@@ -4722,6 +4890,9 @@ func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, inp
 		ChecksumXXHASH64:      checksums.XXHASH64,
 		ChecksumXXHASH3:       checksums.XXHASH3,
 		ChecksumXXHASH128:     checksums.XXHASH128,
+		ServerSideEncryption:  data.envelope.ServerSideEncryption(),
+		SSEKMSKeyId:           data.envelope.ReportedKMSKeyID(),
+		BucketKeyEnabled:      data.envelope.ReportedBucketKey(),
 	}, nil
 }
 
@@ -4731,7 +4902,7 @@ func (p *Posix) getCompletedPart(ctx context.Context, bucket, object string, inp
 type uploadObject struct {
 	f         *os.File
 	path      string
-	size      int64
+	fi        fs.FileInfo
 	bucket    string
 	object    string
 	versionId string
@@ -4843,7 +5014,7 @@ func (p *Posix) openObjectOfUpload(bucket, object, uploadID string) (_ *uploadOb
 	return &uploadObject{
 		f:      f,
 		path:   path,
-		size:   fi.Size(),
+		fi:     fi,
 		bucket: bucket,
 		object: object,
 		mpMeta: mpMeta,
@@ -4851,10 +5022,13 @@ func (p *Posix) openObjectOfUpload(bucket, object, uploadID string) (_ *uploadOb
 }
 
 // hashObjectPart reads the size bytes at offset of a completed upload's
-// object for what isn't stored about the part there: with withETag the ETag
-// it was uploaded with, and with algo its checksum
-func (p *Posix) hashObjectPart(f *os.File, offset, size int64, withETag bool, algo types.ChecksumAlgorithm) (etag string, checksum string, err error) {
-	var rdr io.Reader = io.NewSectionReader(f, offset, size)
+// object, whose data in f is data, for what isn't stored about the part there:
+// with withETag the ETag it was uploaded with, and with algo its checksum
+func (p *Posix) hashObjectPart(f *os.File, data *objectData, offset, size int64, withETag bool, algo types.ChecksumAlgorithm) (etag string, checksum string, err error) {
+	rdr, err := data.sectionReader(f, offset, size)
+	if err != nil {
+		return "", "", fmt.Errorf("read part: %w", err)
+	}
 
 	// the ETag of a part is its MD5, or its crc64nvme with dataIntegrityEtag
 	var md5hash hash.Hash
@@ -4903,6 +5077,12 @@ func (p *Posix) hashObjectPart(f *os.File, offset, size int64, withETag bool, al
 	case md5hash != nil:
 		etag = backend.GenerateEtag(md5hash)
 	}
+	if withETag {
+		etag, err = data.key.ETag(etag)
+		if err != nil {
+			return "", "", fmt.Errorf("get encrypted part etag: %w", err)
+		}
+	}
 	if checksumRdr != nil {
 		checksum = checksumRdr.Sum()
 	}
@@ -4928,7 +5108,7 @@ func (p *Posix) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s3.
 func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPartInput, postprocess func(f *os.File) error) (_ *s3.UploadPartOutput, err error) {
 	defer backend.MapPermissionErr(&err)
 
-	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
 		return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -4991,6 +5171,15 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 		}
 	}
 
+	dataKey, err := p.uploadDataKey(bucket, mpPath, input.SSECustomerKey)
+	if err != nil {
+		return nil, err
+	}
+	stagedSize, err := dataKey.Envelope().FileSize(length)
+	if err != nil {
+		return nil, fmt.Errorf("get encrypted part size: %w", err)
+	}
+
 	partPath := filepath.Join(mpPath, fmt.Sprintf("%v", *part))
 	partTarget := uploadPartTarget{
 		bucket:   bucket,
@@ -5001,7 +5190,7 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 	}
 
 	f, err := p.openTmpFile(p.ObjectPath(bucket, MetaTmpDir),
-		bucket, partPath, length, acct, doFalloc, odirectAllowed)
+		bucket, partPath, stagedSize, acct, doFalloc, odirectAllowed)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
 			drainBody(r)
@@ -5145,6 +5334,15 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 		}
 	}
 
+	var encrypter *sse.Encrypter
+	if dataKey != nil {
+		encrypter, err = p.encryptData(tr, dataKey, partPath)
+		if err != nil {
+			return nil, fmt.Errorf("initialize encryption: %w", err)
+		}
+		tr = encrypter
+	}
+
 	buf := p.getIOBuffer()
 	defer p.putIOBuffer(buf)
 
@@ -5189,6 +5387,10 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 	} else {
 		etag = backend.GenerateEtag(md5hash)
 	}
+	etag, err = dataKey.ETag(etag)
+	if err != nil {
+		return nil, fmt.Errorf("get encrypted part etag: %w", err)
+	}
 
 	err = postprocess(f.File())
 	if err != nil {
@@ -5204,8 +5406,20 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 		return nil, p.uploadPartMetaErr(partTarget, "set etag attr", err)
 	}
 
+	if encrypter != nil {
+		err = p.storeEncryption(f.File(), bucket, partPath, dataKey.Envelope(), encrypter.Size(), stagedSize)
+		if err != nil {
+			return nil, p.uploadPartMetaErr(partTarget, "store part encryption", err)
+		}
+	}
+
 	res := &s3.UploadPartOutput{
-		ETag: &etag,
+		ETag:                 &etag,
+		ServerSideEncryption: dataKey.Envelope().ServerSideEncryption(),
+		SSEKMSKeyId:          dataKey.Envelope().ReportedKMSKeyID(),
+		BucketKeyEnabled:     dataKey.Envelope().ReportedBucketKey(),
+		SSECustomerAlgorithm: input.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:    input.SSECustomerKeyMD5,
 	}
 
 	// if a checksum algorithm has been provided on mp initiation
@@ -5357,7 +5571,7 @@ func (p *Posix) uploadPartMetaErr(part uploadPartTarget, op string, err error) e
 func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput) (_ s3response.CopyPartResult, err error) {
 	defer backend.MapPermissionErr(&err)
 
-	if backend.HasSSEC(upi.SSECustomerAlgorithm, upi.SSECustomerKey, upi.SSECustomerKeyMD5,
+	if p.sseKeys == nil && backend.HasSSEC(upi.SSECustomerAlgorithm, upi.SSECustomerKey, upi.SSECustomerKeyMD5,
 		upi.CopySourceSSECustomerAlgorithm, upi.CopySourceSSECustomerKey, upi.CopySourceSSECustomerKeyMD5) {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
@@ -5403,6 +5617,11 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 	if err != nil {
 		return s3response.CopyPartResult{}, fmt.Errorf("stat uploadid: %w", err)
+	}
+
+	dataKey, err := p.uploadDataKey(*upi.Bucket, mpPath, upi.SSECustomerKey)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
 	}
 
 	partPath := filepath.Join(mpPath, fmt.Sprintf("%v", *upi.PartNumber))
@@ -5494,8 +5713,6 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	if err := p.checkCopySourceDeleteMarker(srcBucket, srcObject, srcVersionId); err != nil {
 		return s3response.CopyPartResult{}, err
 	}
-	// a directory object holds no data
-	srcSize := fi.Size()
 	if fi.IsDir() {
 		isObj, err := p.isDirObject(srcBucket, srcObject)
 		if err != nil {
@@ -5504,15 +5721,6 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		if !isObj {
 			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
-		srcSize = 0
-	}
-
-	startOffset, length, err := backend.ParseCopySourceRange(srcSize, *upi.CopySourceRange)
-	if err != nil {
-		return s3response.CopyPartResult{}, err
-	}
-	if length > p.copyObjectThreshold {
-		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
 	}
 
 	srcf, err := os.Open(objPath)
@@ -5524,12 +5732,25 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 	defer srcf.Close()
 
-	// evaluate preconditions, with the etag of the file that is copied
-	if p.detectStaleEtag && !fi.IsDir() {
-		if sfi, err := srcf.Stat(); err == nil {
-			fi = sfi
-		}
+	// the size, the etag and the data are those of the file that is copied
+	fi, err = srcf.Stat()
+	if err != nil {
+		return s3response.CopyPartResult{}, fmt.Errorf("stat object: %w", err)
 	}
+	srcData, err := p.openObjectData(srcf, srcBucket, srcObject, fi, nil)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+
+	startOffset, length, err := backend.ParseCopySourceRange(srcData.size, *upi.CopySourceRange)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	if length > p.copyObjectThreshold {
+		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
+	}
+
+	// evaluate preconditions
 	srcEtag, _, _ := p.objectEtag(srcf, srcBucket, srcObject, fi)
 
 	err = backend.EvaluateCopySourcePreconditions(srcEtag, fi.ModTime(), backend.PreConditions{
@@ -5542,8 +5763,17 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, err
 	}
 
+	err = p.unlock(srcData, upi.CopySourceSSECustomerKey, s3err.ErrSSECKeyMismatch)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	stagedSize, err := dataKey.Envelope().FileSize(length)
+	if err != nil {
+		return s3response.CopyPartResult{}, fmt.Errorf("get encrypted part size: %w", err)
+	}
+
 	f, err := p.openTmpFile(p.ObjectPath(*upi.Bucket, MetaTmpDir),
-		*upi.Bucket, partPath, length, acct, doFalloc, odirectNotAllowed)
+		*upi.Bucket, partPath, stagedSize, acct, doFalloc, odirectNotAllowed)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
 			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrQuotaExceeded)
@@ -5556,12 +5786,14 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	f.setNoRecreateDir()
 	defer f.cleanup()
 
-	rdr := io.NewSectionReader(srcf, startOffset, length)
+	tr, err := srcData.sectionReader(srcf, startOffset, length)
+	if err != nil {
+		return s3response.CopyPartResult{}, fmt.Errorf("read object: %w", err)
+	}
 	var md5hash hash.Hash
-	var tr io.Reader = rdr
 	if !p.dataIntegrityEtag {
 		md5hash = md5.New()
-		tr = io.TeeReader(rdr, md5hash)
+		tr = io.TeeReader(tr, md5hash)
 	}
 
 	mpChecksums, err := p.retrieveChecksums(nil, *upi.Bucket, mpPath)
@@ -5599,6 +5831,13 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 			return s3response.CopyPartResult{}, fmt.Errorf("initialize etag crc64nvme reader: %w", err)
 		}
 		tr = crc64nvmeRdr
+	}
+
+	if dataKey != nil {
+		tr, err = p.encryptData(tr, dataKey, partPath)
+		if err != nil {
+			return s3response.CopyPartResult{}, fmt.Errorf("initialize encryption: %w", err)
+		}
 	}
 
 	_, err = io.Copy(f, tr)
@@ -5658,9 +5897,18 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	} else {
 		etag = backend.GenerateEtag(md5hash)
 	}
+	etag, err = dataKey.ETag(etag)
+	if err != nil {
+		return s3response.CopyPartResult{}, fmt.Errorf("get encrypted part etag: %w", err)
+	}
 	err = p.meta.StoreAttribute(f.File(), *upi.Bucket, partPath, etagkey, []byte(etag))
 	if err != nil {
 		return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "set etag attr", err)
+	}
+
+	err = p.storeEncryption(f.File(), *upi.Bucket, partPath, dataKey.Envelope(), length, stagedSize)
+	if err != nil {
+		return s3response.CopyPartResult{}, p.uploadPartMetaErr(partTarget, "store part encryption", err)
 	}
 
 	err = f.link()
@@ -5687,6 +5935,12 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		ChecksumXXHASH64:    checksums.XXHASH64,
 		ChecksumXXHASH3:     checksums.XXHASH3,
 		ChecksumXXHASH128:   checksums.XXHASH128,
+
+		ServerSideEncryption: dataKey.Envelope().ServerSideEncryption(),
+		SSEKMSKeyId:          dataKey.Envelope().ReportedKMSKeyID(),
+		BucketKeyEnabled:     dataKey.Envelope().ReportedBucketKey(),
+		SSECustomerAlgorithm: upi.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:    upi.SSECustomerKeyMD5,
 	}, nil
 }
 
@@ -5799,8 +6053,12 @@ func (p *Posix) checkDeletePreconditions(bucket, object string, conds backend.Ob
 		defer f.Close()
 	}
 	etag, _, _ := p.objectEtag(f, bucket, object, fi)
+	size, err := p.objectSize(bucket, object, fi)
+	if err != nil {
+		return s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
 
-	return backend.EvaluateObjectDeletePreconditions(etag, fi.ModTime(), fi.Size(), conds)
+	return backend.EvaluateObjectDeletePreconditions(etag, fi.ModTime(), size, conds)
 }
 
 // snapshotObjVersion copies the current object at bucket/key into the
@@ -5928,7 +6186,7 @@ func (p *Posix) PutObjectWithPostFunc(ctx context.Context, po s3response.PutObje
 func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, copiedTags map[string]string, postprocess func(f *os.File) error) (_ s3response.PutObjectOutput, err error) {
 	defer backend.MapPermissionErr(&err)
 
-	if backend.HasSSEC(po.SSECustomerAlgorithm, po.SSECustomerKey, po.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(po.SSECustomerAlgorithm, po.SSECustomerKey, po.SSECustomerKeyMD5) {
 		return s3response.PutObjectOutput{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -5960,6 +6218,17 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		if err != nil {
 			return s3response.PutObjectOutput{}, err
 		}
+	}
+
+	dataKey, err := p.newDataKey(*po.Bucket, *po.Key, encryptionRequest{
+		algorithm:   po.ServerSideEncryption,
+		customerKey: po.SSECustomerKey,
+		kmsKeyID:    po.SSEKMSKeyId,
+		kmsContext:  po.SSEKMSEncryptionContext,
+		bucketKey:   po.BucketKeyEnabled,
+	})
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
 	}
 
 	name := p.ObjectPath(*po.Bucket, object)
@@ -6108,6 +6377,11 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		if p.dataIntegrityEtag {
 			dirETag = fmt.Sprintf("\"%s-%s\"", strings.ToUpper(string(checksumAlgorithm)), expectedSum)
 		}
+		dirETag, err = dataKey.ETag(dirETag)
+		if err != nil {
+			p.discardArchivedVersion(*po.Bucket, object, archived)
+			return s3response.PutObjectOutput{}, fmt.Errorf("get encrypted object etag: %w", err)
+		}
 
 		// set empty checksum
 		checksum := s3response.Checksum{
@@ -6143,6 +6417,11 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 				[]byte(dirETag))
 			if err != nil {
 				return fmt.Errorf("set etag attr: %w", err)
+			}
+
+			err = p.storeEncryption(nil, *po.Bucket, object, dataKey.Envelope(), 0, 0)
+			if err != nil {
+				return err
 			}
 
 			// set "application/x-directory" content-type
@@ -6234,6 +6513,13 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 			ChecksumXXHASH64:  checksum.XXHASH64,
 			ChecksumXXHASH3:   checksum.XXHASH3,
 			ChecksumXXHASH128: checksum.XXHASH128,
+
+			ServerSideEncryption:    dataKey.Envelope().ServerSideEncryption(),
+			SSEKMSKeyId:             dataKey.Envelope().ReportedKMSKeyID(),
+			SSEKMSEncryptionContext: dataKey.Envelope().ReportedKMSContext(),
+			BucketKeyEnabled:        dataKey.Envelope().ReportedBucketKey(),
+			SSECustomerAlgorithm:    po.SSECustomerAlgorithm,
+			SSECustomerKeyMD5:       po.SSECustomerKeyMD5,
 		}, nil
 	}
 
@@ -6270,7 +6556,11 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		return s3response.PutObjectOutput{}, fmt.Errorf("stat object: %w", err)
 	}
 
-	f, err := p.openObjectTmpFile(*po.Bucket, object, contentLength,
+	stagedSize, err := dataKey.Envelope().FileSize(contentLength)
+	if err != nil {
+		return s3response.PutObjectOutput{}, fmt.Errorf("get encrypted object size: %w", err)
+	}
+	f, err := p.openObjectTmpFile(*po.Bucket, object, stagedSize,
 		acct, doFalloc, odirectAllowed)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
@@ -6308,6 +6598,15 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		rdr = hashRdr
 	}
 
+	var encrypter *sse.Encrypter
+	if dataKey != nil {
+		encrypter, err = p.encryptData(rdr, dataKey, object)
+		if err != nil {
+			return s3response.PutObjectOutput{}, fmt.Errorf("initialize encryption: %w", err)
+		}
+		rdr = encrypter
+	}
+
 	buf := p.getIOBuffer()
 	defer p.putIOBuffer(buf)
 
@@ -6337,6 +6636,12 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		if err := f.File().Truncate(objsize); err != nil {
 			return s3response.PutObjectOutput{}, fmt.Errorf("truncate object to actual size: %w", err)
 		}
+	}
+	// the file has what was written, which is more than the data of an
+	// encrypted object
+	stagedSize = objsize
+	if encrypter != nil {
+		objsize = encrypter.Size()
 	}
 
 	// if the versioning is enabled, generate a new versionID for the object
@@ -6398,6 +6703,9 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 	// whether or not they were archived above: the null version and the
 	// unversioned object are replaced without a snapshot.
 	keep := []string{etagkey, checksumsKey}
+	if dataKey != nil {
+		keep = append(keep, ssekey)
+	}
 	if versionID != "" {
 		keep = append(keep, versionIdKey)
 	}
@@ -6436,6 +6744,10 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 	} else {
 		etag = backend.GenerateEtag(md5hash)
 	}
+	etag, err = dataKey.ETag(etag)
+	if err != nil {
+		return s3response.PutObjectOutput{}, fmt.Errorf("get encrypted object etag: %w", err)
+	}
 
 	checksum := s3response.Checksum{
 		Type:      types.ChecksumTypeFullObject,
@@ -6446,6 +6758,11 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 	err = p.storeChecksums(f.File(), *po.Bucket, object, checksum)
 	if err != nil {
 		return s3response.PutObjectOutput{}, fmt.Errorf("store checksum: %w", err)
+	}
+
+	err = p.storeEncryption(f.File(), *po.Bucket, object, dataKey.Envelope(), objsize, stagedSize)
+	if err != nil {
+		return s3response.PutObjectOutput{}, err
 	}
 
 	err = p.meta.StoreAttribute(f.File(), *po.Bucket, object, etagkey, []byte(etag))
@@ -6519,6 +6836,13 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 		ChecksumXXHASH128: checksum.XXHASH128,
 		Size:              &objsize,
 		ChecksumType:      checksum.Type,
+
+		ServerSideEncryption:    dataKey.Envelope().ServerSideEncryption(),
+		SSEKMSKeyId:             dataKey.Envelope().ReportedKMSKeyID(),
+		SSEKMSEncryptionContext: dataKey.Envelope().ReportedKMSContext(),
+		BucketKeyEnabled:        dataKey.Envelope().ReportedBucketKey(),
+		SSECustomerAlgorithm:    po.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:       po.SSECustomerKeyMD5,
 	}, nil
 }
 
@@ -6702,8 +7026,12 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 			defer of.Close()
 		}
 		etag, _, _ := p.objectEtag(of, bucket, object, f)
+		size, err := p.objectSize(bucket, object, f)
+		if err != nil {
+			return nil
+		}
 
-		return backend.EvaluateObjectDeletePreconditions(etag, f.ModTime(), f.Size(), conds)
+		return backend.EvaluateObjectDeletePreconditions(etag, f.ModTime(), size, conds)
 	}
 
 	if p.versioningEnabled() && vStatus != "" {
@@ -8045,10 +8373,12 @@ func (p *Posix) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.Ge
 
 // GetObjectWithPreReadFunc is GetObject with a hook that can reject the
 // read. preRead gets the opened object file after the preconditions, the
-// range and the part number pass, so their errors come first. A nil
-// preRead is skipped. Directory objects have no data and skip it too.
+// range and the part number pass, so their errors come first. With
+// encryption keys it is also called before them, only to tell whether the
+// file can be read for where its data is. A nil preRead is skipped.
+// Directory objects have no data and skip it too.
 func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjectInput, preRead func(f *os.File) error) (*s3.GetObjectOutput, error) {
-	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
 		return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -8275,6 +8605,15 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 		return nil, fmt.Errorf("get object etag: %w", err)
 	}
 
+	data, err := p.openObjectData(f, bucket, object, fi, preRead)
+	if err != nil {
+		return nil, err
+	}
+	err = requireCustomerKey(data.envelope, input.SSECustomerKey)
+	if err != nil {
+		return nil, err
+	}
+
 	// evaluate preconditions
 	err = backend.EvaluatePreconditions(etag, fi.ModTime(), backend.PreConditions{
 		IfMatch:       input.IfMatch,
@@ -8326,6 +8665,11 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 
 	if fid.IsDir() {
 		_, _, _, err := backend.ParseObjectRange(0, *input.Range)
+		if err != nil {
+			return nil, err
+		}
+
+		err = p.unlock(data, input.SSECustomerKey, s3err.ErrSSECIncorrectKey)
 		if err != nil {
 			return nil, err
 		}
@@ -8384,13 +8728,15 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 			ContentRange:              nil,
 			StorageClass:              types.StorageClassStandard,
 			VersionId:                 &versionId,
+			ServerSideEncryption:      data.envelope.ServerSideEncryption(),
+			SSEKMSKeyId:               data.envelope.ReportedKMSKeyID(),
+			BucketKeyEnabled:          data.envelope.ReportedBucketKey(),
+			SSECustomerAlgorithm:      input.SSECustomerAlgorithm,
+			SSECustomerKeyMD5:         input.SSECustomerKeyMD5,
 		}, nil
 	}
 
-	objSize := fi.Size()
-	if fi.IsDir() {
-		objSize = 0
-	}
+	objSize := data.size
 
 	var contentRange *string
 	var startOffset, length int64
@@ -8453,6 +8799,11 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 		}
 	}
 
+	err = p.unlock(data, input.SSECustomerKey, s3err.ErrSSECIncorrectKey)
+	if err != nil {
+		return nil, err
+	}
+
 	if preRead != nil {
 		err = preRead(f)
 		if err != nil {
@@ -8484,7 +8835,9 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 	legalHold, lockMode, retainUntil := p.objectLockAttrs(f, bucket, object)
 
 	// Buffered full-object responses keep the underlying *os.File for sendfile.
-	body, err := buildGetObjectBody(f, objPath, startOffset, length, objSize, p.enableODirect, p.ioBufferSize)
+	body, err := data.reader(startOffset, length, func(off, length int64) (io.ReadCloser, error) {
+		return buildGetObjectBody(f, objPath, off, length, fi.Size(), p.enableODirect, p.ioBufferSize)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("build get object body: %w", err)
 	}
@@ -8512,6 +8865,11 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 		StorageClass:              types.StorageClassStandard,
 		VersionId:                 &versionId,
 		Body:                      body,
+		ServerSideEncryption:      data.envelope.ServerSideEncryption(),
+		SSEKMSKeyId:               data.envelope.ReportedKMSKeyID(),
+		BucketKeyEnabled:          data.envelope.ReportedBucketKey(),
+		SSECustomerAlgorithm:      input.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:         input.SSECustomerKeyMD5,
 		ChecksumCRC32:             checksums.CRC32,
 		ChecksumCRC32C:            checksums.CRC32C,
 		ChecksumSHA1:              checksums.SHA1,
@@ -8528,7 +8886,7 @@ func (p *Posix) GetObjectWithPreReadFunc(ctx context.Context, input *s3.GetObjec
 }
 
 func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
-	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
 		return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -8668,6 +9026,18 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 	}
 	etag, stale, _ := p.objectEtag(f, bucket, object, fi)
 
+	data, err := p.statObjectData(f, bucket, object, fi)
+	if IsEntryGone(err) {
+		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = requireCustomerKey(data.envelope, input.SSECustomerKey)
+	if err != nil {
+		return nil, err
+	}
+
 	// evaluate preconditions
 	err = backend.EvaluatePreconditions(etag, fi.ModTime(), backend.PreConditions{
 		IfMatch:       input.IfMatch,
@@ -8702,10 +9072,7 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 		return nil, err
 	}
 
-	size := fi.Size()
-	if fi.IsDir() {
-		size = 0
-	}
+	size := data.size
 
 	var contentRange *string
 	var startOffset, length int64
@@ -8767,6 +9134,11 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 		}
 	}
 
+	err = p.unlock(data, input.SSECustomerKey, s3err.ErrSSECIncorrectKey)
+	if err != nil {
+		return nil, err
+	}
+
 	objectLockLegalHoldStatus, objectLockMode, objectLockRetainUntilDate := p.objectLockAttrs(nil, bucket, object)
 
 	var checksums s3response.Checksum
@@ -8820,11 +9192,16 @@ func (p *Posix) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.
 		ChecksumType:              checksums.Type,
 		TagCount:                  tagCount,
 		PartsCount:                partsCount,
+		ServerSideEncryption:      data.envelope.ServerSideEncryption(),
+		SSEKMSKeyId:               data.envelope.ReportedKMSKeyID(),
+		BucketKeyEnabled:          data.envelope.ReportedBucketKey(),
+		SSECustomerAlgorithm:      input.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:         input.SSECustomerKeyMD5,
 	}, nil
 }
 
 func (p *Posix) GetObjectAttributes(ctx context.Context, input *s3.GetObjectAttributesInput) (s3response.GetObjectAttributesResponse, error) {
-	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
+	if p.sseKeys == nil && backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
 		return s3response.GetObjectAttributesResponse{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
@@ -8835,10 +9212,13 @@ func (p *Posix) GetObjectAttributes(ctx context.Context, input *s3.GetObjectAttr
 	defer release()
 
 	data, err := p.HeadObject(withCtxNoSlot(ctx), &s3.HeadObjectInput{
-		Bucket:       input.Bucket,
-		Key:          input.Key,
-		VersionId:    input.VersionId,
-		ChecksumMode: types.ChecksumModeEnabled,
+		Bucket:               input.Bucket,
+		Key:                  input.Key,
+		VersionId:            input.VersionId,
+		ChecksumMode:         types.ChecksumModeEnabled,
+		SSECustomerAlgorithm: input.SSECustomerAlgorithm,
+		SSECustomerKey:       input.SSECustomerKey,
+		SSECustomerKeyMD5:    input.SSECustomerKeyMD5,
 	})
 	if err != nil {
 		if errors.Is(err, s3err.GetAPIError(s3err.ErrMethodNotAllowed)) && data != nil {
@@ -8864,10 +9244,13 @@ func (p *Posix) GetObjectAttributes(ctx context.Context, input *s3.GetObjectAttr
 		// and only for objects completed from a multipart upload
 		partNumber := int32(1)
 		part, err := p.HeadObject(withCtxNoSlot(ctx), &s3.HeadObjectInput{
-			Bucket:     input.Bucket,
-			Key:        input.Key,
-			VersionId:  input.VersionId,
-			PartNumber: &partNumber,
+			Bucket:               input.Bucket,
+			Key:                  input.Key,
+			VersionId:            input.VersionId,
+			PartNumber:           &partNumber,
+			SSECustomerAlgorithm: input.SSECustomerAlgorithm,
+			SSECustomerKey:       input.SSECustomerKey,
+			SSECustomerKeyMD5:    input.SSECustomerKeyMD5,
 		})
 		if err != nil {
 			return s3response.GetObjectAttributesResponse{}, err
@@ -8909,12 +9292,14 @@ func (p *Posix) CopyObject(ctx context.Context, input s3response.CopyObjectInput
 
 // CopyObjectWithPreReadFunc is CopyObject with a hook that can reject the
 // copy. preRead gets the opened source object file after the copy source
-// preconditions pass, before any of its data is read. A nil preRead is
-// skipped. Directory objects have no data and skip it too.
+// preconditions pass, before any of its data is read. With encryption keys
+// it is also called before them, only to tell whether the file can be read
+// for where its data is. A nil preRead is skipped. Directory objects have no
+// data and skip it too.
 func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.CopyObjectInput, preRead func(f *os.File) error) (_ s3response.CopyObjectOutput, err error) {
 	defer backend.MapPermissionErr(&err)
 
-	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5,
+	if p.sseKeys == nil && backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5,
 		input.CopySourceSSECustomerAlgorithm, input.CopySourceSSECustomerKey, input.CopySourceSSECustomerKeyMD5) {
 		return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
@@ -8965,6 +9350,11 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	// only advisory: the authoritative check is repeated under the object
 	// publish lock when the destination is written.
 	err = p.checkPutPreconditions(dstBucket, dstObject, input.IfMatch, input.IfNoneMatch)
+	if err != nil {
+		return s3response.CopyObjectOutput{}, err
+	}
+
+	err = p.checkSSECBlocked(dstBucket, input.SSECustomerKey)
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err
 	}
@@ -9048,9 +9438,6 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	if err := p.checkCopySourceDeleteMarker(srcBucket, srcObject, srcVersionId); err != nil {
 		return s3response.CopyObjectOutput{}, err
 	}
-	// a directory object holds no data
-	srcSize := fi.Size()
-	var srcBody io.Reader = f
 	if fi.IsDir() {
 		isObj, err := p.isDirObject(srcBucket, srcObject)
 		if err != nil {
@@ -9059,10 +9446,12 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		if !isObj {
 			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
-		srcSize = 0
-		srcBody = strings.NewReader("")
 	}
-	if srcSize > p.copyObjectThreshold {
+	srcData, err := p.openObjectData(f, srcBucket, srcObject, fi, preRead)
+	if err != nil {
+		return s3response.CopyObjectOutput{}, err
+	}
+	if srcData.size > p.copyObjectThreshold {
 		return s3response.CopyObjectOutput{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
 	}
 
@@ -9074,6 +9463,10 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		IfModSince:    input.CopySourceIfModifiedSince,
 		IfUnmodeSince: input.CopySourceIfUnmodifiedSince,
 	})
+	if err != nil {
+		return s3response.CopyObjectOutput{}, err
+	}
+	err = p.unlock(srcData, input.CopySourceSSECustomerKey, s3err.ErrSSECKeyMismatch)
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err
 	}
@@ -9091,6 +9484,8 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	var xxhash3 *string
 	var xxhash128 *string
 	var chType types.ChecksumType
+	// putRes is set if the copy is written through PutObject
+	var putRes s3response.PutObjectOutput
 
 	// The algorithm is accepted in any case, and stored and returned the
 	// way S3 names it.
@@ -9098,15 +9493,17 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 
 	dstObjdPath := joinPathWithTrailer(p.BucketPath(dstBucket), dstObject)
 	// A copy of an object onto itself is rejected unless it replaces the
-	// object metadata. Naming a source version makes it a regular copy.
+	// object metadata or encrypts the object again. Naming a source version
+	// makes it a regular copy.
 	selfCopy := dstObjdPath == objPath
-	if selfCopy && srcVersionId == "" &&
+	encrypts := p.sseKeys != nil
+	if selfCopy && !encrypts && srcVersionId == "" &&
 		input.MetadataDirective == types.MetadataDirectiveCopy {
 		return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrInvalidCopyDest)
 	}
 
 	// A self copy that changes nothing is rejected above whatever the
-	// state of the source, as S3 does, so preRead runs only after it.
+	// state of the source, as S3 does, so preRead rejects only after it.
 	if preRead != nil && !fi.IsDir() {
 		err = preRead(f)
 		if err != nil {
@@ -9120,8 +9517,10 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	// An object changed outside of the gateway is copied through PutObject
 	// like a versioned self copy, which records its etag, checksums and size
 	// and modification time again: rewriting only its metadata in place
-	// would keep it stale.
-	if selfCopy && !versioned && !srcStale {
+	// would keep it stale. So is an encrypted object that is left from a
+	// time the gateway had encryption keys, and fails there: its data can't
+	// be read.
+	if selfCopy && !versioned && !srcStale && !encrypts && srcData.envelope == nil {
 		// A checksum in a new algorithm is computed from the source
 		// file opened above before the publish lock is taken, as
 		// PutObject stages its data before it, so that reading the
@@ -9321,7 +9720,11 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			return s3response.CopyObjectOutput{}, err
 		}
 	} else {
-		contentLength := srcSize
+		contentLength := srcData.size
+		srcBody, err := srcData.sectionReader(f, 0, contentLength)
+		if err != nil {
+			return s3response.CopyObjectOutput{}, fmt.Errorf("read object: %w", err)
+		}
 
 		checksums, err := p.retrieveChecksums(f, srcBucket, srcObject)
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
@@ -9361,6 +9764,13 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			ObjectLockLegalHoldStatus: input.ObjectLockLegalHoldStatus,
 			IfMatch:                   input.IfMatch,
 			IfNoneMatch:               input.IfNoneMatch,
+			ServerSideEncryption:      input.ServerSideEncryption,
+			SSEKMSKeyId:               input.SSEKMSKeyId,
+			SSEKMSEncryptionContext:   input.SSEKMSEncryptionContext,
+			BucketKeyEnabled:          input.BucketKeyEnabled,
+			SSECustomerAlgorithm:      input.SSECustomerAlgorithm,
+			SSECustomerKey:            input.SSECustomerKey,
+			SSECustomerKeyMD5:         input.SSECustomerKeyMD5,
 		}
 
 		// load and pass the source object meta properties, if metadata directive is "COPY"
@@ -9414,6 +9824,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		xxhash3 = res.ChecksumXXHASH3
 		xxhash128 = res.ChecksumXXHASH128
 		chType = res.ChecksumType
+		putRes = res
 	}
 
 	fi, err = os.Stat(dstObjdPath)
@@ -9437,8 +9848,14 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			ChecksumXXHASH128: xxhash128,
 			ChecksumType:      chType,
 		},
-		VersionId:           version,
-		CopySourceVersionId: &srcVersionId,
+		VersionId:               version,
+		CopySourceVersionId:     &srcVersionId,
+		ServerSideEncryption:    putRes.ServerSideEncryption,
+		SSEKMSKeyId:             putRes.SSEKMSKeyId,
+		SSEKMSEncryptionContext: putRes.SSEKMSEncryptionContext,
+		BucketKeyEnabled:        putRes.BucketKeyEnabled,
+		SSECustomerAlgorithm:    input.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:       input.SSECustomerKeyMD5,
 	}, nil
 }
 
@@ -9615,7 +10032,10 @@ func (p *Posix) FileToObj(bucket string, fetchOwner bool) backend.GetObjFunc {
 			etag, fi = e, sfi
 			checksums = s3response.Checksum{}
 		}
-		size := fi.Size()
+		size, err := p.objectSize(bucket, path, fi)
+		if err != nil {
+			return s3response.Object{}, backend.ErrSkipObj
+		}
 		mtime := fi.ModTime()
 
 		return s3response.Object{

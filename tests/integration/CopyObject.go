@@ -2293,3 +2293,204 @@ func CopyObject_non_empty_body(s *S3Conf) error {
 		})
 	})
 }
+
+func CopyObject_sse(s *S3Conf) error {
+	testName := "CopyObject_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(src objectSSE) error {
+			for _, size := range sseObjectSizes {
+				put, err := putObjectSSE(s3client, bucket, "src-obj", size, src)
+				if err != nil {
+					return err
+				}
+				err = forEachSSE(s, func(dst objectSSE) error {
+					out, err := copyObjectSSE(s3client, bucket, "src-obj", "dst-obj", src, dst)
+					if err != nil {
+						return err
+					}
+					if err := dst.check(out); err != nil {
+						return err
+					}
+					if err := dst.checkETag(out.CopyObjectResult.ETag, put.data); err != nil {
+						return err
+					}
+					return checkObjectSSE(s3client, bucket, "dst-obj", "", put.data, dst)
+				})
+				if err != nil {
+					return fmt.Errorf("copy of %v bytes to %w", size, err)
+				}
+			}
+			return nil
+		})
+	})
+}
+
+// An object can be copied to itself without a change: it's encrypted anew.
+func CopyObject_sse_unchanged_copy_to_itself(s *S3Conf) error {
+	testName := "CopyObject_sse_unchanged_copy_to_itself"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			return forEachKey([]string{"my-obj", "my-dir/"}, func(obj string) error {
+				put, err := putObjectSSE(s3client, bucket, obj, objDataLen(obj, 100_000), e)
+				if err != nil {
+					return err
+				}
+				out, err := copyObjectSSE(s3client, bucket, obj, obj, e, e)
+				if err != nil {
+					return err
+				}
+				if err := e.check(out); err != nil {
+					return err
+				}
+				if err := checkObjectSSE(s3client, bucket, obj, "", put.data, e); err != nil {
+					return err
+				}
+
+				// without encryption headers, the copy has the default of the bucket
+				out, err = copyObjectSSE(s3client, bucket, obj, obj, e, objectSSE{})
+				if err != nil {
+					return err
+				}
+				if err := sseS3.check(out); err != nil {
+					return err
+				}
+				return checkObjectSSE(s3client, bucket, obj, "", put.data, sseS3)
+			})
+		})
+	})
+}
+
+func CopyObject_sse_kms_bucket_default(s *S3Conf) error {
+	testName := "CopyObject_sse_kms_bucket_default"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		put, err := putObjectSSE(s3client, bucket, "src-obj", 100, sseS3)
+		if err != nil {
+			return err
+		}
+		return checkSSEKMSBucketDefaults(s, s3client, bucket, func(request, expected objectSSE) error {
+			out, err := copyObjectSSE(s3client, bucket, "src-obj", "dst-obj", sseS3, request)
+			if err != nil {
+				return err
+			}
+			if err := expected.check(out); err != nil {
+				return err
+			}
+			return checkObjectSSE(s3client, bucket, "dst-obj", "", put.data, expected)
+		})
+	})
+}
+
+func CopyObject_sse_kms_context(s *S3Conf) error {
+	testName := "CopyObject_sse_kms_context"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		if _, err := putObjectSSE(s3client, bucket, "src-obj", 100, sseS3); err != nil {
+			return err
+		}
+		return checkSSEKMSContexts(bucket, "dst-obj", func(request, expected objectSSE) error {
+			out, err := copyObjectSSE(s3client, bucket, "src-obj", "dst-obj", sseS3, request)
+			if err != nil {
+				return err
+			}
+			return expected.check(out)
+		})
+	})
+}
+
+func CopyObject_sse_c_invalid_source_keys(s *S3Conf) error {
+	testName := "CopyObject_sse_c_invalid_source_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		tests, err := sseCReadCases(s3client, bucket, s3err.ErrSSECKeyMismatch)
+		if err != nil {
+			return err
+		}
+		for _, test := range tests {
+			_, err := copyObjectSSE(s3client, bucket, test.key, "dst-obj", test.sse, sseS3)
+			if err := checkApiErr(err, test.err); err != nil {
+				return fmt.Errorf("%v: %w", test.key, err)
+			}
+		}
+		return nil
+	})
+}
+
+func CopyObject_sse_c_key_rotation(s *S3Conf) error {
+	testName := "CopyObject_sse_c_key_rotation"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		put, err := putObjectSSE(s3client, bucket, obj, 100_000, sseC)
+		if err != nil {
+			return err
+		}
+		if _, err := copyObjectSSE(s3client, bucket, obj, obj, sseC, sseCOtherKey); err != nil {
+			return err
+		}
+		if err := checkObjectSSE(s3client, bucket, obj, "", put.data, sseCOtherKey); err != nil {
+			return err
+		}
+
+		input := &s3.GetObjectInput{Bucket: &bucket, Key: &obj}
+		sseC.apply(input)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.GetObject(ctx, input)
+		cancel()
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECIncorrectKey))
+	})
+}
+
+func CopyObject_sse_c_blocked(s *S3Conf) error {
+	testName := "CopyObject_sse_c_blocked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		put, err := putObjectSSE(s3client, bucket, "src-obj", 100, sseC)
+		if err != nil {
+			return err
+		}
+		if err := blockSSEC(s3client, bucket); err != nil {
+			return err
+		}
+
+		_, err = copyObjectSSE(s3client, bucket, "src-obj", "dst-obj", sseC, sseC)
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECBlocked)); err != nil {
+			return err
+		}
+		// the key of the source is not blocked
+		if _, err := copyObjectSSE(s3client, bucket, "src-obj", "dst-obj", sseC, sseS3); err != nil {
+			return err
+		}
+		return checkObjectSSE(s3client, bucket, "dst-obj", "", put.data, sseS3)
+	})
+}
+
+func CopyObject_sse_policy_conditions(s *S3Conf) error {
+	testName := "CopyObject_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// the key of the source isn't a key that the request encrypts with
+		srcObj, src := "src-obj", objectSSE{}
+		if s.sseCEnabled() {
+			src = sseC
+		}
+		if _, err := putObjectSSE(s3client, bucket, srcObj, 100, src); err != nil {
+			return err
+		}
+		return checkSSEPolicyConditions(s, s3client, bucket, false, func(u ssePolicyUpload) error {
+			_, err := copyObjectSSE(u.client, bucket, srcObj, u.key, src, u.sse)
+			return err
+		})
+	})
+}
+
+func CopyObject_sse_invalid_headers(s *S3Conf) error {
+	testName := "CopyObject_sse_invalid_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		if _, err := putObjects(s3client, []string{"src-obj"}, bucket); err != nil {
+			return err
+		}
+		return checkInvalidSSEHeaders(s, s3client, bucket, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:     &bucket,
+				Key:        getPtr("dst-obj"),
+				CopySource: getPtr(bucket + "/src-obj"),
+			}, opts...)
+			return err
+		})
+	})
+}

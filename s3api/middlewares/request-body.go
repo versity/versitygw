@@ -42,6 +42,7 @@ var (
 	PutBucketCorsBodyLimit              = maxMessageLength(65536)
 	PutBucketAclBodyLimit               = maxMessageLength(204800)
 	PutBucketWebsiteBodyLimit           = maxMessageLength(131072)
+	PutBucketEncryptionBodyLimit        = maxMessageLength(2097152)
 	DeleteObjectsBodyLimit              = maxMessageLength(2048000)
 	PutObjectTaggingBodyLimit           = maxMessageLength(204800)
 	PutObjectRetentionBodyLimit         = maxMessageLength(1048576)

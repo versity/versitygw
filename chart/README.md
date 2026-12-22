@@ -122,6 +122,42 @@ gateway:
 - All state stays in Azure, so the deployment remains stateless and can run several replicas.
 - It needs a versitygw image newer than v1.10.0. Older images ignore it and keep using the container metadata.
 
+### Server-side encryption
+
+The posix and scoutfs backends can encrypt object data at rest. Set `gateway.backend.sseKeys` to turn it on, and `gateway.backend.sseKmsKeys` to add KMS keys of your own:
+
+```yaml
+gateway:
+  backend:
+    type: posix
+    args: /mnt/data
+    sseKeys:
+      existingSecret: sse-keys
+    sseKmsKeys:
+      existingSecret: sse-kms-keys
+```
+
+Each Secret holds a key file: `sse.keys` has one key per line, 32 random bytes in base64, and `sse-kms.keys` has a key ID of your choice, a space and such a key per line. The chart takes no literal key value, since Helm release history would keep it:
+
+```bash
+kubectl create secret generic sse-keys \
+  --from-file=sse.keys=<(openssl rand -base64 32)
+kubectl create secret generic sse-kms-keys \
+  --from-file=sse-kms.keys=<(echo "my-key $(openssl rand -base64 32)")
+```
+
+One Secret can hold both files, and `volumeName` mounts a volume from `extraVolumes` instead of a Secret.
+
+- **What it does**: the gateway encrypts the data of every new object with AES-256-GCM, as S3 does by default, and serves the bucket encryption configuration, SSE-S3, SSE-KMS (`aws:kms` and `aws:kms:dsse`) and SSE-C. Objects stored before stay unencrypted and readable. Object names, metadata and tags are not encrypted. At startup the gateway logs `Server side encryption enabled with keys:` and the IDs of the keys.
+- **Keep a copy of the keys outside the cluster.** Without the keys the encrypted objects cannot be read. Keeping the keys and the data volume on the same storage protects nothing, since whoever has both reads the objects.
+- **Keep the values on every upgrade.** With `sseKeys` cleared the gateway serves no encrypted object and stores new ones unencrypted. `helm upgrade` without `--reuse-values` or your values file resets it.
+- **KMS keys**: `sseKmsKeys` is optional and needs `sseKeys`. Requests and bucket encryption configurations name a key by its ID. Without the file, SSE-KMS uses the first key of `sseKeys`, which is reported as `alias/aws/s3`. A key has no permissions of its own: everyone who may read an object can read it.
+- **SSE-C needs HTTPS**: an SSE-C request carries its key in the headers, so the gateway takes it over HTTPS only, which `tls.enabled=true` provides. Behind an ingress or gateway that terminates TLS the request reaches the pod over plain HTTP and is refused. Set `gateway.sseCAllowHttp=true` to accept it there: the key then travels unencrypted between the proxy and the pod.
+- **Replacing a key**: the first key in `sse.keys` encrypts and every key decrypts. Add the new key below the first and reload, then move it to the top and reload again, so that every pod has the key before any of them encrypts with it. To reload, restart the Deployment or signal the gateway with SIGHUP from a sidecar (`shareProcessNamespace`): it logs `sse keys reloaded:` and the IDs, and keeps the keys it had if a file is not valid. Keep the old key in the file for as long as there are objects encrypted with it. A KMS key is replaced the same way, by a line with the same ID and the new key in front of the old one.
+- **Metadata storage**: the backend needs extended attributes on the data volume, or `gateway.backend.sidecarDir`. The gateway refuses to start with the keys and `--nometa`.
+- **Other backends**: the chart fails to render with these values and the s3, azure or plugin backend, which would ignore the keys and store the objects unencrypted.
+- It needs a versitygw image newer than v1.12.0. Older images ignore the keys and store the objects unencrypted, without the startup log line above.
+
 ## Optional Features
 
 | Feature | Key values |
@@ -135,6 +171,7 @@ gateway:
 | **WebUI** | `webui.enabled=true` — browser-based management UI on `webui.port` (default `8080`); set `webui.apiGateways` and `webui.adminGateways` to your externally reachable endpoints, and `webui.iamGateways` when `iam.type=standalone` so the login page offers the IAM service (the WebUI then ignores the admin API entirely — the IAM service manages users, and buckets are managed over the S3 API). `webui.pathPrefix` serves it under a path on `webui.port`; `webui.s3Prefix` also serves it on the S3 port. `webui.oidc.*` adds single sign-on — see [WebUI Single Sign-On](#webui-single-sign-on) |
 | **Website Hosting** | `website.enabled=true` — static website hosting endpoint on `website.port` (default `8090`); optionally set `website.domain` for virtual-host routing (e.g. `example.com`), or omit it for catch-all mode where the full hostname is the bucket name |
 | **IAM** | `iam.enabled=true` — identity and access management. `iam.type=internal` (default) stores accounts in a flat file under `iam.dir`, alongside backend data or on its own PVC with `iam.persistence.enabled=true`; `iam.type=standalone` delegates to a separate standalone IAM API service — see [Standalone IAM Service](#standalone-iam-service) below; `iam.type=azure` stores accounts in a `users.json` blob of an existing Azure Blob Storage container (`iam.azure.container`), shared by every replica, with credentials from `iam.azure.credentials.existingSecret` or the Azure default credential chain (e.g. AKS workload identity). Other IAM backends (S3, LDAP, Vault, FreeIPA) can be configured through `extraEnv` |
+| **Server-side encryption** | `gateway.backend.sseKeys.existingSecret` — encrypts object data at rest on the posix and scoutfs backends with keys from a Secret you create, and enables the bucket encryption configuration, SSE-S3, SSE-KMS and SSE-C; `gateway.backend.sseKmsKeys.existingSecret` adds KMS keys of your own, and `gateway.sseCAllowHttp=true` accepts SSE-C behind a proxy that terminates TLS — see [Server-side encryption](#server-side-encryption) |
 | **Internal IAM encryption** | `iam.encryption.existingSecret` — encrypts the `iam.type=internal` account file at rest with keys from a Secret you create, or from a volume in `extraVolumes` via `iam.encryption.volumeName`; `iam.encryption.migrate=true` encrypts an account file that already exists — see [Internal IAM Encryption](#internal-iam-encryption) |
 | **Persistence** | `persistence.enabled=true` — provisions a PVC for backend data and IAM storage (unless `iam.persistence.enabled=true`); defaults to `10Gi`, or uses a hostPath volume specified by `persistence.hostPath` |
 | **NetworkPolicy** | `networkPolicy.enabled=true` — restricts ingress to selected pods/namespaces; allows all egress |
@@ -306,7 +343,7 @@ Key points:
 - **OIDC identity providers**: `AssumeRoleWithWebIdentity` only trusts an OIDC provider reachable over verified https at a publicly routable address on the implicit `:443`. An in-cluster provider satisfies none of that, so `iamServer.oidc.allowPrivateEndpoints` permits private/loopback addresses and an explicit port (a SPIRE OIDC discovery provider on a ClusterIP `Service`), and `iamServer.oidc.allowInsecureTransport` additionally permits plaintext `http://` providers and drops TLS verification (the same provider bound to `127.0.0.1` as a sidecar). Each relaxes real protections — see the comments in `values.yaml` — so enable only the one your topology needs. `iamServer.oidc.discoveryUrls` is the narrower alternative for a provider that is public but reachable in-cluster: it moves only one provider's discovery fetch to an address you name (private addresses included, without `allowPrivateEndpoints`), while tokens keep naming their public issuer.
 - **Stateless STS sessions**: by default each session that `AssumeRole` and `AssumeRoleWithWebIdentity` issue is a record in the IAM store, limited to 1000 per role. `iamServer.sessionTokenKeys.existingSecret` names a Secret you create that holds the session token key file under `session-token.keys` (one key per line, 32 random bytes in base64), or `iamServer.sessionTokenKeys.volumeName` a volume from `iamServer.extraVolumes` that provides that file. With the keys the IAM server accepts sessions sealed into their session token, and `iamServer.statelessSessions=true` makes it issue them, so issuing a session writes nothing to storage and the per-role limit does not apply. Only the IAM server pods mount the keys; gateways never hold them. With more than one replica, roll the keys out first and set `statelessSessions` in a later upgrade, so that no replica is handed a token it has no key for. Whoever holds a key can forge a session of any role, so the chart takes no literal key value — see the comments in `values.yaml` for creating the Secret and rotating a key.
 - **WebUI access**: to manage IAM users from the WebUI, set `webui.iamGateways` to the URL a browser can reach `iamServer` on, and `iamServer.corsAllowOrigin` to the WebUI's own origin. Every WebUI call to the IAM API is cross-origin, so without `corsAllowOrigin` the browser blocks it and the WebUI's IAM navigation silently never appears.
-- **Secret rotation**: both processes re-read their TLS certificates and CA bundles, the private mTLS material on both sides included, on SIGHUP, so a certificate rotator sidecar sharing the process namespace (`shareProcessNamespace`) can rotate them in place. The IAM server re-reads its session token key file on SIGHUP as well, and a gateway with `iam.encryption` its IAM encryption key file. Environment-based credentials are read only at startup: after a referenced Secret rotates, restart both Deployments or configure a Secret-reloader controller through `deploymentAnnotations` and `iamServer.deploymentAnnotations`.
+- **Secret rotation**: both processes re-read their TLS certificates and CA bundles, the private mTLS material on both sides included, on SIGHUP, so a certificate rotator sidecar sharing the process namespace (`shareProcessNamespace`) can rotate them in place. The IAM server re-reads its session token key file on SIGHUP as well, and a gateway its IAM encryption key file (`iam.encryption`) and its server-side encryption key files (`gateway.backend.sseKeys` and `sseKmsKeys`). Environment-based credentials are read only at startup: after a referenced Secret rotates, restart both Deployments or configure a Secret-reloader controller through `deploymentAnnotations` and `iamServer.deploymentAnnotations`.
 
 ## WebUI Single Sign-On
 

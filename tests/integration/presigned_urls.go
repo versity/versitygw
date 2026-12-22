@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
@@ -1482,5 +1483,67 @@ func PresignedAuth_origin_form_another_bucket_host(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+// The encryption headers of a presigned request are signed and sent with it.
+func PresignedAuth_Put_GetObject_sse(s *S3Conf) error {
+	testName := "PresignedAuth_Put_GetObject_sse"
+	return presignedAuthHandler(s, testName, func(client *s3.PresignClient, bucket string) error {
+		obj, data := "my-obj", []byte("Hello world")
+		send := func(v4req *v4.PresignedHTTPRequest, body []byte, e objectSSE) ([]byte, error) {
+			req, err := http.NewRequest(v4req.Method, v4req.URL, bytes.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			req.Header = v4req.SignedHeader
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return nil, err
+			}
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("expected the response status to be 200, instead got %v: %s", resp.StatusCode, got)
+			}
+			return got, e.checkHeaders(resp.Header)
+		}
+
+		return forEachSSE(s, func(e objectSSE) error {
+			// the SDK presigns the bucket key setting as a query parameter,
+			// where the gateway doesn't read it
+			e.bucketKey = ""
+			putInput := &s3.PutObjectInput{Bucket: &bucket, Key: &obj}
+			e.apply(putInput)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			v4req, err := client.PresignPutObject(ctx, putInput)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if _, err := send(v4req, data, e); err != nil {
+				return fmt.Errorf("put: %w", err)
+			}
+
+			getInput := &s3.GetObjectInput{Bucket: &bucket, Key: &obj}
+			e.apply(getInput)
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			v4req, err = client.PresignGetObject(ctx, getInput)
+			cancel()
+			if err != nil {
+				return err
+			}
+			got, err := send(v4req, nil, e)
+			if err != nil {
+				return fmt.Errorf("get: %w", err)
+			}
+			if !bytes.Equal(got, data) {
+				return fmt.Errorf("expected the data to be %q, instead got %q", data, got)
+			}
+			return nil
+		})
 	})
 }

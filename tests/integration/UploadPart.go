@@ -1317,3 +1317,118 @@ func UploadPart_concurrent_complete(s *S3Conf) error {
 		return nil
 	})
 }
+
+func UploadPart_sse(s *S3Conf) error {
+	testName := "UploadPart_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			obj := "my-obj"
+			mp, err := createMp(s3client, bucket, obj, withSSE(e))
+			if err != nil {
+				return err
+			}
+
+			data := make([]byte, 100_000)
+			rand.Read(data)
+			input := &s3.UploadPartInput{
+				Bucket:     &bucket,
+				Key:        &obj,
+				UploadId:   mp.UploadId,
+				PartNumber: getPtr(int32(1)),
+				Body:       bytes.NewReader(data),
+			}
+			e.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.UploadPart(ctx, input)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if err := e.check(out); err != nil {
+				return err
+			}
+			return e.checkETag(out.ETag, data)
+		})
+	})
+}
+
+func UploadPart_sse_c_invalid_keys(s *S3Conf) error {
+	testName := "UploadPart_sse_c_invalid_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSECUploadKeys(s3client, bucket, func(ctx context.Context, key, uploadId string, e objectSSE) error {
+			input := &s3.UploadPartInput{
+				Bucket:     &bucket,
+				Key:        &key,
+				UploadId:   &uploadId,
+				PartNumber: getPtr(int32(1)),
+			}
+			e.apply(input)
+			_, err := s3client.UploadPart(ctx, input)
+			return err
+		})
+	})
+}
+
+func UploadPart_sse_c_blocked(s *S3Conf) error {
+	testName := "UploadPart_sse_c_blocked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj, []int64{100}, withSSE(sseC))
+		if err != nil {
+			return err
+		}
+		if err := blockSSEC(s3client, bucket); err != nil {
+			return err
+		}
+
+		input := &s3.UploadPartInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			UploadId:   &uploadId,
+			PartNumber: getPtr(int32(2)),
+		}
+		sseC.apply(input)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.UploadPart(ctx, input)
+		cancel()
+		if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECBlocked)); err != nil {
+			return err
+		}
+
+		// the parts uploaded before can still be completed
+		if _, err := completeMp(s3client, bucket, obj, uploadId, parts); err != nil {
+			return err
+		}
+		return checkObjectSSE(s3client, bucket, obj, "", data[0], sseC)
+	})
+}
+
+// A part has the encryption of its multipart upload.
+func UploadPart_sse_policy_conditions(s *S3Conf) error {
+	testName := "UploadPart_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEPolicyConditions(s, s3client, bucket, true, func(u ssePolicyUpload) error {
+			return uploadPartSSE(u.client, bucket, u.key, u.uploadId, 2, u.sse)
+		})
+	})
+}
+
+func UploadPart_sse_unsupported_headers(s *S3Conf) error {
+	testName := "UploadPart_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		mp, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:     &bucket,
+				Key:        &obj,
+				UploadId:   mp.UploadId,
+				PartNumber: getPtr(int32(1)),
+			}, opts...)
+			return err
+		})
+	})
+}

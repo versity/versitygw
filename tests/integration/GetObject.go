@@ -1943,3 +1943,68 @@ func GetObject_ranged_with_checksum_mode(s *S3Conf) error {
 func GetObject_empty_version_id(s *S3Conf) error {
 	return testEmptyVersionId(s, "GetObject_empty_version_id", http.MethodGet, "", nil)
 }
+
+func GetObject_sse_unsupported_headers(s *S3Conf) error {
+	testName := "GetObject_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		if _, err := putObjects(s3client, []string{obj}, bucket); err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &obj}, opts...)
+			return err
+		})
+	})
+}
+
+func GetObject_sse_c_invalid_keys(s *S3Conf) error {
+	testName := "GetObject_sse_c_invalid_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		tests, err := sseCReadCases(s3client, bucket, s3err.ErrSSECIncorrectKey)
+		if err != nil {
+			return err
+		}
+		for _, test := range tests {
+			input := &s3.GetObjectInput{Bucket: &bucket, Key: &test.key}
+			test.sse.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.GetObject(ctx, input)
+			cancel()
+			if err := checkApiErr(err, test.err); err != nil {
+				return fmt.Errorf("%v: %w", test.key, err)
+			}
+		}
+		return nil
+	})
+}
+
+func GetObject_sse_c_conditions(s *S3Conf) error {
+	testName := "GetObject_sse_c_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		put, err := putObjectSSE(s3client, bucket, obj, 100, sseC)
+		if err != nil {
+			return err
+		}
+		for _, test := range []struct {
+			sse objectSSE
+			err s3err.S3Error
+		}{
+			// the key has to be there, but is only used to read the object
+			{objectSSE{}, s3err.GetAPIError(s3err.ErrSSECKeyRequired)},
+			{sseC, s3err.GetAPIError(s3err.ErrPreconditionFailed)},
+			{sseCOtherKey, s3err.GetAPIError(s3err.ErrPreconditionFailed)},
+		} {
+			input := &s3.GetObjectInput{Bucket: &bucket, Key: &obj, IfMatch: getPtr("other")}
+			test.sse.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.GetObject(ctx, input)
+			cancel()
+			if err := checkApiErr(err, test.err); err != nil {
+				return err
+			}
+		}
+		return checkGetObjectSSE(s3client, bucket, obj, "", &s3.GetObjectInput{IfMatch: put.res.ETag}, put.data, sseC)
+	})
+}

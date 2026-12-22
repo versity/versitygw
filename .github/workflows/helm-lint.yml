@@ -79,6 +79,10 @@ jobs:
             "--set gateway.backend.type=azure --set gateway.backend.args=--account=myaccount --set gateway.backend.metaContainer=vgw-meta --set persistence.enabled=false --set replicaCount=2"
             # an all-digit container name, which --set reads as a number
             "--set gateway.backend.type=azure --set gateway.backend.args=--account=myaccount --set gateway.backend.metaContainer=123 --set persistence.enabled=false"
+            # posix with server side encryption, both key files from Secrets
+            "--set gateway.backend.sseKeys.existingSecret=sse-keys --set gateway.backend.sseKmsKeys.existingSecret=sse-kms-keys"
+            # scoutfs with server side encryption, both key files from one volume, and SSE-C behind a proxy that terminates TLS
+            "--set gateway.backend.type=scoutfs --set gateway.backend.sseKeys.volumeName=sse --set gateway.backend.sseKmsKeys.volumeName=sse --set extraVolumes[0].name=sse --set extraVolumes[0].emptyDir.medium=Memory --set gateway.sseCAllowHttp=true"
           )
 
           for scenario in "${scenarios[@]}"; do

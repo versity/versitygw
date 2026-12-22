@@ -38,6 +38,11 @@ type Backend interface {
 	// the bucket, and the gateway rejects it.
 	StoresKeysVerbatim() bool
 	ValidateUploadID(uploadID string) error
+	// GetMultipartUploadEncryption returns the server side encryption of a
+	// multipart upload as CreateMultipartUpload reports it, both empty when
+	// the upload has neither. It is NoSuchUpload for an upload that doesn't
+	// exist, from a backend that encrypts.
+	GetMultipartUploadEncryption(_ context.Context, bucket, key, uploadID string) (algorithm types.ServerSideEncryption, kmsKeyID string, err error)
 
 	// bucket operations
 	ListBuckets(context.Context, s3response.ListBucketsInput) (s3response.ListAllMyBucketsResult, error)
@@ -60,6 +65,9 @@ type Backend interface {
 	PutBucketWebsite(_ context.Context, bucket string, website []byte) error
 	GetBucketWebsite(_ context.Context, bucket string) ([]byte, error)
 	DeleteBucketWebsite(_ context.Context, bucket string) error
+	PutBucketEncryption(_ context.Context, bucket string, config []byte) error
+	GetBucketEncryption(_ context.Context, bucket string) ([]byte, error)
+	DeleteBucketEncryption(_ context.Context, bucket string) error
 
 	// multipart operations
 	CreateMultipartUpload(context.Context, s3response.CreateMultipartUploadInput) (s3response.InitiateMultipartUploadResult, error)
@@ -112,6 +120,24 @@ type Backend interface {
 	ListBucketsAndOwners(context.Context) ([]s3response.Bucket, error)
 }
 
+// EncryptionKeyReloader is implemented by a Backend that can read its
+// encryption keys again without a restart. It returns a description of the
+// keys then in use, which is empty when encryption is not enabled.
+type EncryptionKeyReloader interface {
+	ReloadEncryptionKeys() (string, error)
+}
+
+// ReloadEncryptionKeys reloads the keys of be if it's an EncryptionKeyReloader.
+// A Backend that wraps another has to implement the interface with it, or it
+// hides the one of the wrapped Backend.
+func ReloadEncryptionKeys(be Backend) (string, error) {
+	reloader, ok := be.(EncryptionKeyReloader)
+	if !ok {
+		return "", nil
+	}
+	return reloader.ReloadEncryptionKeys()
+}
+
 type BackendUnsupported struct{}
 
 var _ Backend = &BackendUnsupported{}
@@ -131,6 +157,9 @@ func (BackendUnsupported) StoresKeysVerbatim() bool {
 }
 func (BackendUnsupported) ValidateUploadID(string) error {
 	return nil
+}
+func (BackendUnsupported) GetMultipartUploadEncryption(_ context.Context, bucket, key, uploadID string) (types.ServerSideEncryption, string, error) {
+	return "", "", nil
 }
 func (BackendUnsupported) ListBuckets(context.Context, s3response.ListBucketsInput) (s3response.ListAllMyBucketsResult, error) {
 	return s3response.ListAllMyBucketsResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
@@ -190,6 +219,15 @@ func (BackendUnsupported) GetBucketWebsite(_ context.Context, bucket string) ([]
 	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 func (BackendUnsupported) DeleteBucketWebsite(_ context.Context, bucket string) error {
+	return s3err.GetAPIError(s3err.ErrNotImplemented)
+}
+func (BackendUnsupported) PutBucketEncryption(_ context.Context, bucket string, config []byte) error {
+	return s3err.GetAPIError(s3err.ErrNotImplemented)
+}
+func (BackendUnsupported) GetBucketEncryption(_ context.Context, bucket string) ([]byte, error) {
+	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+}
+func (BackendUnsupported) DeleteBucketEncryption(_ context.Context, bucket string) error {
 	return s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 

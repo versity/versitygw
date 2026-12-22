@@ -981,6 +981,13 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 						"x-amz-checksum-xxhash128": utils.GetStringPtr(""),
 						"x-amz-checksum-type":      utils.GetStringPtr(string(types.ChecksumTypeComposite)),
 						"x-amz-version-id":         utils.GetStringPtr("vid-123"),
+
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
+						"x-amz-server-side-encryption-customer-algorithm": nil,
+						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
 					Data: &s3response.PostResponse{
 						Bucket:   "bucket",
@@ -1028,6 +1035,13 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 						"x-amz-checksum-xxhash128": nil,
 						"x-amz-checksum-type":      nil,
 						"x-amz-version-id":         nil,
+
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
+						"x-amz-server-side-encryption-customer-algorithm": nil,
+						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
 					MetaOpts: &MetaOptions{
 						BucketOwner:   "root",
@@ -1107,6 +1121,9 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 					}
 
 					return tt.input.beRes.(s3response.PutObjectOutput), nil
+				},
+				GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+					return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)

@@ -68,7 +68,12 @@ source ./tests/setup.sh
 }
 
 @test "REST - PutBucketEncryption" {
-  run test_not_implemented_expect_failure "$BUCKET_ONE_NAME" "encryption=" "PUT"
+  run setup_bucket "$BUCKET_ONE_NAME"
+  assert_success
+
+  # the body is validated before the backend refuses the request
+  run send_rest_go_command_expect_error "501" "NotImplemented" "not implemented" "-bucketName" "$BUCKET_ONE_NAME" "-query" "encryption=" "-method" "PUT" \
+    "-payload" "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"
   assert_success
 }
 

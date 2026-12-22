@@ -16,6 +16,7 @@ package s3err
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -76,6 +77,8 @@ const (
 	InvalidArgSSECInvalidAlgorithm
 	InvalidArgSSECIncompatibleEncryption
 	InvalidArgSSEInvalidEncryptionMethod
+	InvalidArgSSEKMSRequiresMethod
+	InvalidArgSSEBucketKeyEnabled
 	InvalidArgSSECRequiresTLS
 	InvalidArgUploadIdWithUploads
 	InvalidArgBucketRegionEndpoint
@@ -86,6 +89,14 @@ const (
 	InvalidArgCopyObjectRangeHeader
 	InvalidArgCopyObjectCopySourceRangeHeader
 	InvalidArgGroupURI
+	InvalidArgKMSKeyNotApplicable
+	InvalidArgEmptyKMSKey
+	InvalidArgKMSContext
+	InvalidArgKMSContextARN
+	InvalidArgEmptyBlockedEncryptionTypes
+	InvalidArgBlockedEncryptionTypeNone
+	InvalidArgAnonymousPutBucketEncryption
+	InvalidArgAnonymousKMSRequest
 )
 
 var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
@@ -322,6 +333,8 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 		ArgumentName: "x-amz-server-side-encryption",
 	},
 	InvalidArgSSECInvalidAlgorithm: {
+		// S3 has a code of its own for this invalid argument
+		code:         "InvalidEncryptionAlgorithmError",
 		Description:  "The Encryption request you specified is not valid. Supported value: AES256.",
 		ArgumentName: "x-amz-server-side-encryption",
 	},
@@ -330,12 +343,52 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 		ArgumentName: "x-amz-server-side-encryption",
 	},
 	InvalidArgSSEInvalidEncryptionMethod: {
-		Description:  "The encryption method specified is not valid.",
+		Description:  "The encryption method specified is not supported",
 		ArgumentName: "x-amz-server-side-encryption",
+	},
+	InvalidArgSSEKMSRequiresMethod: {
+		Description:  "Server Side Encryption with AWS KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms",
+		ArgumentName: "x-amz-server-side-encryption",
+	},
+	InvalidArgSSEBucketKeyEnabled: {
+		Description:  "Value should be either 'true' or 'false'",
+		ArgumentName: "x-amz-server-side-encryption-bucket-key-enabled",
 	},
 	InvalidArgSSECRequiresTLS: {
 		Description:  "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.",
 		ArgumentName: "x-amz-server-side-encryption",
+	},
+	InvalidArgKMSKeyNotApplicable: {
+		Description:  "a KMSMasterKeyID is not applicable if the default sse algorithm is not aws:kms or aws:kms:dsse",
+		ArgumentName: "ApplyServerSideEncryptionByDefault",
+	},
+	InvalidArgEmptyKMSKey: {
+		Description:  "if the default sse algorithm is aws:kms or aws:kms:dsse and a KMSMasterKeyID is specified, it must be non-empty",
+		ArgumentName: "ApplyServerSideEncryptionByDefault",
+	},
+	InvalidArgKMSContext: {
+		Description:  "The header 'x-amz-server-side-encryption-context' shall be Base64-encoded UTF-8 string holding JSON which represents a string-string map",
+		ArgumentName: "x-amz-server-side-encryption-context",
+	},
+	InvalidArgKMSContextARN: {
+		Description:  "The context value for 'aws:s3:arn' shall be equal to object's ARN",
+		ArgumentName: "x-amz-server-side-encryption-context",
+	},
+	InvalidArgEmptyBlockedEncryptionTypes: {
+		Description:  "if BlockedEncryptionTypes is specified, it must contain at least one encryption type",
+		ArgumentName: "BlockedEncryptionTypes must contain at least one encryption type when specified",
+	},
+	InvalidArgBlockedEncryptionTypeNone: {
+		Description:  "if NONE is specified as a blocked encryption type, it must be the only entry in the list",
+		ArgumentName: "BlockedEncryptionTypes cant have any other field if NONE is present",
+	},
+	InvalidArgAnonymousPutBucketEncryption: {
+		Description:  "Requests modifying Server Side Encryption configuration require AWS Signature Version 4.",
+		ArgumentName: "Authorization",
+	},
+	InvalidArgAnonymousKMSRequest: {
+		Description:  "Requests specifying Server Side Encryption with AWS KMS managed keys require AWS Signature Version 4.",
+		ArgumentName: "Authorization",
 	},
 }
 
@@ -343,6 +396,8 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 // Produces <ArgumentName> and <ArgumentValue> fields in the XML response, and
 // a <Region> field when the expected gateway region is known.
 type InvalidArgumentError struct {
+	// code is InvalidArgument when it's empty
+	code          string
 	Description   string
 	ArgumentName  string
 	ArgumentValue string
@@ -351,7 +406,7 @@ type InvalidArgumentError struct {
 
 func (e InvalidArgumentError) BaseError() APIError {
 	return APIError{
-		Code:           "InvalidArgument",
+		Code:           cmp.Or(e.code, "InvalidArgument"),
 		Description:    e.Description,
 		HTTPStatusCode: http.StatusBadRequest,
 	}
@@ -379,7 +434,7 @@ func (e InvalidArgumentError) XMLBody(requestID, hostID string) []byte {
 		RequestId     string `xml:"RequestId,omitempty"`
 		HostId        string `xml:"HostId,omitempty"`
 	}{
-		Code:          "InvalidArgument",
+		Code:          e.BaseError().Code,
 		Message:       e.Description,
 		ArgumentName:  e.ArgumentName,
 		ArgumentValue: e.ArgumentValue,
@@ -474,5 +529,12 @@ func GetInvalidArgBucketRegion(value string) InvalidArgumentError {
 		ArgumentName: "bucket-region",
 		// no ArgumentValue is returned for this error
 		Description: description,
+	}
+}
+
+func GetInvalidArgDuplicateBlockedEncryptionType(encryptionType string) InvalidArgumentError {
+	return InvalidArgumentError{
+		ArgumentName: "BlockedEncryptionTypes cannot have duplicate fields",
+		Description:  fmt.Sprintf("duplicate blocked encryption type: %s", encryptionType),
 	}
 }

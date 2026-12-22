@@ -164,16 +164,7 @@ func (c S3ApiController) CreateMultipartUpload(ctx fiber.Ctx) (*Response, error)
 
 	actions := auth.ObjectUploadActions(tagging, legalHoldHdr, lockModeHdr, objLockDate)
 
-	err := c.verifyAccess(ctx,
-		auth.AccessOptions{
-			Acl:           parsedAcl,
-			AclPermission: auth.PermissionWrite,
-			IsRoot:        isRoot,
-			Acc:           acct,
-			Bucket:        bucket,
-			Object:        key,
-			Actions:       actions,
-		})
+	sse, ssec, err := c.parseEncryptionHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -182,7 +173,17 @@ func (c S3ApiController) CreateMultipartUpload(ctx fiber.Ctx) (*Response, error)
 		}, err
 	}
 
-	ssec, err := c.parseSSECHeaders(ctx)
+	err = c.verifyAccess(ctx,
+		auth.AccessOptions{
+			Acl:           parsedAcl,
+			AclPermission: auth.PermissionWrite,
+			IsRoot:        isRoot,
+			Acc:           acct,
+			Bucket:        bucket,
+			Object:        key,
+			Actions:       actions,
+			Encryption:    auth.NewUploadEncryption(sse.Algorithm, sse.KMSKeyID, ssec.Algorithm),
+		})
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -240,6 +241,10 @@ func (c S3ApiController) CreateMultipartUpload(ctx fiber.Ctx) (*Response, error)
 
 	res, err := c.be.CreateMultipartUpload(ctx.RequestCtx(),
 		s3response.CreateMultipartUploadInput{
+			ServerSideEncryption:      sse.Algorithm,
+			SSEKMSKeyId:               sse.KMSKeyID,
+			SSEKMSEncryptionContext:   sse.KMSContext,
+			BucketKeyEnabled:          sse.BucketKeyEnabled,
 			SSECustomerAlgorithm:      ssec.Algorithm,
 			SSECustomerKey:            ssec.Key,
 			SSECustomerKeyMD5:         ssec.KeyMD5,
@@ -266,6 +271,10 @@ func (c S3ApiController) CreateMultipartUpload(ctx fiber.Ctx) (*Response, error)
 		headers = map[string]*string{
 			"x-amz-checksum-algorithm":                        utils.ConvertToStringPtr(checksumAlgorithm),
 			"x-amz-checksum-type":                             utils.ConvertToStringPtr(checksumType),
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-context":            res.SSEKMSEncryptionContext,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		}
@@ -312,6 +321,15 @@ func (c S3ApiController) CompleteMultipartUpload(ctx fiber.Ctx) (*Response, erro
 		}, err
 	}
 
+	ssec, err := c.parseSSECHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
 	err = c.verifyAccess(ctx,
 		auth.AccessOptions{
 			Acl:             parsedAcl,
@@ -322,16 +340,8 @@ func (c S3ApiController) CompleteMultipartUpload(ctx fiber.Ctx) (*Response, erro
 			Object:          key,
 			Actions:         []auth.Action{auth.PutObjectAction},
 			IsPublicRequest: isBucketPublic,
+			Encryption:      auth.NewMultipartEncryption(uploadId, ssec.Algorithm),
 		})
-	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
-	}
-
-	ssec, err := c.parseSSECHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -444,7 +454,12 @@ func (c S3ApiController) CompleteMultipartUpload(ctx fiber.Ctx) (*Response, erro
 	return &Response{
 		Data: res,
 		Headers: map[string]*string{
-			"x-amz-version-id": &versid,
+			"x-amz-version-id":                                &versid,
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
+			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
+			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		},
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,

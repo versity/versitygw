@@ -164,6 +164,59 @@ gateway:
     # - Turn it on with strategy.type=Recreate (see the chart README).
     # - Needs a versitygw image newer than v1.10.0. Older images ignore it.
     metaContainer: ""
+    # Server side encryption for the posix and scoutfs backends. With these
+    # keys the gateway encrypts the data of every new object (AES-256-GCM) and
+    # serves SSE-S3, SSE-C and the bucket encryption configuration. Objects
+    # stored before stay unencrypted and readable. Object names, metadata and
+    # tags are not encrypted. The chart fails to render with it and any other
+    # backend, which would ignore the keys and store the objects unencrypted.
+    # - Needs storage for object metadata: extended attributes on the data
+    #   volume, or sidecarDir. The gateway refuses to start with --nometa.
+    # - SSE-C requests are taken over HTTPS only: see gateway.sseCAllowHttp.
+    # - Needs a versitygw image newer than v1.12.0. Older images ignore it and
+    #   store the objects unencrypted.
+    sseKeys:
+      # Secret holding the key file under the key "sse.keys": one key per
+      # line, 32 random bytes in base64. The first key encrypts and every key
+      # decrypts. Create it yourself, e.g.
+      #   kubectl create secret generic sse-keys \
+      #     --from-file=sse.keys=<(openssl rand -base64 32)
+      # Whoever holds the keys and the volume reads the objects encrypted with
+      # them, so there is no literal value here: Helm release history would
+      # keep it.
+      # Keep a copy of the keys outside the cluster: without them, or with
+      # this value cleared, the encrypted objects cannot be read.
+      #
+      # The gateway reads the file at startup and again on SIGHUP. After
+      # changing the Secret, restart the Deployment or signal the gateway from
+      # a sidecar (shareProcessNamespace). To replace a key, add the new one
+      # below the first and reload, then move it to the top and reload again:
+      # every replica then has the key before any of them encrypts with it.
+      # Keep the old key in the file for as long as there are objects
+      # encrypted with it.
+      existingSecret: ""
+      # Or mount a volume defined in extraVolumes instead of a Secret (wins
+      # over existingSecret). Must provide sse.keys.
+      volumeName: ""
+    # Keys for SSE-KMS (aws:kms and aws:kms:dsse), in addition to sseKeys,
+    # which they require. Requests and bucket encryption configurations name a
+    # key by its ID, and everyone who may read an object can read it without a
+    # permission for the key. Without them SSE-KMS uses the first key of
+    # sseKeys, which is reported as alias/aws/s3.
+    sseKmsKeys:
+      # Secret holding the key file under the key "sse-kms.keys": one key per
+      # line, a key ID of your choice, a space, and 32 random bytes in base64.
+      # Create it yourself, e.g.
+      #   kubectl create secret generic sse-kms-keys \
+      #     --from-file=sse-kms.keys=<(echo "my-key $(openssl rand -base64 32)")
+      # It can be the Secret of sseKeys, holding both files. The file is read
+      # and reloaded as the one of sseKeys is. To replace a key, put a line
+      # with the same ID and the new key in front of the old one, in the two
+      # steps described there.
+      existingSecret: ""
+      # Or mount a volume defined in extraVolumes instead of a Secret (wins
+      # over existingSecret). Must provide sse-kms.keys.
+      volumeName: ""
     # for s3 backend:
     # args: "--access 0123456 --secret 0xdeadbeef --endpoint http://s3.example.com"
     # for azure backend:
@@ -174,6 +227,9 @@ gateway:
     # sidecarDir: "/mnt/metadata"
     # for posix or scoutfs backend with object versioning:
     # versioningDir: "/mnt/versioning"
+    # for posix or scoutfs backend with server side encryption:
+    # sseKeys:
+    #   existingSecret: "sse-keys"
 
   # The port versitygw listens on for S3 API requests.
   port: 7070
@@ -216,6 +272,12 @@ gateway:
   corsAllowOrigin: ""
   # Disable strict S3 bucket naming validation.
   disableStrictBucketNames: false
+  # Accept SSE-C requests, which carry the customer's encryption key in their
+  # headers, on plain HTTP. By default the gateway takes them over HTTPS only
+  # (tls.enabled), so it refuses them behind an ingress or gateway that
+  # terminates TLS. Set it only when such a trusted proxy is in front of every
+  # request: the key travels unencrypted between the proxy and the pod.
+  sseCAllowHttp: false
   # Which buckets ListBuckets returns to users that are neither root nor an
   # admin, with an IAM backend that has no identity policies (iam.type:
   # internal, or LDAP/Vault/IPA/S3 IAM configured through extraEnv). Root and

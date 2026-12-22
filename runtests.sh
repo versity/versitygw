@@ -274,6 +274,59 @@ fi
 
 kill $GW_LB_ALL_PID
 
+ECHO "Running the full flow tests with server side encryption"
+# The gateway accepts customer keys only over TLS.
+# port: 7079
+openssl rand -base64 32 > /tmp/sse.keys
+echo "test-kms-key $(openssl rand -base64 32)" > /tmp/sse-kms.keys
+rm -rf /tmp/sse-versioningdir
+mkdir /tmp/sse-versioningdir
+
+GOCOVERDIR=/tmp/covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" -p :7079 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG --sse-keys /tmp/sse.keys --sse-kms-keys /tmp/sse-kms.keys --versioning-dir /tmp/sse-versioningdir /tmp/gw &
+GW_SSE_PID=$!
+
+sleep 1
+
+if ! kill -0 $GW_SSE_PID; then
+	echo "server side encryption server no longer running"
+	exit 1
+fi
+
+if ! ./versitygw test --allow-insecure -a user -s pass -e https://127.0.0.1:7079 full-flow -vs --sse --sse-kms-key test-kms-key --parallel $SIDECAR_TEST_FLAG; then
+	echo "full flow tests with server side encryption failed"
+	kill $GW_SSE_PID
+	exit 1
+fi
+if ! ./versitygw test --allow-insecure -a user -s pass -e https://127.0.0.1:7079 posix -vs --sse --sse-kms-key test-kms-key $SIDECAR_TEST_FLAG; then
+	echo "posix tests with server side encryption failed"
+	kill $GW_SSE_PID
+	exit 1
+fi
+
+kill $GW_SSE_PID
+
+ECHO "Running the full flow tests with server side encryption over http"
+# Without TLS, versioning and KMS keys, the gateway encrypts with its own keys
+# and refuses customer keys.
+# port: 7083
+GOCOVERDIR=/tmp/covdata ./versitygw -p :7083 -a user -s pass --iam-dir /tmp/gw posix $SIDECAR_FLAG --sse-keys /tmp/sse.keys /tmp/gw &
+GW_SSE_HTTP_PID=$!
+
+sleep 1
+
+if ! kill -0 $GW_SSE_HTTP_PID; then
+	echo "server side encryption http server no longer running"
+	exit 1
+fi
+
+if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7083 full-flow --sse --parallel $SIDECAR_TEST_FLAG; then
+	echo "full flow tests with server side encryption over http failed"
+	kill $GW_SSE_HTTP_PID
+	exit 1
+fi
+
+kill $GW_SSE_HTTP_PID
+
 ECHO "Running the gateway iam tests with an encrypted internal IAM"
 # The internal IAM service keeps its accounts file encrypted. It gets an IAM
 # directory of its own, since the other stages share an unencrypted one, and
@@ -345,6 +398,8 @@ mkdir -p /tmp/s3iam.covdata /tmp/s3iamgw.covdata
 ./genmtlscerts.sh /tmp/s3iamcerts 127.0.0.1
 
 openssl rand -base64 32 > /tmp/s3iamcerts/session-token.keys
+openssl rand -base64 32 > /tmp/s3iamcerts/sse.keys
+echo "test-kms-key $(openssl rand -base64 32)" > /tmp/s3iamcerts/sse-kms.keys
 
 for S3IAM_SESSIONS in stored stateless; do
 	echo "Running them with $S3IAM_SESSIONS sessions"
@@ -376,13 +431,14 @@ for S3IAM_SESSIONS in stored stateless; do
 
 	# The tests change access keys and policies and expect the very next request
 	# to see the change, which a cached signing key or policy decision would hide.
+	# The gateway encrypts, for the tests of the encryption condition keys.
 	GOCOVERDIR=/tmp/s3iamgw.covdata ./versitygw -p :7082 -a user -s pass \
 		--iam-cache-disable \
 		--iam-standalone-endpoint 127.0.0.1:7081 \
 		--iam-standalone-client-cert /tmp/s3iamcerts/gw-client.pem \
 		--iam-standalone-client-cert-key /tmp/s3iamcerts/gw-client.key \
 		--iam-standalone-server-ca /tmp/s3iamcerts/ca.pem \
-		posix $SIDECAR_FLAG /tmp/s3iamgw &
+		posix $SIDECAR_FLAG --sse-keys /tmp/s3iamcerts/sse.keys --sse-kms-keys /tmp/s3iamcerts/sse-kms.keys /tmp/s3iamgw &
 	GW_S3IAM_PID=$!
 
 	sleep 2
@@ -393,7 +449,7 @@ for S3IAM_SESSIONS in stored stateless; do
 		exit 1
 	fi
 
-	if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7082 --iam-endpoint http://127.0.0.1:7080 $S3IAM_TEST_FLAGS s3-iam; then
+	if ! ./versitygw test -a user -s pass -e http://127.0.0.1:7082 --iam-endpoint http://127.0.0.1:7080 $S3IAM_TEST_FLAGS s3-iam --sse --sse-kms-key test-kms-key; then
 		echo "s3 + standalone IAM access control tests failed with $S3IAM_SESSIONS sessions"
 		kill $GW_S3IAM_PID
 		kill $IAM_PID

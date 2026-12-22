@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
@@ -2309,5 +2310,112 @@ func GetPart_race_complete(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+func GetPart_sse(s *S3Conf) error {
+	testName := "GetPart_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			if e == sseC {
+				// GetPart doesn't support it
+				return nil
+			}
+			obj := "my-obj"
+			uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj,
+				[]int64{5 << 20, 100_000}, withSSE(e))
+			if err != nil {
+				return err
+			}
+
+			checkParts := func() error {
+				for i, part := range parts {
+					input := &s3.GetPartInput{
+						Bucket:     &bucket,
+						Key:        &obj,
+						UploadId:   &uploadId,
+						PartNumber: part.PartNumber,
+					}
+					e.apply(input)
+					out, body, err := getPart(s3client, input)
+					if err != nil {
+						return err
+					}
+					if err := e.check(out); err != nil {
+						return err
+					}
+					if aws.ToInt64(out.ContentLength) != *part.Size {
+						return fmt.Errorf("part %v: expected the length to be %v, instead got %v",
+							*part.PartNumber, *part.Size, aws.ToInt64(out.ContentLength))
+					}
+					if !bytes.Equal(body, data[i]) {
+						return fmt.Errorf("part %v: the data differs from the uploaded data", *part.PartNumber)
+					}
+				}
+				return nil
+			}
+
+			if err := checkParts(); err != nil {
+				return fmt.Errorf("before the completion: %w", err)
+			}
+			if _, err := completeMp(s3client, bucket, obj, uploadId, parts); err != nil {
+				return err
+			}
+			if err := checkParts(); err != nil {
+				return fmt.Errorf("after the completion: %w", err)
+			}
+			return nil
+		})
+	})
+}
+
+func GetPart_sse_c_not_supported(s *S3Conf) error {
+	testName := "GetPart_sse_c_not_supported"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100}, withSSE(sseC))
+		if err != nil {
+			return err
+		}
+		check := func() error {
+			_, _, err := getPart(s3client, &s3.GetPartInput{
+				Bucket:     &bucket,
+				Key:        &obj,
+				UploadId:   &uploadId,
+				PartNumber: parts[0].PartNumber,
+			})
+			return checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECNotSupported))
+		}
+
+		if err := check(); err != nil {
+			return fmt.Errorf("before the completion: %w", err)
+		}
+		if _, err := completeMp(s3client, bucket, obj, uploadId, parts); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return fmt.Errorf("after the completion: %w", err)
+		}
+		return nil
+	})
+}
+
+func GetPart_sse_unsupported_headers(s *S3Conf) error {
+	testName := "GetPart_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100})
+		if err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.GetPart(ctx, &s3.GetPartInput{
+				Bucket:     &bucket,
+				Key:        &obj,
+				UploadId:   &uploadId,
+				PartNumber: parts[0].PartNumber,
+			}, opts...)
+			return err
+		})
 	})
 }

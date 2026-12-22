@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,13 +45,23 @@ type websiteTestBackend struct {
 	objects         map[string]string
 	objectRedirects map[string]string
 	objectErrors    map[string]error
-	public          bool
-	calls           []string
-	objectKeys      []string
+	objectSSE       map[string]types.ServerSideEncryption
+	// encrypts is set for a backend that encrypts the objects itself
+	encrypts   bool
+	public     bool
+	calls      []string
+	objectKeys []string
 }
 
 func (b *websiteTestBackend) record(call string) {
 	b.calls = append(b.calls, call)
+}
+
+func (b *websiteTestBackend) GetBucketEncryption(context.Context, string) ([]byte, error) {
+	if !b.encrypts {
+		return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+	}
+	return nil, nil
 }
 
 func (b *websiteTestBackend) GetBucketWebsite(_ context.Context, _ string) ([]byte, error) {
@@ -115,6 +126,7 @@ func (b *websiteTestBackend) HeadObject(_ context.Context, input *s3.HeadObjectI
 		ContentLength:           &length,
 		ContentType:             &contentType,
 		WebsiteRedirectLocation: redirectLocation,
+		ServerSideEncryption:    b.objectSSE[*input.Key],
 	}, nil
 }
 
@@ -140,6 +152,7 @@ func (b *websiteTestBackend) GetObject(_ context.Context, input *s3.GetObjectInp
 		ContentLength:           &length,
 		ContentType:             &contentType,
 		WebsiteRedirectLocation: redirectLocation,
+		ServerSideEncryption:    b.objectSSE[*input.Key],
 	}, nil
 }
 
@@ -594,6 +607,52 @@ func TestWebsiteHandlerHeadUsesHeadObjectAndReturnsHeadersOnly(t *testing.T) {
 	}
 	if !containsCall(be.calls, "HeadObject") {
 		t.Fatalf("HeadObject was not called for HEAD request: %v", be.calls)
+	}
+}
+
+// A website request is anonymous, and an anonymous request can't use a KMS
+// key of the backend. An object that the backend's store encrypted takes
+// none.
+func TestWebsiteHandlerKMSObject(t *testing.T) {
+	be := newWebsiteTestBackend(t, s3response.WebsiteConfiguration{
+		IndexDocument: &s3response.IndexDocument{Suffix: "index.html"},
+	}, map[string]string{
+		"index.html": "home",
+		"sse-s3":     "plaintext",
+		"kms":        "plaintext",
+		"dsse":       "plaintext",
+	}, true)
+	be.objectSSE = map[string]types.ServerSideEncryption{
+		"sse-s3": types.ServerSideEncryptionAes256,
+		"kms":    types.ServerSideEncryptionAwsKms,
+		"dsse":   types.ServerSideEncryptionAwsKmsDsse,
+	}
+
+	for _, encrypts := range []bool{true, false} {
+		be.encrypts = encrypts
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for key, usesKMS := range map[string]bool{"sse-s3": false, "kms": true, "dsse": true} {
+				status := http.StatusOK
+				if encrypts && usesKMS {
+					status = http.StatusBadRequest
+				}
+				name := fmt.Sprintf("%v %v, backend encrypts: %v", method, key, encrypts)
+
+				resp := websiteRequestWithMethod(t, be, method, "/"+key)
+				body := readBody(t, resp)
+				resp.Body.Close()
+
+				if resp.StatusCode != status {
+					t.Errorf("%v: status = %d, want %d", name, resp.StatusCode, status)
+				}
+				if status != http.StatusOK && strings.Contains(body, "plaintext") {
+					t.Errorf("%v: the object was sent: %q", name, body)
+				}
+				if status != http.StatusOK && method == http.MethodGet && !strings.Contains(body, "InvalidRequest") {
+					t.Errorf("%v: body = %q, want an InvalidRequest error", name, body)
+				}
+			}
+		}
 	}
 }
 

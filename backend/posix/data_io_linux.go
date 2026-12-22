@@ -70,6 +70,45 @@ func isODirectFile(f *os.File) bool {
 	return err == nil && flags&unix.O_DIRECT != 0
 }
 
+// blockReader returns a ReaderAt for whole blocks of f, which may be open
+// with O_DIRECT.
+func blockReader(f *os.File) io.ReaderAt {
+	if isODirectFile(f) {
+		return odirectBlockReader{f: f}
+	}
+	return f
+}
+
+// odirectBlockReader reads whole blocks of a file that is open with O_DIRECT
+// into an aligned buffer.
+type odirectBlockReader struct {
+	f *os.File
+}
+
+func (r odirectBlockReader) ReadAt(p []byte, off int64) (int, error) {
+	buf := alignedBuffer(len(p))
+	var n int
+	var err error
+	// a short read ends the file, and what follows it is not aligned
+	for n < len(buf) && n%odirectAlign == 0 && err == nil {
+		var nn int
+		nn, err = pread(r.f, buf[n:], off+int64(n))
+		n += nn
+	}
+	if isODirectRuntimeFallbackErr(err) {
+		bf, err := reopenBuffered(r.f)
+		if err != nil {
+			return 0, fmt.Errorf("reopen object in buffered mode after O_DIRECT read failure: %w", err)
+		}
+		defer bf.Close()
+		return bf.ReadAt(p, off)
+	}
+	if n < len(buf) && err == nil {
+		err = io.EOF
+	}
+	return copy(p, buf[:n]), err
+}
+
 var odirectReadBufPool sync.Pool
 
 // odirectReader serves [off, end) of f using block-aligned preads into an
@@ -195,7 +234,7 @@ func (r *odirectReader) fillLocked() error {
 }
 
 func (r *odirectReader) switchToBufferedLocked() error {
-	bf, err := os.Open(filepath.Join(procfddir, strconv.Itoa(int(r.f.Fd()))))
+	bf, err := reopenBuffered(r.f)
 	if err != nil {
 		return err
 	}
@@ -206,6 +245,11 @@ func (r *odirectReader) switchToBufferedLocked() error {
 	r.f = bf
 	r.direct = false
 	return nil
+}
+
+// reopenBuffered opens the file of f again without O_DIRECT.
+func reopenBuffered(f *os.File) (*os.File, error) {
+	return os.Open(filepath.Join(procfddir, strconv.Itoa(int(f.Fd()))))
 }
 
 // pread issues a single pread; os.File.ReadAt would loop into an unaligned

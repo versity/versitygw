@@ -70,13 +70,30 @@ func (id ID) String() string {
 	return hex.EncodeToString(id[:])
 }
 
+// MarshalText returns the id as String does.
+func (id ID) MarshalText() ([]byte, error) {
+	return []byte(id.String()), nil
+}
+
+// UnmarshalText parses what MarshalText returns.
+func (id *ID) UnmarshalText(text []byte) error {
+	b, err := hex.DecodeString(string(text))
+	if err != nil || len(b) != IDSize {
+		return fmt.Errorf("invalid key id %q", text)
+	}
+	*id = ID(b)
+	return nil
+}
+
 // Key is one key of a key file.
 type Key struct {
 	id   ID
 	aead *xaes
 }
 
-func newKey(label string, material []byte) (*Key, error) {
+// NewKey returns the key of material, KeySize bytes that don't come from a key
+// file. label says what the key is for: see Parse.
+func NewKey(label string, material []byte) (*Key, error) {
 	aead, err := newXAES(material)
 	if err != nil {
 		return nil, err
@@ -234,7 +251,7 @@ func Parse(label string, data []byte) (*Set, error) {
 		}
 		seen[[KeySize]byte(material)] = lineNo
 
-		key, err := newKey(label, material)
+		key, err := NewKey(label, material)
 		if err != nil {
 			return nil, fmt.Errorf("%s keys: line %d: %w", label, lineNo, err)
 		}

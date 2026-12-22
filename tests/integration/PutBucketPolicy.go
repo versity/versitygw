@@ -769,6 +769,10 @@ func PutBucketPolicy_condition_invalid_key(s *S3Conf) error {
 			`{"IpAddress":{"aws:NotARealIpKey":"10.0.0.0/8"}}`,
 			// a plausible-looking but non-existent aws: global key
 			`{"StringEquals":{"aws:NotARealGlobalKey":"foo"}}`,
+			// S3 has a key for three of the encryption headers only
+			`{"StringEquals":{"s3:x-amz-server-side-encryption-context":"foo"}}`,
+			`{"Bool":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}`,
+			`{"StringEquals":{"s3:x-amz-server-side-encryption-customer-key-MD5":"foo"}}`,
 		} {
 			doc := fmt.Sprintf(`{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject",
 				"Resource":"arn:aws:s3:::%s/*","Condition":%s}]}`, bucket, condition)
@@ -821,6 +825,17 @@ func PutBucketPolicy_condition_action_mismatch(s *S3Conf) error {
 			// require that the object not already exist.
 			{`"s3:DeleteObject"`, `{"Null":{"s3:if-none-match":"false"}}`},
 			{`["s3:PutObject","s3:DeleteObject"]`, `{"Null":{"s3:if-none-match":"false"}}`},
+			// the encryption keys apply to s3:PutObject only: a read
+			// decrypts with what the object has...
+			{`"s3:GetObject"`, `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`},
+			{`"s3:GetObject"`, `{"Null":{"s3:x-amz-server-side-encryption-customer-algorithm":"true"}}`},
+			// ... the other actions of a multipart upload choose no
+			// encryption...
+			{`"s3:AbortMultipartUpload"`, `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`},
+			{`["s3:PutObject","s3:PutObjectTagging"]`, `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`},
+			// ... and the bucket configuration has no key for its
+			// default
+			{`"s3:PutEncryptionConfiguration"`, `{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"my-key"}}`},
 		} {
 			doc := fmt.Sprintf(`{"Statement":[{"Effect":"Allow","Principal":"*","Action":%s,
 				"Resource":"arn:aws:s3:::%s/*","Condition":%s}]}`, tc.action, bucket, tc.condition)
@@ -861,6 +876,45 @@ func PutBucketPolicy_condition_conditional_write_keys(s *S3Conf) error {
 			{`"s3:PutObject"`, `{"Null":{"s3:if-match":"true","s3:if-none-match":"false"}}`},
 		} {
 			doc := fmt.Sprintf(`{"Statement":[{"Effect":"Allow","Principal":"*","Action":%s,
+				"Resource":"arn:aws:s3:::%s/*","Condition":%s}]}`, tc.action, bucket, tc.condition)
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
+				Bucket: &bucket,
+				Policy: &doc,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("action %s with condition %s: %w", tc.action, tc.condition, err)
+			}
+		}
+		return nil
+	})
+}
+
+func PutBucketPolicy_condition_encryption_keys(s *S3Conf) error {
+	testName := "PutBucketPolicy_condition_encryption_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		for _, tc := range []struct {
+			action    string
+			condition string
+		}{
+			{`"s3:PutObject"`, `{"StringNotEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`},
+			{`"s3:PutObject"`, `{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"my-key"}}`},
+			{`"s3:PutObject"`, `{"Null":{"s3:x-amz-server-side-encryption-customer-algorithm":"false"}}`},
+			// a wildcard action is exempt from the applicability check
+			{`"s3:*"`, `{"Null":{"s3:x-amz-server-side-encryption":"true"}}`},
+			{`"s3:Put*"`, `{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"my-key"}}`},
+			// key names are case-insensitive
+			{`"s3:PutObject"`, `{"StringEquals":{"S3:X-Amz-Server-Side-Encryption":"AES256"}}`},
+			{`"s3:PutObject"`, `{"Null":{"s3:X-AMZ-SERVER-SIDE-ENCRYPTION-CUSTOMER-ALGORITHM":"true"}}`},
+			// values are only interpreted when evaluated
+			{`"s3:PutObject"`, `{"StringEquals":{"s3:x-amz-server-side-encryption":"not-an-algorithm"}}`},
+			// all the keys in one statement
+			{`"s3:PutObject"`, `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms","s3:x-amz-server-side-encryption-aws-kms-key-id":"my-key"},
+				"Null":{"s3:x-amz-server-side-encryption-customer-algorithm":"true"}}`},
+		} {
+			doc := fmt.Sprintf(`{"Statement":[{"Effect":"Deny","Principal":"*","Action":%s,
 				"Resource":"arn:aws:s3:::%s/*","Condition":%s}]}`, tc.action, bucket, tc.condition)
 
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)

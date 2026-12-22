@@ -91,6 +91,13 @@ func isConditionalCreateAction(a Action) bool {
 	return a == PutObjectAction
 }
 
+// isUploadAction is the applicable-action set of the encryption keys:
+// s3:PutObject alone, which every request that writes an object is
+// authorized as.
+func isUploadAction(a Action) bool {
+	return a == PutObjectAction
+}
+
 // bucketPolicyConditionKeys is the fixed catalogue of condition keys this
 // gateway's S3 bucket-policy Condition support recognizes, each mapped to
 // the actions it may be used with. Keys are looked up case-insensitively
@@ -100,11 +107,10 @@ func isConditionalCreateAction(a Action) bool {
 //
 // This deliberately does not cover AWS's full S3 condition-key catalogue —
 // tag-based keys (s3:ExistingObjectTag/*, s3:RequestObjectTag/*,
-// s3:RequestObjectTagKeys), object-lock keys, s3:x-amz-server-side-encryption
-// (the gateway never reads that header, so enforcing it would be
-// misleading), and aws:MultiFactorAuthAge (no MFA concept here) are out of
-// scope: a Condition naming one of those is rejected at write time, the
-// same as any other key absent from this catalogue.
+// s3:RequestObjectTagKeys), object-lock keys, and aws:MultiFactorAuthAge (no
+// MFA concept here) are out of scope: a Condition naming one of those is
+// rejected at write time, the same as any other key absent from this
+// catalogue.
 var bucketPolicyConditionKeys = map[string]conditionKeyRule{
 	// Generic keys: AWS accepts these with any action.
 	"aws:sourceip":           {appliesTo: anyAction, ipSemantic: true},
@@ -135,6 +141,11 @@ var bucketPolicyConditionKeys = map[string]conditionKeyRule{
 	// If-None-Match header value.
 	"s3:if-match":      {appliesTo: isConditionalWriteAction},
 	"s3:if-none-match": {appliesTo: isConditionalCreateAction},
+
+	// Keys carrying how an upload asks for its object to be encrypted.
+	encryptionConditionKey:        {appliesTo: isUploadAction},
+	kmsKeyIDConditionKey:          {appliesTo: isUploadAction},
+	customerAlgorithmConditionKey: {appliesTo: isUploadAction},
 }
 
 // lookupConditionKeyRule finds key's rule case-insensitively.

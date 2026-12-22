@@ -943,3 +943,24 @@ func ListObjects_url_encoding(s *S3Conf) error {
 		return checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgEncodingType, "gibberish"))
 	})
 }
+
+// The listed sizes are those of the objects, not of what is stored.
+func ListObjects_sse(s *S3Conf) error {
+	testName := "ListObjects_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		expected, err := putObjectsSSE(s, s3client, bucket)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		defer cancel()
+		out, err := s3client.ListObjects(ctx, &s3.ListObjectsInput{Bucket: &bucket})
+		if err != nil {
+			return err
+		}
+		if !compareObjects(expected, out.Contents) {
+			return fmt.Errorf("expected the objects to be %+v, instead got %+v", expected, out.Contents)
+		}
+		return nil
+	})
+}

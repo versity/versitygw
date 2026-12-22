@@ -201,6 +201,22 @@ func PublicBucket_default_private_bucket(s *S3Conf) error {
 				ExpectedErr: s3err.GetAPIError(s3err.ErrAccessDenied),
 			},
 			{
+				Action: "GetBucketEncryption",
+				Call: func(ctx context.Context) error {
+					_, err := s3client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: &bucket})
+					return err
+				},
+				ExpectedErr: s3err.GetAPIError(s3err.ErrAccessDenied),
+			},
+			{
+				Action: "DeleteBucketEncryption",
+				Call: func(ctx context.Context) error {
+					_, err := s3client.DeleteBucketEncryption(ctx, &s3.DeleteBucketEncryptionInput{Bucket: &bucket})
+					return err
+				},
+				ExpectedErr: s3err.GetAPIError(s3err.ErrAccessDenied),
+			},
+			{
 				Action: "CreateMultipartUpload",
 				Call: func(ctx context.Context) error {
 					_, err := s3client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &bucket, Key: getPtr("object-key")})
@@ -2511,7 +2527,7 @@ func PublicBucket_post_object_policy(s *S3Conf) error {
 		}
 
 		allowedKey := "uploads/my-obj"
-		resp, err := sendAnonymousPostObject(s, bucket, allowedKey, []byte("data"))
+		resp, err := sendAnonymousPostObject(s, bucket, allowedKey, []byte("data"), nil)
 		if err != nil {
 			return err
 		}
@@ -2529,7 +2545,7 @@ func PublicBucket_post_object_policy(s *S3Conf) error {
 			return fmt.Errorf("expected %s to be uploaded: %w", allowedKey, err)
 		}
 
-		resp, err = sendAnonymousPostObject(s, bucket, "private/my-obj", []byte("data"))
+		resp, err = sendAnonymousPostObject(s, bucket, "private/my-obj", []byte("data"), nil)
 		if err != nil {
 			return err
 		}
@@ -2565,7 +2581,7 @@ func PublicBucket_post_object_policy_deny_overrides_public_acl(s *S3Conf) error 
 		}
 
 		allowedKey := "public/my-obj"
-		resp, err := sendAnonymousPostObject(s, bucket, allowedKey, []byte("data"))
+		resp, err := sendAnonymousPostObject(s, bucket, allowedKey, []byte("data"), nil)
 		if err != nil {
 			return err
 		}
@@ -2573,7 +2589,7 @@ func PublicBucket_post_object_policy_deny_overrides_public_acl(s *S3Conf) error 
 			return fmt.Errorf("POST %s: %w", allowedKey, err)
 		}
 
-		resp, err = sendAnonymousPostObject(s, bucket, "private/my-obj", []byte("data"))
+		resp, err = sendAnonymousPostObject(s, bucket, "private/my-obj", []byte("data"), nil)
 		if err != nil {
 			return err
 		}
@@ -2624,7 +2640,7 @@ func PublicBucket_bucket_policy_condition_signature_keys(s *S3Conf) error {
 				return fmt.Errorf("condition %s: anonymous GetObject: %w", tc.condition, err)
 			}
 
-			resp, err := sendAnonymousPostObject(s, bucket, "post-obj", []byte("data"))
+			resp, err := sendAnonymousPostObject(s, bucket, "post-obj", []byte("data"), nil)
 			if err != nil {
 				return err
 			}
@@ -3010,7 +3026,7 @@ func PublicBucket_put_object_default_retention(s *S3Conf) error {
 			return err
 		}
 
-		resp, err := sendAnonymousPostObject(s, bucket, "my-obj", []byte("data"))
+		resp, err := sendAnonymousPostObject(s, bucket, "my-obj", []byte("data"), nil)
 		if err != nil {
 			return err
 		}
@@ -3296,6 +3312,276 @@ func PublicBucket_post_object_lock(s *S3Conf) error {
 
 		return cleanupLockedObjects(s3client, bucket, []objToDelete{{key: key, removeLegalHold: true}})
 	}, withLock())
+}
+
+// PublicBucket_sse_kms covers anonymous requests that would use a KMS key,
+// which S3 lets only a signed request do, whatever the bucket policy grants:
+// reading an object or a part encrypted with one, and writing an object or a
+// part that the request, the bucket or the multipart upload has one for.
+// Requests that read or write no data with the key aren't refused.
+func PublicBucket_sse_kms(s *S3Conf) error {
+	testName := "PublicBucket_sse_kms"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		rootClient := s.GetClient()
+		if err := grantPublicBucketPolicy(rootClient, bucket, policyTypeObject); err != nil {
+			return err
+		}
+		refused := s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, "")
+		kmsBucket := encryptionRule(types.ServerSideEncryptionAwsKms, "", false, types.EncryptionTypeNone)
+
+		// an object encrypted with a key that isn't a KMS key is public
+		put, err := putObjectSSE(rootClient, bucket, "my-obj", 100, sseS3)
+		if err != nil {
+			return err
+		}
+		if err := checkObjectSSE(s3client, bucket, "my-obj", "", put.data, sseS3); err != nil {
+			return err
+		}
+
+		for _, e := range []objectSSE{sseKMS, sseDualLayer} {
+			obj := "my-obj"
+			put, err := putObjectSSE(rootClient, bucket, obj, 100, e)
+			if err != nil {
+				return err
+			}
+
+			for _, input := range []*s3.GetObjectInput{
+				{},
+				{Range: getPtr("bytes=0-9")},
+				{PartNumber: getPtr(int32(1))},
+				{IfMatch: put.res.ETag},
+			} {
+				input.Bucket, input.Key = &bucket, &obj
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := s3client.GetObject(ctx, input)
+				cancel()
+				if err := checkApiErr(err, refused); err != nil {
+					return fmt.Errorf("%v: anonymous GetObject: %w", e, err)
+				}
+			}
+
+			// no data is read for these
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &obj, IfNoneMatch: put.res.ETag})
+			cancel()
+			if err := checkHeadApiErr(err, s3err.GetAPIError(s3err.ErrNotModified)); err != nil {
+				return fmt.Errorf("%v: anonymous GetObject with If-None-Match: %w", e, err)
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			head, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &bucket, Key: &obj})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%v: anonymous HeadObject: %w", e, err)
+			}
+			if err := e.check(head); err != nil {
+				return fmt.Errorf("%v: anonymous HeadObject: %w", e, err)
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: &bucket, Key: &obj})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%v: anonymous GetObjectTagging: %w", e, err)
+			}
+
+			// the request asks for the key
+			_, err = putObjectSSE(s3client, bucket, obj, 100, e)
+			if err := checkApiErr(err, refused); err != nil {
+				return fmt.Errorf("%v: anonymous PutObject: %w", e, err)
+			}
+			resp, err := sendAnonymousPostObject(s, bucket, obj, []byte("data"), e.headers())
+			if err != nil {
+				return err
+			}
+			if err := checkHTTPResponseApiErr(resp, refused); err != nil {
+				return fmt.Errorf("%v: anonymous POST upload: %w", e, err)
+			}
+
+			// the multipart upload has the key
+			uploadId, parts, _, err := uploadPartsWithData(rootClient, bucket, obj, []int64{100}, withSSE(e))
+			if err != nil {
+				return err
+			}
+			err = uploadPartSSE(s3client, bucket, obj, uploadId, 2, objectSSE{})
+			if err := checkApiErr(err, refused); err != nil {
+				return fmt.Errorf("%v: anonymous UploadPart: %w", e, err)
+			}
+			partInput := &s3.GetPartInput{Bucket: &bucket, Key: &obj, UploadId: &uploadId, PartNumber: getPtr(int32(1))}
+			_, _, err = getPart(s3client, partInput)
+			if err := checkApiErr(err, refused); err != nil {
+				return fmt.Errorf("%v: anonymous GetPart: %w", e, err)
+			}
+			// completing it encrypts nothing
+			out, err := completeMp(s3client, bucket, obj, uploadId, parts)
+			if err != nil {
+				return fmt.Errorf("%v: anonymous CompleteMultipartUpload: %w", e, err)
+			}
+			if err := e.check(out); err != nil {
+				return fmt.Errorf("%v: anonymous CompleteMultipartUpload: %w", e, err)
+			}
+		}
+
+		// the bucket has the key, for a request that asks for no encryption
+		if err := putBucketEncryption(rootClient, bucket, kmsBucket); err != nil {
+			return err
+		}
+		_, err = putObjectSSE(s3client, bucket, "my-obj", 100, objectSSE{})
+		if err := checkApiErr(err, refused); err != nil {
+			return fmt.Errorf("anonymous PutObject into a KMS bucket: %w", err)
+		}
+		resp, err := sendAnonymousPostObject(s, bucket, "my-obj", []byte("data"), nil)
+		if err != nil {
+			return err
+		}
+		if err := checkHTTPResponseApiErr(resp, refused); err != nil {
+			return fmt.Errorf("anonymous POST upload into a KMS bucket: %w", err)
+		}
+		others := []objectSSE{sseS3}
+		if s.sseCEnabled() {
+			others = append(others, sseC)
+		}
+		for _, e := range others {
+			if _, err := putObjectSSE(s3client, bucket, "my-obj", 100, e); err != nil {
+				return fmt.Errorf("%v: anonymous PutObject into a KMS bucket: %w", e, err)
+			}
+			resp, err := sendAnonymousPostObject(s, bucket, "my-obj", []byte("data"), e.headers())
+			if err != nil {
+				return err
+			}
+			if err := checkPostObjectSuccess(resp); err != nil {
+				return fmt.Errorf("%v: anonymous POST upload into a KMS bucket: %w", e, err)
+			}
+		}
+		// an invalid customer key is rejected as one, before the bucket's key
+		// is looked at
+		if s.sseCEnabled() {
+			for i, tc := range sseCInvalidCases() {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket:               &bucket,
+					Key:                  getPtr("my-obj"),
+					Body:                 bytes.NewReader([]byte("data")),
+					SSECustomerAlgorithm: tc.algorithm,
+					SSECustomerKey:       tc.key,
+					SSECustomerKeyMD5:    tc.keyMD5,
+				})
+				cancel()
+				if err := checkApiErr(err, tc.err); err != nil {
+					return fmt.Errorf("anonymous PutObject into a KMS bucket with invalid customer key %d: %w", i+1, err)
+				}
+			}
+		}
+		// an upload created before has its own encryption
+		uploadId, _, _, err := uploadPartsWithData(rootClient, bucket, "my-obj", []int64{100}, withSSE(sseS3))
+		if err != nil {
+			return err
+		}
+		if err := uploadPartSSE(s3client, bucket, "my-obj", uploadId, 2, objectSSE{}); err != nil {
+			return fmt.Errorf("anonymous UploadPart into a KMS bucket: %w", err)
+		}
+		return nil
+	}, withAnonymousClient())
+}
+
+// PublicBucket_sse_policy_conditions covers the encryption condition keys of
+// a bucket policy for anonymous uploads: a statement that allows uploads by
+// their encryption allows the anonymous ones too, and no other.
+func PublicBucket_sse_policy_conditions(s *S3Conf) error {
+	testName := "PublicBucket_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		rootClient := s.GetClient()
+		obj := "my-obj"
+		denied := s3err.GetAPIError(s3err.ErrAccessDenied)
+		kmsRefused := s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, "")
+
+		for _, test := range []struct {
+			condition string
+			// expected has the error for each upload, nil if it is allowed
+			expected map[objectSSE]s3err.S3Error
+		}{
+			{fmt.Sprintf(`{"StringEquals":{%q:"AES256"}}`, sseConditionKey),
+				map[objectSSE]s3err.S3Error{sseS3: nil, {}: denied, sseC: denied}},
+			{fmt.Sprintf(`{"Null":{%q:"true"}}`, sseConditionKey),
+				map[objectSSE]s3err.S3Error{sseS3: denied, {}: nil, sseC: nil}},
+			{fmt.Sprintf(`{"StringEquals":{%q:"AES256"}}`, sseCustomerConditionKey),
+				map[objectSSE]s3err.S3Error{sseS3: denied, {}: denied, sseC: nil}},
+			// a KMS key is refused before the policy is evaluated
+			{fmt.Sprintf(`{"StringEquals":{%q:%q}}`, sseKMSKeyIDConditionKey, defaultKMSKey),
+				map[objectSSE]s3err.S3Error{sseS3: denied, {}: denied, sseKMS: kmsRefused, sseDualLayer: kmsRefused}},
+		} {
+			if err := putBucketPolicyDoc(s, bucket, bucketStatement{
+				Effect:    "Allow",
+				Principal: "*",
+				Action:    "s3:PutObject",
+				Resource:  objectsArn(bucket),
+				Condition: json.RawMessage(test.condition),
+			}); err != nil {
+				return fmt.Errorf("policy condition %v: %w", test.condition, err)
+			}
+
+			for e, expected := range test.expected {
+				if e.customerKey != "" && !s.sseCEnabled() {
+					continue
+				}
+				describe := func(action string, err error) error {
+					return fmt.Errorf("policy condition %v, anonymous %v with %+v: %w", test.condition, action, e, err)
+				}
+
+				_, err := putObjectSSE(s3client, bucket, obj, 100, e)
+				if expected != nil {
+					err = checkApiErr(err, expected)
+				}
+				if err != nil {
+					return describe("PutObject", err)
+				}
+
+				resp, err := sendAnonymousPostObject(s, bucket, obj, []byte("data"), e.headers())
+				if err != nil {
+					return err
+				}
+				if expected != nil {
+					err = checkHTTPResponseApiErr(resp, expected)
+				} else {
+					err = checkPostObjectSuccess(resp)
+				}
+				if err != nil {
+					return describe("POST upload", err)
+				}
+
+				// a part has the encryption of its multipart upload
+				uploadId, parts, _, err := uploadPartsWithData(rootClient, bucket, obj, []int64{100}, withSSE(e))
+				if err != nil {
+					return err
+				}
+				err = uploadPartSSE(s3client, bucket, obj, uploadId, 2, e)
+				partExpected := expected
+				if e == (objectSSE{}) {
+					// its multipart upload is encrypted as the bucket
+					// says
+					partExpected = test.expected[sseS3]
+				}
+				if partExpected != nil {
+					err = checkApiErr(err, partExpected)
+				}
+				if err != nil {
+					return describe("UploadPart", err)
+				}
+
+				// only a part is refused for the KMS key of its upload
+				completeExpected := partExpected
+				if e.kmsKeyID != "" {
+					completeExpected = nil
+				}
+				_, err = completeMp(s3client, bucket, obj, uploadId, parts, withSSE(e))
+				if completeExpected != nil {
+					err = checkApiErr(err, completeExpected)
+				}
+				if err != nil {
+					return describe("CompleteMultipartUpload", err)
+				}
+			}
+		}
+		return nil
+	}, withAnonymousClient())
 }
 
 // PublicBucket_get_object_attributes covers an anonymous GetObjectAttributes,
