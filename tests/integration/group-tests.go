@@ -592,6 +592,9 @@ func TestUploadPartCopy(ts *TestState) {
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
 		ts.Run(UploadPartCopy_should_copy_the_checksum)
+		ts.Run(UploadPartCopy_range_checksum_all_algorithms)
+		ts.Run(UploadPartCopy_ranges_crc64nvme_full_object_complete)
+		ts.Run(UploadPartCopy_whole_composite_source_complete)
 		ts.Run(UploadPartCopy_should_not_copy_the_checksum)
 		ts.Run(UploadPartCopy_should_calculate_the_checksum)
 		ts.Run(UploadPartCopy_conditional_reads)
@@ -1266,7 +1269,9 @@ func TestPosix(ts *TestState) {
 		ts.Run(HeadObject_GetObject_race_with_delete)
 		if !ts.conf.sidecarTests {
 			ts.Run(GetObject_etag_race_with_put)
+			ts.Run(PutObject_race_with_delete_same_key)
 		}
+		ts.Run(ListObjectsV2_race_with_overwrite)
 		ts.Run(DeleteObject_race_with_delete)
 		if ts.conf.versioningEnabled {
 			ts.Run(PutObject_race_with_sibling_version_deletes)
@@ -3788,6 +3793,9 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_incorrect_source_bucket_expected_owner":                            UploadPartCopy_incorrect_source_bucket_expected_owner,
 		"UploadPartCopy_non_empty_body":                                                    UploadPartCopy_non_empty_body,
 		"UploadPartCopy_should_copy_the_checksum":                                          UploadPartCopy_should_copy_the_checksum,
+		"UploadPartCopy_range_checksum_all_algorithms":                                     UploadPartCopy_range_checksum_all_algorithms,
+		"UploadPartCopy_ranges_crc64nvme_full_object_complete":                             UploadPartCopy_ranges_crc64nvme_full_object_complete,
+		"UploadPartCopy_whole_composite_source_complete":                                   UploadPartCopy_whole_composite_source_complete,
 		"UploadPartCopy_should_not_copy_the_checksum":                                      UploadPartCopy_should_not_copy_the_checksum,
 		"UploadPartCopy_should_calculate_the_checksum":                                     UploadPartCopy_should_calculate_the_checksum,
 		"UploadPartCopy_data_integrity_etag":                                               UploadPartCopy_data_integrity_etag,
@@ -4190,6 +4198,8 @@ func GetIntTests() IntTests {
 		"ListObjects_race_with_prefix_removal":                                             ListObjects_race_with_prefix_removal,
 		"HeadObject_GetObject_race_with_delete":                                            HeadObject_GetObject_race_with_delete,
 		"GetObject_etag_race_with_put":                                                     GetObject_etag_race_with_put,
+		"ListObjectsV2_race_with_overwrite":                                                ListObjectsV2_race_with_overwrite,
+		"PutObject_race_with_delete_same_key":                                              PutObject_race_with_delete_same_key,
 		"DeleteObject_race_with_delete":                                                    DeleteObject_race_with_delete,
 		"PutObject_reserved_key":                                                           PutObject_reserved_key,
 		"CreateMultipartUpload_reserved_key":                                               CreateMultipartUpload_reserved_key,

@@ -19,6 +19,7 @@ package posix
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -104,8 +105,8 @@ func TestFsyncOverwriteSecondFlushFailure(t *testing.T) {
 		return origSync(f)
 	}
 
-	if err := putTestObject(t, p, bucket, "object", "new"); err == nil {
-		t.Fatal("overwrite succeeded after second fsync failed")
+	if err := putTestObject(t, p, bucket, "object", "new"); !errors.Is(err, errSecond) {
+		t.Fatalf("overwrite error = %v, want %v", err, errSecond)
 	}
 
 	got, err := os.ReadFile(filepath.Join(root, bucket, "object"))
@@ -113,13 +114,17 @@ func TestFsyncOverwriteSecondFlushFailure(t *testing.T) {
 		t.Fatalf("object after failed overwrite = %q, %v; want %q", got, err, "old")
 	}
 
-	entries, err := os.ReadDir(filepath.Join(root, bucket))
-	if err != nil {
-		t.Fatalf("read bucket dir: %v", err)
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".object.sgwtmp.") {
-			t.Fatalf("temporary link %q was left behind", e.Name())
+	// The temporary link is made in the bucket's .sgwtmp or next to the object.
+	err = filepath.WalkDir(filepath.Join(root, bucket), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if strings.Contains(d.Name(), ".sgwtmp.") {
+			t.Errorf("temporary link %q was left behind", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk bucket dir: %v", err)
 	}
 }
