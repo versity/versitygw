@@ -136,6 +136,7 @@ jobs:
           WEBSITE: :8071
           VERSITY_LOG_FILE: /home/tester/test-files/versity.log
           FAST_TEARDOWN: true
+          DIRECT: false
         run: |
           cat > /home/tester/test-files/.env <<EOF
           IAM_TYPE=$IAM_TYPE
@@ -181,6 +182,7 @@ jobs:
           WEBSITE=$WEBSITE
           VERSITY_LOG_FILE=$VERSITY_LOG_FILE
           FAST_TEARDOWN=$FAST_TEARDOWN
+          DIRECT=$DIRECT
           EOF
           sudo chown tester:tester /home/tester/test-files/.env
           sudo chmod 600 /home/tester/test-files/.env

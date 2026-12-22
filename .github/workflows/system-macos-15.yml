@@ -57,6 +57,7 @@ jobs:
           AWS_REGION: us-east-1
           COVERAGE_LOG: /Users/tester/test-files/coverage.log
           TEMPLATE_MATRIX_FILE: ${{ github.workspace }}/tests/templates/matrix.yaml
+          DIRECT: false
         run: |
           cat > /Users/runner/.env <<EOF
           IAM_TYPE=$IAM_TYPE
@@ -97,6 +98,7 @@ jobs:
           TEMPLATE_MATRIX_FILE=$TEMPLATE_MATRIX_FILE
           QUICK_COMPARE_SIZE=1048576
           GENERATE_COMMAND_EXECUTABLE=/Users/tester/test-files/generateCommand
+          DIRECT="$DIRECT"
           EOF
           sudo chown tester:staff /Users/runner/.env
           sudo mv /Users/runner/.env /Users/tester/test-files/.env
