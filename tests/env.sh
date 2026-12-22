@@ -249,6 +249,9 @@ check_universal_vars() {
       DIRECT_POST_COMMAND_DELAY=0
     fi
     export DIRECT_POST_COMMAND_DELAY
+  elif [ "$DIRECT" != "false" ]; then
+    log 1 "'DIRECT' env var must be 'true' or 'false'"
+    return 1
   fi
   if [ -n "$MAX_FILE_DOWNLOAD_CHUNK_SIZE" ]; then
     export MAX_FILE_DOWNLOAD_CHUNK_SIZE
