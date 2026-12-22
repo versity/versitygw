@@ -437,7 +437,9 @@ func ParseObjectAttributes(ctx fiber.Ctx) (map[s3response.ObjectAttributes]struc
 			}
 			oattrs := strings.SplitSeq(string(value), ",")
 			for a := range oattrs {
-				attr := s3response.ObjectAttributes(a)
+				// white space around the list separators isn't part of a name:
+				// some SDKs send the attributes separated by ", "
+				attr := s3response.ObjectAttributes(strings.TrimSpace(a))
 				if !attr.IsValid() {
 					debuglogger.Logf("invalid object attribute: %v\n", attr)
 					err = s3err.GetInvalidArgumentErr(s3err.InvalidArgObjectAttributes, string(value))

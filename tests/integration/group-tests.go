@@ -293,6 +293,7 @@ func TestGetObjectAttributes(ts *TestState) {
 	ts.Run(GetObjectAttributes_invalid_single_attribute)
 	ts.Run(GetObjectAttributes_empty_attrs)
 	ts.Run(GetObjectAttributes_existing_object)
+	ts.Run(GetObjectAttributes_space_separated_attrs)
 	//TODO: remove the condition after implementing checksums in azure
 	if !ts.conf.azureTests {
 		ts.Run(GetObjectAttributes_checksums)
@@ -3543,6 +3544,7 @@ func GetIntTests() IntTests {
 		"GetObjectAttributes_invalid_single_attribute":                                     GetObjectAttributes_invalid_single_attribute,
 		"GetObjectAttributes_empty_attrs":                                                  GetObjectAttributes_empty_attrs,
 		"GetObjectAttributes_existing_object":                                              GetObjectAttributes_existing_object,
+		"GetObjectAttributes_space_separated_attrs":                                        GetObjectAttributes_space_separated_attrs,
 		"GetObjectAttributes_checksums":                                                    GetObjectAttributes_checksums,
 		"GetObjectAttributes_multipart_parts_count":                                        GetObjectAttributes_multipart_parts_count,
 		"GetObjectAttributes_empty_version_id":                                             GetObjectAttributes_empty_version_id,
