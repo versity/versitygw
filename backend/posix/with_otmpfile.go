@@ -452,9 +452,16 @@ const (
 
 // linkatOTmpfile links the O_TMPFILE identified by procdir/fdName into dir/basename.
 // Handles EEXIST by linking to a temporary name and atomically renaming it into place,
-// unless noReplace is set: EEXIST is returned then.
-func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string, noReplace bool) error {
+// unless noReplace is set: EEXIST is returned then. If afterLink is non-nil, it runs
+// once the inode has a directory entry and before any overwriting renameat.
+func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string, noReplace bool, afterLink func() error) error {
 	err := unix.Linkat(procdirFd, fdName, dirFd, basename, unix.AT_SYMLINK_FOLLOW)
+	if err == nil {
+		if afterLink != nil {
+			return afterLink()
+		}
+		return nil
+	}
 	if noReplace || !errors.Is(err, syscall.EEXIST) {
 		return err
 	}
@@ -467,6 +474,12 @@ func linkatOTmpfile(procdirFd, dirFd int, fdName, basename string, noReplace boo
 		}
 		if err != nil {
 			return fmt.Errorf("cannot find free temporary file: %w", err)
+		}
+		if afterLink != nil {
+			if err := afterLink(); err != nil {
+				_ = unix.Unlinkat(dirFd, tmpName, 0)
+				return err
+			}
 		}
 		err = unix.Renameat(dirFd, tmpName, dirFd, basename)
 		if err != nil {
@@ -544,7 +557,7 @@ func (tmp *tmpfile) link() (err error) {
 		}
 
 		err = linkatOTmpfile(int(procdir.Fd()), dirfd,
-			srcFDName, filepath.Base(objPath), tmp.noReplace)
+			srcFDName, filepath.Base(objPath), tmp.noReplace, tmp.syncLinkCount)
 		if err != nil {
 			if d != nil {
 				d.Close()
@@ -559,21 +572,19 @@ func (tmp *tmpfile) link() (err error) {
 		return err
 	}
 
-	err = tmp.syncLinkCount()
-	if err == nil {
-		if err = tmp.f.Close(); err != nil {
-			err = fmt.Errorf("close tmpfile: %w", err)
-		}
-	}
-	if err != nil {
+	if err = tmp.f.Close(); err != nil {
 		if syncd != nil {
 			syncd.Close()
 		}
-		return err
+		return fmt.Errorf("close tmpfile: %w", err)
 	}
 
 	return tmp.syncNamespace(syncd)
 }
+
+// chownFile is swapped out by tests to observe the chown that marks a linked
+// O_TMPFILE dirty before the second fsync.
+var chownFile = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 
 // syncLinkCount flushes a published O_TMPFILE again. It had no links when
 // syncData flushed it, and without a journal the directory flush does not
@@ -584,7 +595,7 @@ func (tmp *tmpfile) syncLinkCount() error {
 	}
 	// On ext4 without a journal, linkat() does not mark the inode dirty and
 	// fsync() skips a clean inode. A chown that changes no owner marks it.
-	if err := tmp.f.Chown(-1, -1); err != nil {
+	if err := chownFile(tmp.f, -1, -1); err != nil {
 		return fmt.Errorf("mark linked object dirty: %w", err)
 	}
 	if err := syncFile(tmp.f); err != nil {

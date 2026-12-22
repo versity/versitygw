@@ -17,17 +17,22 @@
 package posix
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/versity/versitygw/backend/meta"
 )
 
-// TestFsyncObjectAfterLink checks that with Fsync set the object is flushed
-// again once it has a name. An O_TMPFILE has no links when its data is
-// flushed, and without a journal the directory flush does not write the new
-// link count to disk.
+// TestFsyncObjectAfterLink checks that with Fsync set the object is marked
+// dirty with Chown(-1, -1) and flushed again once it has a name. An O_TMPFILE
+// has no links when its data is flushed, and without a journal the directory
+// flush does not write the new link count to disk.
 func TestFsyncObjectAfterLink(t *testing.T) {
 	root := t.TempDir()
 	skipWithoutOTmpfile(t, root)
@@ -38,25 +43,83 @@ func TestFsyncObjectAfterLink(t *testing.T) {
 	bucket := "bucket"
 	createTestBucket(t, p, bucket)
 
-	orig := syncFile
-	t.Cleanup(func() { syncFile = orig })
-	var links []uint64
+	origSync, origChown := syncFile, chownFile
+	t.Cleanup(func() { syncFile, chownFile = origSync, origChown })
+	var events []string
 	syncFile = func(f *os.File) error {
 		fi, err := f.Stat()
 		if err != nil {
 			return err
 		}
-		links = append(links, uint64(fi.Sys().(*syscall.Stat_t).Nlink))
-		return orig(f)
+		events = append(events, fmt.Sprintf("sync:%d", fi.Sys().(*syscall.Stat_t).Nlink))
+		return origSync(f)
+	}
+	chownFile = func(f *os.File, uid, gid int) error {
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		events = append(events, fmt.Sprintf("chown:%d:%d:%d", uid, gid, fi.Sys().(*syscall.Stat_t).Nlink))
+		return origChown(f, uid, gid)
 	}
 
+	want := []string{"sync:0", "chown:-1:-1:1", "sync:1"}
 	for _, name := range []string{"new", "overwrite"} {
-		links = nil
+		events = nil
 		if err := putTestObject(t, p, bucket, "object", "hello"); err != nil {
 			t.Fatalf("%v: put object: %v", name, err)
 		}
-		if len(links) == 0 || links[len(links)-1] != 1 {
-			t.Fatalf("%v: link counts at each file sync = %v, want the last to be 1", name, links)
+		if !slices.Equal(events, want) {
+			t.Fatalf("%v: events = %v, want %v", name, events, want)
+		}
+	}
+}
+
+// TestFsyncOverwriteSecondFlushFailure checks that when the second flush fails
+// during an overwrite, the PUT returns an error, the old object is kept, and
+// no temporary link is left behind.
+func TestFsyncOverwriteSecondFlushFailure(t *testing.T) {
+	root := t.TempDir()
+	skipWithoutOTmpfile(t, root)
+	p, err := New(root, meta.XattrMeta{}, PosixOpts{AbsolutePaths: true, Fsync: true})
+	if err != nil {
+		t.Fatalf("new posix: %v", err)
+	}
+	bucket := "bucket"
+	createTestBucket(t, p, bucket)
+
+	if err := putTestObject(t, p, bucket, "object", "old"); err != nil {
+		t.Fatalf("initial put: %v", err)
+	}
+
+	origSync := syncFile
+	t.Cleanup(func() { syncFile = origSync })
+	errSecond := errors.New("injected second fsync failure")
+	calls := 0
+	syncFile = func(f *os.File) error {
+		calls++
+		if calls == 2 {
+			return errSecond
+		}
+		return origSync(f)
+	}
+
+	if err := putTestObject(t, p, bucket, "object", "new"); err == nil {
+		t.Fatal("overwrite succeeded after second fsync failed")
+	}
+
+	got, err := os.ReadFile(filepath.Join(root, bucket, "object"))
+	if err != nil || string(got) != "old" {
+		t.Fatalf("object after failed overwrite = %q, %v; want %q", got, err, "old")
+	}
+
+	entries, err := os.ReadDir(filepath.Join(root, bucket))
+	if err != nil {
+		t.Fatalf("read bucket dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".object.sgwtmp.") {
+			t.Fatalf("temporary link %q was left behind", e.Name())
 		}
 	}
 }

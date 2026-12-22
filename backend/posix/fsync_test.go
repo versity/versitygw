@@ -28,25 +28,28 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend/meta"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 )
 
-// fileCounter returns a function that counts the file it is given unless it
-// was counted before: a published O_TMPFILE is flushed a second time.
-func fileCounter(n *int) func(*os.File) {
-	var seen []os.FileInfo
-	return func(f *os.File) {
-		fi, err := f.Stat()
-		if err == nil {
-			if slices.ContainsFunc(seen, func(s os.FileInfo) bool { return os.SameFile(s, fi) }) {
-				return
-			}
-			seen = append(seen, fi)
-		}
-		*n++
+// expectedFileSyncs returns how many syncFile calls publishing a staged object
+// makes: 2 when an O_TMPFILE is used (data before link, link count after), and
+// 1 for the rename fallback.
+func expectedFileSyncs(t *testing.T, p *Posix, bucket string) int {
+	t.Helper()
+	dir := p.BucketPath(bucket)
+	tmp, err := p.openTmpFileIn(dir, dir, bucket, ".fsync-probe", 0, auth.Account{}, false, false, odirectNotAllowed)
+	if err != nil {
+		t.Fatalf("probe tmpfile: %v", err)
 	}
+	isOTmp := tmp.isOTmp
+	tmp.cleanup()
+	if isOTmp {
+		return 2
+	}
+	return 1
 }
 
 // recordSyncs replaces the sync hooks for one test and returns what they saw.
@@ -55,8 +58,7 @@ func recordSyncs(t *testing.T) (files *int, dirs *[]string) {
 	origFile, origDir := syncFile, syncDir
 	t.Cleanup(func() { syncFile, syncDir = origFile, origDir })
 	files, dirs = new(int), new([]string)
-	count := fileCounter(files)
-	syncFile = func(f *os.File) error { count(f); return origFile(f) }
+	syncFile = func(f *os.File) error { *files++; return origFile(f) }
 	syncDir = func(dir string, d *os.File) error { *dirs = append(*dirs, dir); return origDir(dir, d) }
 	return files, dirs
 }
@@ -115,8 +117,8 @@ func TestFsyncPutObject(t *testing.T) {
 					}
 					return
 				}
-				if *files != 1 {
-					t.Fatalf("synced %d files, want 1", *files)
+				if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+					t.Fatalf("synced %d files, want %d", *files, wantFiles)
 				}
 				want := []string{
 					filepath.Join(root, bucket, "a", "b"),
@@ -361,9 +363,8 @@ func recordAttrsAtSync(t *testing.T, p *Posix, bucket, object, dirObject string)
 	origFile, origDir := syncFile, syncDir
 	t.Cleanup(func() { syncFile, syncDir = origFile, origDir })
 	files, atFile, atDir = new(int), map[string]bool{}, map[string]bool{}
-	count := fileCounter(files)
 	syncFile = func(f *os.File) error {
-		count(f)
+		*files++
 		for _, k := range metaAttrs {
 			_, err := p.meta.RetrieveAttribute(f, bucket, object, k)
 			atFile[k] = err == nil
@@ -443,8 +444,8 @@ func TestFsyncPutObjectMeta(t *testing.T) {
 					}
 					return
 				}
-				if *files != 1 {
-					t.Fatalf("synced %d files, want 1", *files)
+				if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+					t.Fatalf("synced %d files, want %d", *files, wantFiles)
 				}
 				if !reflect.DeepEqual(atFile, tc.want) {
 					t.Fatalf("attributes at the flush: got %v, want %v", atFile, tc.want)
@@ -505,8 +506,8 @@ func TestFsyncCopyObjectMeta(t *testing.T) {
 		if err != nil {
 			t.Fatalf("copy: %v", err)
 		}
-		if *files != 1 {
-			t.Fatalf("synced %d files, want 1", *files)
+		if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+			t.Fatalf("synced %d files, want %d", *files, wantFiles)
 		}
 		if want := wantAttrs(true, false, false); !reflect.DeepEqual(atFile, want) {
 			t.Fatalf("attributes at the flush: got %v, want %v", atFile, want)
@@ -531,8 +532,8 @@ func TestFsyncCopyObjectMeta(t *testing.T) {
 		if err != nil {
 			t.Fatalf("copy: %v", err)
 		}
-		if *files != 1 {
-			t.Fatalf("synced %d files, want 1", *files)
+		if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+			t.Fatalf("synced %d files, want %d", *files, wantFiles)
 		}
 		if want := wantAttrs(true, false, false); !reflect.DeepEqual(atFile, want) {
 			t.Fatalf("attributes at the flush: got %v, want %v", atFile, want)
