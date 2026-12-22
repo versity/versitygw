@@ -603,8 +603,8 @@ func processDir(
 			strings.HasPrefix(walkstate.marker, fullObjectName)) {
 			return entriesIndex
 		}
-		// every key under a directory rolled up into a common prefix that
-		// is not after the marker was listed on an earlier page
+		// every key under the directory rolls up into a common prefix that
+		// is not after the marker, so none of them is listed
 		if cp, ok := dirCommonPrefix(fullObjectName, walkstate); ok && cp <= walkstate.marker {
 			return entriesIndex
 		}

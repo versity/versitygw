@@ -1228,7 +1228,7 @@ func ListObjectsV2_xml_unsafe_continuation_token(s *S3Conf) error {
 			return fmt.Errorf("expected NextContinuationToken on first page")
 		}
 		if len(page1.Contents) != 2 || getString(page1.Contents[0].Key) != "a" || getString(page1.Contents[1].Key) != "b%01" {
-			return fmt.Errorf("expected first page keys [a, b%%01], got %q", objectKeys(page1.Contents))
+			return fmt.Errorf("expected first page keys [a, b%%01], got %q", objStrings(page1.Contents))
 		}
 
 		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
@@ -1249,17 +1249,9 @@ func ListObjectsV2_xml_unsafe_continuation_token(s *S3Conf) error {
 			return fmt.Errorf("expected ContinuationToken %q, got %q", *page1.NextContinuationToken, getString(page2.ContinuationToken))
 		}
 		if len(page2.Contents) != 2 || getString(page2.Contents[0].Key) != "b-" || getString(page2.Contents[1].Key) != "c" {
-			return fmt.Errorf("expected second page keys [b-, c], got %q", objectKeys(page2.Contents))
+			return fmt.Errorf("expected second page keys [b-, c], got %q", objStrings(page2.Contents))
 		}
 
 		return nil
 	})
-}
-
-func objectKeys(objects []types.Object) []string {
-	keys := make([]string, 0, len(objects))
-	for _, o := range objects {
-		keys = append(keys, getString(o.Key))
-	}
-	return keys
 }
