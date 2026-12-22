@@ -559,15 +559,38 @@ func (tmp *tmpfile) link() (err error) {
 		return err
 	}
 
-	err = tmp.f.Close()
+	err = tmp.syncLinkCount()
+	if err == nil {
+		if err = tmp.f.Close(); err != nil {
+			err = fmt.Errorf("close tmpfile: %w", err)
+		}
+	}
 	if err != nil {
 		if syncd != nil {
 			syncd.Close()
 		}
-		return fmt.Errorf("close tmpfile: %w", err)
+		return err
 	}
 
 	return tmp.syncNamespace(syncd)
+}
+
+// syncLinkCount flushes a published O_TMPFILE again. It had no links when
+// syncData flushed it, and without a journal the directory flush does not
+// write the inode, so a crash would leave a name pointing at a deleted inode.
+func (tmp *tmpfile) syncLinkCount() error {
+	if !tmp.fsync {
+		return nil
+	}
+	// On ext4 without a journal, linkat() does not mark the inode dirty and
+	// fsync() skips a clean inode. A chown that changes no owner marks it.
+	if err := tmp.f.Chown(-1, -1); err != nil {
+		return fmt.Errorf("mark linked object dirty: %w", err)
+	}
+	if err := syncFile(tmp.f); err != nil {
+		return fmt.Errorf("fsync linked object: %w", err)
+	}
+	return nil
 }
 
 func (tmp *tmpfile) fallbackLink() error {

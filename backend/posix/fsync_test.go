@@ -33,13 +33,30 @@ import (
 	"github.com/versity/versitygw/s3response"
 )
 
+// fileCounter returns a function that counts the file it is given unless it
+// was counted before: a published O_TMPFILE is flushed a second time.
+func fileCounter(n *int) func(*os.File) {
+	var seen []os.FileInfo
+	return func(f *os.File) {
+		fi, err := f.Stat()
+		if err == nil {
+			if slices.ContainsFunc(seen, func(s os.FileInfo) bool { return os.SameFile(s, fi) }) {
+				return
+			}
+			seen = append(seen, fi)
+		}
+		*n++
+	}
+}
+
 // recordSyncs replaces the sync hooks for one test and returns what they saw.
 func recordSyncs(t *testing.T) (files *int, dirs *[]string) {
 	t.Helper()
 	origFile, origDir := syncFile, syncDir
 	t.Cleanup(func() { syncFile, syncDir = origFile, origDir })
 	files, dirs = new(int), new([]string)
-	syncFile = func(f *os.File) error { *files++; return origFile(f) }
+	count := fileCounter(files)
+	syncFile = func(f *os.File) error { count(f); return origFile(f) }
 	syncDir = func(dir string, d *os.File) error { *dirs = append(*dirs, dir); return origDir(dir, d) }
 	return files, dirs
 }
@@ -344,8 +361,9 @@ func recordAttrsAtSync(t *testing.T, p *Posix, bucket, object, dirObject string)
 	origFile, origDir := syncFile, syncDir
 	t.Cleanup(func() { syncFile, syncDir = origFile, origDir })
 	files, atFile, atDir = new(int), map[string]bool{}, map[string]bool{}
+	count := fileCounter(files)
 	syncFile = func(f *os.File) error {
-		*files++
+		count(f)
 		for _, k := range metaAttrs {
 			_, err := p.meta.RetrieveAttribute(f, bucket, object, k)
 			atFile[k] = err == nil
