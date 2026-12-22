@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/versity/versitygw/backend"
@@ -214,6 +215,49 @@ func syncDirPath(dir string) error {
 		return &fs.PathError{Op: "open", Path: dir, Err: syscall.ENOTDIR}
 	}
 	return syncDir(dir, d)
+}
+
+// checkDirsForSync opens dir and every directory above it up to stop, which a
+// delete may flush afterwards, so that one the gateway can't read fails the
+// request before anything is changed, as openDirForSync does for a PUT. Other
+// errors are left to the delete itself.
+func (p *Posix) checkDirsForSync(dir, stop string) error {
+	if !p.fsync || runtime.GOOS == "windows" {
+		return nil
+	}
+	stop = filepath.Clean(stop)
+	dir = filepath.Clean(dir)
+	for {
+		d, err := os.Open(dir)
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("open directory for fsync: %w", err)
+		}
+		if err == nil {
+			d.Close()
+		}
+		parent := filepath.Dir(dir)
+		if dir == stop || parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+// checkObjectDirsForSync is checkDirsForSync for the directories of the object
+// at bucket/object: a directory object is flushed itself, too.
+func (p *Posix) checkObjectDirsForSync(bucket, object string) error {
+	dir := p.ObjectPath(bucket, object)
+	if !strings.HasSuffix(object, "/") {
+		dir = filepath.Dir(dir)
+	}
+	return p.checkDirsForSync(dir, p.BucketPath(bucket))
+}
+
+// checkVersionDirsForSync is checkDirsForSync for the directories that hold
+// the versions of the object at bucket/object.
+func (p *Posix) checkVersionDirsForSync(bucket, object string) error {
+	return p.checkDirsForSync(p.genObjVersionPath(bucket, object),
+		filepath.Join(p.versioningDir, bucket))
 }
 
 // syncRemoveParent flushes the directory that held path, or the first

@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1151,6 +1152,121 @@ func TestFsyncSidecarRestore(t *testing.T) {
 			vId, err := p.meta.RetrieveAttribute(nil, bucket, key, versionIdKey)
 			if err != nil || string(vId) != v1 {
 				t.Fatalf("current version: %q, %v, want %q", vId, err, v1)
+			}
+		})
+	}
+}
+
+// TestFsyncDeleteUnreadableDir checks that a delete which couldn't flush a
+// directory afterwards is refused with nothing changed.
+func TestFsyncDeleteUnreadableDir(t *testing.T) {
+	for _, tt := range []struct {
+		name, key      string
+		puts           int
+		versioned      bool
+		byID           int // 1-based put to delete by version id, 0 for none
+		inVersionedDir bool
+	}{
+		{name: "unversioned", key: "a/b/k", puts: 1},
+		{name: "unversioned directory object", key: "a/b/", puts: 1},
+		{name: "directory object delete marker", key: "a/b/", puts: 1, versioned: true},
+		{name: "only version", key: "a/b/k", puts: 1, versioned: true, byID: 1},
+		{name: "current version", key: "a/b/k", puts: 2, versioned: true, byID: 2},
+		{name: "current version, versions unreadable", key: "a/b/k", puts: 2, versioned: true, byID: 2, inVersionedDir: true},
+		{name: "noncurrent version", key: "a/b/k", puts: 2, versioned: true, byID: 1, inVersionedDir: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, _, vdir, bucket := newFsyncVersioned(t, meta.XattrMeta{}, PosixOpts{Fsync: true})
+			if !tt.versioned {
+				bucket = "plain"
+				createTestBucket(t, p, bucket)
+			}
+			var ids []string
+			for i := range tt.puts {
+				if tt.versioned {
+					ids = append(ids, putWithMeta(t, p, bucket, tt.key, "", strconv.Itoa(i)))
+				} else if err := putTestObject(t, p, bucket, tt.key, ""); err != nil {
+					t.Fatalf("put: %v", err)
+				}
+			}
+			versionID := ""
+			if tt.byID > 0 {
+				versionID = ids[tt.byID-1]
+			}
+
+			// the files the delete would remove or change
+			paths := []string{p.ObjectPath(bucket, tt.key)}
+			for _, id := range ids {
+				paths = append(paths, filepath.Join(p.genObjVersionPath(bucket, tt.key), id))
+			}
+			var present []string
+			for _, path := range paths {
+				if _, err := os.Stat(path); err == nil {
+					present = append(present, path)
+				}
+			}
+
+			unreadable := filepath.Join(p.BucketPath(bucket), "a")
+			if tt.inVersionedDir {
+				unreadable = filepath.Join(vdir, bucket)
+			}
+			if err := os.Chmod(unreadable, 0300); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(unreadable, 0755)
+			if d, err := os.Open(unreadable); err == nil {
+				d.Close()
+				t.Skip("user can read directories without read permission")
+			}
+
+			_, err := deleteTestObject(p, bucket, tt.key, versionID)
+			if !errors.Is(err, s3err.GetAPIError(s3err.ErrAccessDenied)) {
+				t.Fatalf("delete = %v, want AccessDenied", err)
+			}
+			for _, path := range present {
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("removed by the refused delete: %v", err)
+				}
+			}
+			if tt.versioned {
+				marker, err := p.isObjDeleteMarker(bucket, tt.key)
+				if err != nil || marker {
+					t.Fatalf("delete marker = %v, %v after the refused delete", marker, err)
+				}
+			}
+		})
+	}
+}
+
+// TestFsyncDeleteOnlyDirObjectVersion checks the flushes of a delete of the
+// only version of a directory object.
+func TestFsyncDeleteOnlyDirObjectVersion(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("child=%v", child), func(t *testing.T) {
+			p, _, _, bucket := newFsyncVersioned(t, meta.XattrMeta{}, PosixOpts{Fsync: true})
+			key := "a/b/"
+			id := putWithMeta(t, p, bucket, key, "", "1")
+			want := p.BucketPath(bucket)
+			if child {
+				putWithMeta(t, p, bucket, key+"k", "v", "1")
+				want = p.ObjectPath(bucket, key)
+			}
+
+			origDir := syncDir
+			t.Cleanup(func() { syncDir = origDir })
+			synced := false
+			syncDir = func(dir string, d *os.File) error {
+				if dir == filepath.Clean(want) {
+					_, err := p.meta.RetrieveAttribute(nil, bucket, key, etagkey)
+					synced = err != nil
+				}
+				return origDir(dir, d)
+			}
+			if _, err := deleteTestObject(p, bucket, key, id); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if !synced {
+				t.Fatalf("%q was not flushed after the delete", want)
 			}
 		})
 	}

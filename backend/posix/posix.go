@@ -6765,6 +6765,11 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				acct = auth.Account{}
 			}
 
+			err = p.checkObjectDirsForSync(bucket, object)
+			if err != nil {
+				return nil, err
+			}
+
 			// Get object versionId
 			vId, err := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
 			if err != nil && !errors.Is(err, meta.ErrNoSuchKey) && !errors.Is(err, fs.ErrNotExist) {
@@ -6870,6 +6875,11 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 
 				isDelMarker, _ := p.isObjDeleteMarker(versionPath, *input.VersionId)
 
+				err = p.checkVersionDirsForSync(bucket, object)
+				if err != nil {
+					return nil, err
+				}
+
 				gone, err := removeVersionFile(filepath.Join(versionPath, *input.VersionId))
 				if isErrNameTooLong(err) {
 					return nil, s3err.GetKeyTooLongErr(int64(len(*input.Key)), 1024)
@@ -6945,6 +6955,11 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 		// directory. treat this as a non-existent object.
 		// AWS returns success if the object does not exist
 		return &s3.DeleteObjectOutput{}, nil
+	}
+
+	err = p.checkObjectDirsForSync(bucket, object)
+	if err != nil {
+		return nil, err
 	}
 
 	err = os.Remove(objpath)
@@ -7348,6 +7363,17 @@ func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, ver
 	if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
 		return nil, errObjectGone
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	// the version restored after the delete is flushed in the object's
+	// directories and removed from the versioning ones
+	err = p.checkObjectDirsForSync(bucket, object)
+	if err != nil {
+		return nil, err
+	}
+	err = p.checkVersionDirsForSync(bucket, object)
 	if err != nil {
 		return nil, err
 	}
