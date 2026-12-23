@@ -16,6 +16,7 @@
 
 source ./tests/env.sh
 source ./tests/drivers/delete_bucket/delete_bucket_rest.sh
+source ./tests/drivers/time.sh
 
 setup_env() {
   TEST_ID=$(date +"%Y%m%d-%H%M%S")
@@ -25,6 +26,11 @@ setup_env() {
   export TEST_ID
 
   source_config_file
+
+  if [[ -n "$TIME_LOG" ]]; then
+    START_TIME=$(date +%s)
+    export START_TIME
+  fi
 
   if ! setup_test_logging; then
     echo "error setting up test logging" >&2
@@ -37,10 +43,6 @@ setup_env() {
 
   if [ -n "$BATS_TEST_NAME" ]; then
     log 4 "Running test $BATS_TEST_NAME"
-  fi
-  if [[ $LOG_LEVEL -ge 5 ]] || [[ -n "$TIME_LOG" ]]; then
-    START_TIME=$(date +%s)
-    export START_TIME
   fi
 
   if ! check_env_vars; then
@@ -131,47 +133,42 @@ teardown_common() {
     if ! stop_versity_process "$VERSITYGW_PID_1"; then
       log 3 "unable to properly stop versitygw process"
       teardown_status=1
+    else
+      unset VERSITYGW_PID_1
     fi
   fi
   if [ "$proc_status_two" == "running" ]; then
     if ! stop_versity_process "$VERSITYGW_PID_2"; then
       log 3 "unable to properly stop second versity process"
       teardown_status=1
+    else
+      unset VERSITYGW_PID_2
     fi
   fi
   # for docker failures
   if [ "${BATS_TEST_STATUS:-0}" -ne 0 ] && [ -n "$TEST_LOG_FILE" ]; then
     log 2 "test log file location: '${TEST_LOG_FILE}.${TEST_ID}'"
   fi
-  if ! teardown_logs; then
-    log 3 "log file teardown error"
-    teardown_status=1
-  fi
   if ! remove_test_file_folder_if_desired; then
     log 3 "test file folder cleanup error"
+    teardown_status=1
+  fi
+  if ! teardown_logs; then
+    log 3 "log file teardown error"
     teardown_status=1
   fi
   return $teardown_status
 }
 
 static_user_v1_cleanup() {
-  if [ -n "$USERNAME_ONE" ]; then
-    if user_exists "$USERNAME_ONE" && ! delete_user "$USERNAME_ONE"; then
-      log 2 "error deleting user '$USERNAME_ONE'"
-    else
-      one_deleted="true"
-    fi
+  local -a usernames
+  if [ -n "${USERNAME_ONE:-}" ]; then
+    usernames+=("$USERNAME_ONE")
   fi
-  if [ -n "$USERNAME_TWO" ]; then
-    if user_exists "$USERNAME_TWO" && ! delete_user "$USERNAME_TWO"; then
-      log 2 "error deleting user '$USERNAME_TWO'"
-    else
-      two_deleted="true"
-    fi
+  if [ -n "${USERNAME_TWO:-}" ]; then
+    usernames+=("$USERNAME_TWO")
   fi
-  if [ -n "$USERNAME_ONE" ] && [ "$one_deleted" == "false" ]; then
-    return 1
-  elif [ -n "$USERNAME_TWO" ] && [ "$two_deleted" == "false" ]; then
+  if ! delete_users_if_they_exist "${usernames[@]}"; then
     return 1
   fi
   return 0
