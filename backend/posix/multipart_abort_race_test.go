@@ -1492,3 +1492,85 @@ func TestAbortMultipartUploadCrashRecovery(t *testing.T) {
 		})
 	}
 }
+
+type srcSwapStorer struct {
+	meta.MetadataStorer
+	object string
+	swap   func()
+	once   sync.Once
+}
+
+func (s *srcSwapStorer) WithRootDir(rootdir string) meta.MetadataStorer {
+	if rds, ok := s.MetadataStorer.(meta.RootDirSetter); ok {
+		s.MetadataStorer = rds.WithRootDir(rootdir)
+	}
+	return s
+}
+
+func (s *srcSwapStorer) RetrieveAttribute(f *os.File, bucket, object, attribute string) ([]byte, error) {
+	if object == s.object && attribute == deleteMarkerKey {
+		s.once.Do(s.swap)
+	}
+	return s.MetadataStorer.RetrieveAttribute(f, bucket, object, attribute)
+}
+
+// The source is replaced by a smaller object between the size lookup and the
+// open. The part must be a complete version of the source or the copy fails.
+func TestUploadPartCopySourceOverwrittenDuringCopy(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	bucket := "mpubucket"
+	srcKey := "src"
+	big := bytes.Repeat([]byte("B"), 160*1024)
+	small := bytes.Repeat([]byte("s"), 64*1024)
+
+	storer := &srcSwapStorer{MetadataStorer: meta.XattrMeta{}, object: srcKey}
+	p, err := New(rootDir, storer, PosixOpts{
+		NewDirPerm:          0755,
+		AbsolutePaths:       true,
+		CopyObjectThreshold: 5 * 1024 * 1024,
+	})
+	require.NoError(t, err)
+	t.Cleanup(p.Shutdown)
+	createTestBucket(t, p, bucket)
+
+	srcPath := filepath.Join(rootDir, bucket, srcKey)
+	require.NoError(t, os.WriteFile(srcPath, big, 0644))
+	storer.swap = func() {
+		require.NoError(t, os.WriteFile(srcPath, small, 0644))
+	}
+
+	key := "dst"
+	initRes, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	require.NoError(t, err)
+	uploadID := initRes.UploadId
+
+	partNum := int32(1)
+	_, err = p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+		Bucket:          &bucket,
+		Key:             &key,
+		UploadId:        &uploadID,
+		PartNumber:      &partNum,
+		CopySource:      aws.String(bucket + "/" + srcKey),
+		CopySourceRange: aws.String(""),
+	})
+	if err != nil {
+		return
+	}
+
+	res, err := p.ListParts(ctx, &s3.ListPartsInput{
+		Bucket:   &bucket,
+		Key:      &key,
+		UploadId: &uploadID,
+		MaxParts: aws.Int32(1000),
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Parts, 1)
+	size := res.Parts[0].Size
+	assert.True(t, size == int64(len(big)) || size == int64(len(small)),
+		"part size %d is neither source version", size)
+	assert.Equal(t, int64(len(small)), size)
+}

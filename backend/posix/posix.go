@@ -5507,14 +5507,6 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		srcSize = 0
 	}
 
-	startOffset, length, err := backend.ParseCopySourceRange(srcSize, *upi.CopySourceRange)
-	if err != nil {
-		return s3response.CopyPartResult{}, err
-	}
-	if length > p.copyObjectThreshold {
-		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
-	}
-
 	srcf, err := os.Open(objPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -5524,12 +5516,25 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 	defer srcf.Close()
 
-	// evaluate preconditions, with the etag of the file that is copied
-	if p.detectStaleEtag && !fi.IsDir() {
-		if sfi, err := srcf.Stat(); err == nil {
-			fi = sfi
+	// use the size and etag of the opened file, which may differ from the
+	// earlier stat if the source was replaced in between
+	if !fi.IsDir() {
+		sfi, err := srcf.Stat()
+		if err != nil {
+			return s3response.CopyPartResult{}, fmt.Errorf("stat opened object: %w", err)
 		}
+		fi = sfi
+		srcSize = sfi.Size()
 	}
+
+	startOffset, length, err := backend.ParseCopySourceRange(srcSize, *upi.CopySourceRange)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	if length > p.copyObjectThreshold {
+		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
+	}
+
 	srcEtag, _, _ := p.objectEtag(srcf, srcBucket, srcObject, fi)
 
 	err = backend.EvaluateCopySourcePreconditions(srcEtag, fi.ModTime(), backend.PreConditions{
@@ -5601,7 +5606,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		tr = crc64nvmeRdr
 	}
 
-	_, err = io.Copy(f, tr)
+	n, err := io.Copy(f, tr)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
 			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrQuotaExceeded)
@@ -5610,6 +5615,9 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)
 		}
 		return s3response.CopyPartResult{}, fmt.Errorf("copy part data: %w", err)
+	}
+	if n != length {
+		return s3response.CopyPartResult{}, fmt.Errorf("copy part data: short copy, %d of %d bytes", n, length)
 	}
 
 	if _, err := os.Stat(p.ObjectPath(*upi.Bucket, mpPath)); isParentDirGone(err) {
