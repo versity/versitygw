@@ -92,6 +92,11 @@ func (l *MultipartUploadLister) Run() (*ListMultipartUploadsPage, error) {
 		}
 	}
 
+	// if max-uploads is 0, it should return empty non-truncated result
+	if l.MaxUploads == 0 {
+		return out, nil
+	}
+
 	// Common prefix uniqueness tracking.
 	seenCP := make(map[string]struct{})
 
