@@ -342,7 +342,11 @@ source ./tests/setup_unit.sh
       if [ "${!#}" == "failing-suite" ]; then return 7; fi
     }
     export -f docker
+<<<<<<< HEAD
     bash ./tests/run_parallel.sh --config-folder "$1/config" --log-folder "$1/suite logs" --max-parallel-jobs 1 --html-report "$2" fake-image "pass&<\"suite\">,failing-suite"
+=======
+    bash ./tests/run_parallel.sh --config-folder "$1/config" --log-folder "$1/suite logs" --max-parallel-jobs 1 --html-report "$2" fake-image "pass&<suite>,failing-suite"
+>>>>>>> 18e1d896 (test: add HTML status report, easier log locating, for local parallel runs)
   ' bash "$BATS_TEST_TMPDIR" "$report"
 
   assert_failure 1
