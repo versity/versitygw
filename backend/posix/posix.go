@@ -6876,17 +6876,26 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 					if err != nil {
 						return nil, err
 					}
-					if isCurrent {
-						if attempt == maxVersionRestoreRetries {
-							return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+					if !isCurrent {
+						// The versionId is well formed (validated above), but
+						// no such version exists: AWS returns success and
+						// deletes nothing. The request may retry a delete that
+						// was interrupted after it removed the version, whose
+						// restore of the previous version is completed.
+						err = p.resumeVersionRestore(ctx, bucket, object, *input.VersionId)
+						if err == nil {
+							return &s3.DeleteObjectOutput{
+								VersionId: input.VersionId,
+							}, nil
 						}
-						continue
+						if !errors.Is(err, errDeletedVersionRestored) && !errors.Is(err, errObjectGone) {
+							return nil, err
+						}
 					}
-					// the versionId is well formed (validated above), but no
-					// such version exists: AWS returns success and deletes nothing.
-					return &s3.DeleteObjectOutput{
-						VersionId: input.VersionId,
-					}, nil
+					if attempt == maxVersionRestoreRetries {
+						return nil, s3err.GetAPIError(s3err.ErrSlowDown)
+					}
+					continue
 				}
 				if err != nil {
 					return nil, fmt.Errorf("delete object: %w", err)
@@ -7267,7 +7276,9 @@ func (p *Posix) latestObjVersion(versionPath string, ents []fs.DirEntry) (fs.Fil
 
 // maxVersionRestoreRetries bounds how many times a request that deletes the
 // current version of an object, or archives it, starts over after another
-// request removed the version it was copying
+// request removed the version it was copying. A restore only counts the times
+// that found no fewer versions than before: the object has no current version
+// until it's done, and every version removed leaves one less to try.
 const maxVersionRestoreRetries = 10
 
 var (
@@ -7366,7 +7377,7 @@ func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, ver
 	}
 
 	if strings.HasSuffix(object, "/") {
-		err = p.deleteDirObjectLatestVersion(ctx, bucket, object, versionId)
+		err = p.deleteDirObjectLatestVersion(ctx, bucket, object, versionId, false)
 	} else {
 		// a versioning directory that can't be read fails the delete
 		// before the object is removed: the versions are read again to be
@@ -7411,10 +7422,14 @@ func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, ver
 func (p *Posix) restoreNewestObjVersion(ctx context.Context, bucket, object, deletedVersionId string) error {
 	objpath := p.ObjectPath(bucket, object)
 	versionPath := p.genObjVersionPath(bucket, object)
+	left := math.MaxInt
 	for attempt := 0; ; attempt++ {
 		ents, err := readVersionDir(versionPath)
 		if err != nil {
 			return fmt.Errorf("read version dir: %w", err)
+		}
+		if len(ents) < left {
+			left, attempt = len(ents), 0
 		}
 		if len(ents) == 0 {
 			// the attributes of an object published meanwhile are kept
@@ -7467,6 +7482,80 @@ func (p *Posix) restoreNewestObjVersion(ctx context.Context, bucket, object, del
 			return s3err.GetAPIError(s3err.ErrSlowDown)
 		}
 	}
+}
+
+// resumeVersionRestore completes the restore of an interrupted delete of the
+// current version of the object at bucket/object. The delete removes the
+// version before it restores the newest one left in its place, so when the
+// restore fails, as on a full filesystem, or the gateway stops before it's
+// done, the versions are left without a current one: they aren't listed, and
+// keep the bucket from being deleted. A retry of the delete finds versionId
+// gone, and calls this. The errors of a delete of the current version that
+// start it over, errDeletedVersionRestored and errObjectGone, are returned.
+func (p *Posix) resumeVersionRestore(ctx context.Context, bucket, object, versionId string) error {
+	interrupted, err := p.isVersionRestoreInterrupted(bucket, object)
+	if err != nil || !interrupted {
+		return err
+	}
+
+	unlock, err := p.lockObjectPublish(ctx, bucket, object)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	// the restore was in progress, not interrupted, when the request that
+	// held the lock made a version current
+	interrupted, err = p.isVersionRestoreInterrupted(bucket, object)
+	if err != nil || !interrupted {
+		return err
+	}
+
+	// the restored version is flushed in the object's directories: the
+	// versioning ones were checked before the delete found versionId gone
+	err = p.checkObjectDirsForSync(bucket, object)
+	if err != nil {
+		return err
+	}
+
+	if !strings.HasSuffix(object, "/") {
+		return p.restoreNewestObjVersion(ctx, bucket, object, versionId)
+	}
+	err = p.makeObjectDir(ctx, p.ObjectPath(bucket, object))
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("make dir object: %w", err)
+	}
+	return p.deleteDirObjectLatestVersion(ctx, bucket, object, versionId, true)
+}
+
+// isVersionRestoreInterrupted reports whether the object at bucket/object has
+// versions but no current one. It doesn't when another object is in the way
+// of its versions: one at a parent of its path, or the object of the key with
+// or without the trailing slash, which shares its path.
+func (p *Posix) isVersionRestoreInterrupted(bucket, object string) (bool, error) {
+	fi, err := os.Stat(p.ObjectPath(bucket, object))
+	if err == nil {
+		if !fi.IsDir() || !strings.HasSuffix(object, "/") {
+			return false, nil
+		}
+		var isObj bool
+		isObj, err = p.isDirObject(bucket, object)
+		if isObj {
+			return false, nil
+		}
+	}
+	if isErrNotDir(err) {
+		return false, nil
+	}
+	if err != nil && !IsEntryGone(err) {
+		return false, fmt.Errorf("stat object: %w", err)
+	}
+
+	ents, err := readVersionDir(p.genObjVersionPath(bucket, object))
+	if err != nil {
+		return false, fmt.Errorf("read version dir: %w", err)
+	}
+	return len(ents) != 0, nil
 }
 
 // removeDeletedVersionCopy removes the copy of versionId, the current version
@@ -7718,7 +7807,14 @@ func (p *Posix) metaOnFiles() bool {
 // passed over for the next newest one, and the delete ends with
 // errObjectGone when another request makes a version current meanwhile, or
 // removes the directory.
-func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, versionId string) (err error) {
+//
+// made reports that the directory carries no version: it was removed and made
+// again, or cleared, by this request, or by an interrupted delete of versionId
+// that this request completes. It's also set when the directory carries a
+// version that another request deleted while this one restored it. This
+// request then has the directory to itself as long as no put makes it
+// current.
+func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, versionId string, made bool) (err error) {
 	objpath := p.ObjectPath(bucket, key)
 	versionPath := p.genObjVersionPath(bucket, key)
 
@@ -7731,15 +7827,14 @@ func (p *Posix) deleteDirObjectLatestVersion(ctx context.Context, bucket, key, v
 		}
 	}()
 
-	// made reports that the directory was removed and made again, or
-	// cleared, by this request, or carries a version that another request
-	// deleted while this one restored it: this request then has it to
-	// itself as long as no put makes it current
-	made := false
+	left := math.MaxInt
 	for attempt := 0; ; attempt++ {
 		ents, err := readVersionDir(versionPath)
 		if err != nil {
 			return fmt.Errorf("read version dir: %w", err)
+		}
+		if len(ents) < left {
+			left, attempt = len(ents), 0
 		}
 		if len(ents) == 0 {
 			err := os.Remove(objpath)

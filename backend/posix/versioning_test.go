@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1022,6 +1023,197 @@ func TestDeleteLatestVersionRestoreRace(t *testing.T) {
 				data, err := os.ReadFile(objPath)
 				require.NoError(t, err)
 				assert.Equal(t, "one", string(data))
+			}
+		})
+	}
+}
+
+// TestDeleteLatestVersionManyVersionsRemoved covers deleting the latest
+// version of an object while other requests delete the version picked to be
+// restored, for more versions than the restore starts over for otherwise. The
+// object has no current version until one is restored, so the restore goes on
+// to the version that is left.
+func TestDeleteLatestVersionManyVersionsRemoved(t *testing.T) {
+	for _, key := range []string{"obj", "dir/"} {
+		t.Run(key, func(t *testing.T) {
+			p, hook := newHookGateway(t)
+			first := putVersion(t, p, key, "first")
+			var latest string
+			for range maxVersionRestoreRetries + 5 {
+				latest = putVersion(t, p, key, "later")
+			}
+
+			versionPath := p.genObjVersionPath("bucket", key)
+			removed := 0
+			*hook = func(bucket, object, _ string) {
+				if bucket == versionPath && object != first &&
+					os.Remove(filepath.Join(versionPath, object)) == nil {
+					removed++
+				}
+			}
+			_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket:    aws.String("bucket"),
+				Key:       aws.String(key),
+				VersionId: aws.String(latest),
+			})
+			require.NoError(t, err)
+			*hook = nil
+			require.Equal(t, maxVersionRestoreRetries+4, removed)
+
+			assert.Equal(t, []string{first}, listVersionIds(t, p, key))
+			if !strings.HasSuffix(key, "/") {
+				data, err := os.ReadFile(p.ObjectPath("bucket", key))
+				require.NoError(t, err)
+				assert.Equal(t, "first", string(data))
+			}
+		})
+	}
+}
+
+// TestDeleteRetryResumesRestore covers retrying a delete of the latest version
+// of an object that was interrupted after it removed the version and before it
+// restored the previous one, which leaves the versions out of listings. The
+// retry restores the previous version, with its data and attributes.
+func TestDeleteRetryResumesRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+		// the first delete fails to restore the version, instead of
+		// stopping before it
+		fail bool
+		// an object under the directory object keeps its directory
+		child bool
+	}{
+		{name: "restore failed", key: "a/obj", fail: true},
+		{name: "object removed", key: "a/obj"},
+		{name: "directory removed", key: "a/dir/"},
+		{name: "directory cleared", key: "a/dir/", child: true},
+	} {
+		for _, sidecar := range []bool{false, true} {
+			t.Run(tc.name+", sidecar "+strconv.FormatBool(sidecar), func(t *testing.T) {
+				p, _, _ := newGatewayPair(t, ObjectLockModeLocal, sidecar)
+				ctx := context.Background()
+				deleteVersion := func(versionId string) error {
+					_, err := p.DeleteObject(ctx, &s3.DeleteObjectInput{
+						Bucket:    aws.String("bucket"),
+						Key:       aws.String(tc.key),
+						VersionId: aws.String(versionId),
+					})
+					return err
+				}
+
+				v1 := putVersion(t, p, tc.key, "one")
+				v2 := putVersion(t, p, tc.key, "two")
+				require.NoError(t, p.PutObjectTagging(ctx, "bucket", tc.key, "", map[string]string{"version": "two"}))
+				v3 := putVersion(t, p, tc.key, "three")
+				if tc.child {
+					putVersion(t, p, tc.key+"child", "data")
+				}
+
+				objPath := p.ObjectPath("bucket", tc.key)
+				if tc.fail {
+					// a file at the path of the directory for temporary
+					// files keeps the restore from making its file
+					tmpDir := p.ObjectPath("bucket", MetaTmpDir)
+					require.NoError(t, os.RemoveAll(tmpDir))
+					require.NoError(t, os.WriteFile(tmpDir, nil, 0o644))
+					require.Error(t, deleteVersion(v3))
+					require.NoError(t, os.Remove(tmpDir))
+				} else {
+					if tc.child {
+						require.NoError(t, p.clearDirObjectAttrs("bucket", tc.key))
+						require.NoError(t, p.meta.DeleteAttribute("bucket", tc.key, etagkey))
+					} else {
+						require.NoError(t, os.Remove(objPath))
+						require.NoError(t, p.meta.DeleteAttributes("bucket", tc.key))
+					}
+				}
+				require.Empty(t, listVersionIds(t, p, tc.key), "the versions without a current one")
+
+				require.NoError(t, deleteVersion(v3))
+				assert.Equal(t, []string{v2, v1}, listVersionIds(t, p, tc.key))
+				tags, err := p.GetObjectTagging(ctx, "bucket", tc.key, "")
+				require.NoError(t, err)
+				assert.Equal(t, map[string]string{"version": "two"}, tags)
+				if !strings.HasSuffix(tc.key, "/") {
+					data, err := os.ReadFile(objPath)
+					require.NoError(t, err)
+					assert.Equal(t, "two", string(data))
+				}
+
+				// nothing is left behind once the versions are deleted
+				require.NoError(t, deleteVersion(v2))
+				require.NoError(t, deleteVersion(v1))
+				if tc.child {
+					return
+				}
+				require.NoError(t, p.DeleteBucket(ctx, "bucket"))
+			})
+		}
+	}
+}
+
+// TestDeleteRetryWhileRestoring covers retrying a delete of the latest version
+// of an object on another gateway, with no lock shared with this one, while the
+// first delete is still restoring the previous version. The retry restores
+// the version first, and the first delete leaves it as it is.
+func TestDeleteRetryWhileRestoring(t *testing.T) {
+	p, other, hook := newGatewayPair(t, ObjectLockModeLocal, false)
+	v1 := putVersion(t, p, "obj", "one")
+	v2 := putVersion(t, p, "obj", "two")
+	v3 := putVersion(t, p, "obj", "three")
+
+	deleteLatest := func(p *Posix) {
+		_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket:    aws.String("bucket"),
+			Key:       aws.String("obj"),
+			VersionId: aws.String(v3),
+		})
+		require.NoError(t, err)
+	}
+	hookOnce(hook, p.genObjVersionPath("bucket", "obj"), v2, etagkey, func() {
+		deleteLatest(other)
+	})
+	deleteLatest(p)
+	require.Nil(t, *hook, "the hook didn't run")
+
+	assert.Equal(t, []string{v2, v1}, listVersionIds(t, p, "obj"))
+	data, err := os.ReadFile(p.ObjectPath("bucket", "obj"))
+	require.NoError(t, err)
+	assert.Equal(t, "two", string(data))
+}
+
+// TestDeleteRetryKeepsObjectInTheWay covers retrying an interrupted delete of
+// the latest version of an object after another object was put in the way of
+// the version to restore: at the same path, as the key with or without the
+// trailing slash is, or at a parent of it. The delete succeeds, and the other
+// object is left as it is.
+func TestDeleteRetryKeepsObjectInTheWay(t *testing.T) {
+	for _, tc := range []struct{ key, other string }{
+		{"a", "a/"},
+		{"a/", "a"},
+		{"a/b", "a"},
+		{"a/b/", "a"},
+	} {
+		t.Run(tc.key+", "+tc.other, func(t *testing.T) {
+			p, _ := newHookGateway(t)
+			putVersion(t, p, tc.key, "one")
+			latest := putVersion(t, p, tc.key, "two")
+			require.NoError(t, os.RemoveAll(p.ObjectPath("bucket", "a")))
+			other := putVersion(t, p, tc.other, "other")
+
+			_, err := p.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket:    aws.String("bucket"),
+				Key:       aws.String(tc.key),
+				VersionId: aws.String(latest),
+			})
+			require.NoError(t, err)
+
+			assert.Equal(t, []string{other}, listVersionIds(t, p, tc.other))
+			if !strings.HasSuffix(tc.other, "/") {
+				data, err := os.ReadFile(p.ObjectPath("bucket", tc.other))
+				require.NoError(t, err)
+				assert.Equal(t, "other", string(data))
 			}
 		})
 	}

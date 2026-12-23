@@ -69,7 +69,8 @@ import (
 // In a versioned bucket the lock also serializes the requests that change
 // which version of a key is current: puts, multipart completions, deletes that
 // add a delete marker, and deletes of the current version, which restore the
-// previous version at the key. Deletes of noncurrent versions take no lock.
+// previous version at the key, as does the retry of one that was interrupted
+// before it did. Deletes of noncurrent versions take no lock.
 // With one gateway, or flock or fcntl locks that exclude across gateways, these
 // requests don't interleave on a key. Without such a lock (local or none with
 // more than one gateway sharing the filesystem), they still succeed, without
