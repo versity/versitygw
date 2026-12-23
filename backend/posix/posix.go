@@ -1210,6 +1210,16 @@ func (p *Posix) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, a
 		}
 	}
 
+	if p.fsync {
+		// Flush the bucket directory and its entry in the gateway root so
+		// the bucket survives power loss before it is acknowledged.
+		for _, dir := range []string{p.BucketPath(bucket), p.rootdir} {
+			if err = syncDirPath(dir); err != nil {
+				return fmt.Errorf("fsync bucket directory: %w", err)
+			}
+		}
+	}
+
 	return nil
 }
 
