@@ -481,6 +481,11 @@ func TestCopyObject(ts *TestState) {
 		// azure doesn't support these metadata characters
 		ts.Run(CopyObject_with_metadata)
 	}
+	// posix can't store keys holding dot segments, see
+	// CopyObject_dot_segment_copy_source
+	if ts.conf.azureTests {
+		ts.Run(CopyObject_dot_segment_object_names)
+	}
 	ts.Run(CopyObject_with_special_characters)
 	ts.Run(CopyObject_success)
 	ts.Run(CopyObject_sse_c_invalid_copy_source_headers)
@@ -3683,6 +3688,7 @@ func GetIntTests() IntTests {
 		"CopyObject_copy_source_starting_with_slash":                                       CopyObject_copy_source_starting_with_slash,
 		"CopyObject_invalid_copy_source":                                                   CopyObject_invalid_copy_source,
 		"CopyObject_copy_source_encoded_version_id_separator":                              CopyObject_copy_source_encoded_version_id_separator,
+		"CopyObject_dot_segment_object_names":                                              CopyObject_dot_segment_object_names,
 		"CopyObject_non_existing_dir_object":                                               CopyObject_non_existing_dir_object,
 		"CopyObject_should_copy_meta_props":                                                CopyObject_should_copy_meta_props,
 		"CopyObject_should_not_copy_website_redirect_without_user_metadata":                CopyObject_should_not_copy_website_redirect_without_user_metadata,

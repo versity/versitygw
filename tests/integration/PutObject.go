@@ -1759,6 +1759,11 @@ func PutObject_dot_segment_object_names(s *S3Conf) error {
 			"a/../b",
 			"x/y/../..",
 		}
+		if !s.hostStyle {
+			// without the bucket in the path these climb above its root,
+			// which S3 rejects
+			objs = append(objs, "..", "../", "../x", "a/../../b", "../"+bucket+"/x")
+		}
 		sort.Strings(objs)
 
 		for _, obj := range objs {

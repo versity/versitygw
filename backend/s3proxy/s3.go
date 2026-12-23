@@ -75,7 +75,7 @@ func NewWithClient(ctx context.Context, client *s3.Client, metaBucket string) (*
 	s := &S3Proxy{
 		metaBucket: metaBucket,
 	}
-	s.client = s3.New(client.Options(), func(o *s3.Options) {
+	s.client = s3.New(client.Options(), pathStyleForClimbingKeys, func(o *s3.Options) {
 		o.HTTPClient = novaluesclient.Wrap(o.HTTPClient)
 	})
 	return s, s.validate(ctx)

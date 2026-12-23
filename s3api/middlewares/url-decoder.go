@@ -16,7 +16,6 @@ package middlewares
 
 import (
 	"net/url"
-	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/debuglogger"
@@ -31,6 +30,11 @@ import (
 // other than http and https, like S3 rejects them. The "." and ".."
 // segments stay in the path otherwise: S3 takes them as part of the
 // object key.
+//
+// The path is checked as it came, so the bucket counts as a segment of a
+// path-style one: "/bucket/../key" names the key "../key", while the
+// virtual-hosted-style "/../key" is rejected. S3 tells the two apart the
+// same way.
 func DecodeURL(ctx fiber.Ctx) error {
 	if !httpctx.HasHTTPScheme(ctx) {
 		debuglogger.Logf("the request url is not an http(s) one: %q", ctx.Request().Header.RequestURI())
@@ -41,31 +45,10 @@ func DecodeURL(ctx fiber.Ctx) error {
 		debuglogger.Logf("failed to unescape the request path: %v", err)
 		return s3err.GetAPIError(s3err.ErrInvalidURI)
 	}
-	if climbsAboveRoot(unescp) {
+	if httpctx.ClimbsAboveRoot(unescp) {
 		debuglogger.Logf("the request path climbs above the root: %q", unescp)
 		return s3err.GetAPIError(s3err.ErrInvalidURI)
 	}
 	ctx.Path(unescp)
 	return nil
-}
-
-// climbsAboveRoot reports whether resolving the ".." segments of path
-// climbs above its root. S3 separates the segments at "\" as well as at
-// "/" here, and doesn't count the empty ones, so "/bucket/..\..\key" and
-// "/bucket//../../key" climb above it.
-func climbsAboveRoot(path string) bool {
-	depth := 0
-	for seg := range strings.FieldsFuncSeq(path, func(r rune) bool { return r == '/' || r == '\\' }) {
-		switch seg {
-		case ".":
-		case "..":
-			depth--
-			if depth < 0 {
-				return true
-			}
-		default:
-			depth++
-		}
-	}
-	return false
 }

@@ -25,8 +25,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyendpoints "github.com/aws/smithy-go/endpoints"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/internal/novaluesclient"
 )
 
@@ -37,7 +39,7 @@ func (s *S3Proxy) getClientWithCtx(ctx context.Context) (*s3.Client, error) {
 	}
 
 	if s.endpoint != "" {
-		return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		return s3.NewFromConfig(cfg, pathStyleForClimbingKeys, func(o *s3.Options) {
 			o.BaseEndpoint = &s.endpoint
 			o.UsePathStyle = s.usePathStyle
 			// The http body stream is not seekable, so most operations cannot
@@ -47,7 +49,7 @@ func (s *S3Proxy) getClientWithCtx(ctx context.Context) (*s3.Client, error) {
 		}), nil
 	}
 
-	return s3.NewFromConfig(cfg), nil
+	return s3.NewFromConfig(cfg, pathStyleForClimbingKeys), nil
 }
 
 func (s *S3Proxy) getConfig(ctx context.Context, access, secret string) (aws.Config, error) {
@@ -106,6 +108,49 @@ func (s *S3Proxy) getConfig(ctx context.Context, access, secret string) (aws.Con
 	}
 
 	return config.LoadDefaultConfig(ctx, opts...)
+}
+
+// climbingKeyCtxKey is the context key marking an upstream request whose object
+// key climbs above the root of a virtual-hosted-style path.
+type climbingKeyCtxKey struct{}
+
+// pathStyleForClimbingKeys makes the client address path style, whatever style
+// it is configured with, the object keys whose ".." segments climb above the
+// root, like "../key". S3 takes such a key as it is in a path-style path, where
+// it follows the bucket, but rejects the virtual-hosted-style path, which is
+// the key alone.
+//
+// The key is read from the request path, which holds no bucket before the
+// endpoint is resolved: the SDK sets the Key endpoint parameter for some of the
+// object operations only.
+func pathStyleForClimbingKeys(o *s3.Options) {
+	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("MarkClimbingKey",
+			func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (
+				middleware.FinalizeOutput, middleware.Metadata, error,
+			) {
+				req, ok := in.Request.(*smithyhttp.Request)
+				if ok && httpctx.ClimbsAboveRoot(req.URL.Path) {
+					ctx = middleware.WithStackValue(ctx, climbingKeyCtxKey{}, true)
+				}
+				return next.HandleFinalize(ctx, in)
+			},
+		), middleware.Before)
+	})
+	o.EndpointResolverV2 = climbingKeyResolver{o.EndpointResolverV2}
+}
+
+// climbingKeyResolver resolves a path-style endpoint for the requests marked by
+// pathStyleForClimbingKeys.
+type climbingKeyResolver struct {
+	s3.EndpointResolverV2
+}
+
+func (r climbingKeyResolver) ResolveEndpoint(ctx context.Context, params s3.EndpointParameters) (smithyendpoints.Endpoint, error) {
+	if climbs, _ := middleware.GetStackValue(ctx, climbingKeyCtxKey{}).(bool); climbs {
+		params.ForcePathStyle = aws.Bool(true)
+	}
+	return r.EndpointResolverV2.ResolveEndpoint(ctx, params)
 }
 
 // gcsIgnoredHeadersKey is the context key for headers temporarily removed
