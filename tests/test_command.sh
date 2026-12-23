@@ -72,13 +72,17 @@ source ./tests/setup_unit.sh
 }
 
 # tags: unit
-@test "run parallel - appends status to file and stdout" {
-  local runner_log="$BATS_TEST_TMPDIR/runner log.txt" contents
+@test "run parallel - appends status to runner log file and stdout if --log-folder and --log-file are set" {
+  local runner_log="$BATS_TEST_TMPDIR/runner_log.txt" contents
+  # add line to simulated existing log to ensure log data isn't overwritten
   printf '%s\n' "existing entry" > "$runner_log"
 
   run bash -c '
     docker() {
-      if [ "$1" == "image" ]; then return 0; fi
+      # return success response to the "docker image inspect" command by run_parallel.sh to see if image exists
+      if [ "$1" == "image" ]; then
+        return 0
+      fi
       printf "%s\n" "suite output"
       return 7
     }
@@ -108,7 +112,7 @@ source ./tests/setup_unit.sh
   local order folder contents
 
   for order in before after; do
-    folder="$BATS_TEST_TMPDIR/$order/new logs"
+    folder="$BATS_TEST_TMPDIR/$order/new_logs"
     run bash -c '
       docker() { return 0; }
       export -f docker
@@ -185,65 +189,74 @@ source ./tests/setup_unit.sh
 }
 
 # tags: unit
-@test "run parallel - mounts the default or custom host config folder" {
-  local mode expected root trace="$BATS_TEST_TMPDIR/docker-mounts"
+@test "run parallel - properly mounts the custom host config folder, or default when none is entered" {
+  local mode expected root docker_args="$BATS_TEST_TMPDIR/docker_args"
   root="$(cd "$BATS_TEST_TMPDIR" && pwd -P)"
   ln -sfn "$PWD/tests" "$root/tests"
 
   for mode in default custom; do
     expected="$root/runtime/config"
-    if [ "$mode" == "custom" ]; then expected="$root/custom config"; fi
+    if [ "$mode" == "custom" ]; then
+      expected="$root/custom_config"
+    fi
     mkdir -p "$expected"
     expected="$(cd "$expected" && pwd -P)"
     run bash -c '
-      trace="$1"
+      docker_args="$1"
       docker() {
-        if [ "$1" == "image" ]; then return 0; fi
-        printf "%s\n" "$@" > "$trace"
+        if [ "$1" == "image" ]; then
+          return 0
+        fi
+        printf "%s\n" "$@" > "$docker_args"
       }
       export -f docker
-      export trace
+      # ensure that docker() function can see docker_args parameter and write to it
+      export docker_args
       options=()
-      if [ "$3" == "custom" ]; then options=(--config-folder "$4"); fi
+      if [ "$3" == "custom" ]; then
+        options=(--config-folder "$4")
+      fi
       cd "$2"
       bash ./tests/run_parallel.sh "${options[@]}" --log-folder "$2" fake-image suite
-    ' bash "$trace" "$BATS_TEST_TMPDIR" "$mode" "$expected"
+    ' bash "$docker_args" "$BATS_TEST_TMPDIR" "$mode" "$expected"
 
     assert_success
-    run command grep -Fx -- "$expected:/home/tester/config" "$trace"
+    run command grep -Fx -- "$expected:/home/tester/config" "$docker_args"
     assert_success
   done
 }
 
 # tags: unit
 @test "run parallel - normalizes host mounts and HOST_LOG_FOLDER" {
-  local root trace="$BATS_TEST_TMPDIR/docker-paths"
+  local root docker_args="$BATS_TEST_TMPDIR/docker-paths"
   root="$(cd "$BATS_TEST_TMPDIR" && pwd -P)"
   ln -sfn "$PWD/tests" "$root/tests"
   mkdir -p "$root/actual config"
   ln -sfn "$root/actual config" "$root/config link"
 
   run bash -c '
-    trace="$1/docker-paths"
+    docker_args="$1/docker-paths"
     docker() {
-      if [ "$1" == "image" ]; then return 0; fi
-      printf "%s\n" "$@" > "$trace"
+      if [ "$1" == "image" ]; then
+        return 0
+      fi
+      printf "%s\n" "$@" > "$docker_args"
     }
     export -f docker
-    export trace
+    export docker_args
     cd "$1"
-    bash ./tests/run_parallel.sh --config-folder "./config link" \
-      --log-folder "./new logs" --log-file runner.log fake-image suite
+    bash ./tests/run_parallel.sh --config-folder "./config_link" \
+      --log-folder "./new_logs" --log-file runner.log fake-image suite
   ' bash "$root"
 
   assert_success
-  run command grep -Fx -- "$root/actual config:/home/tester/config" "$trace"
+  run command grep -Fx -- "$root/actual_config:/home/tester/config" "$docker_args"
   assert_success
-  run command grep -Fx -- "$root/new logs:/home/tester/log" "$trace"
+  run command grep -Fx -- "$root/new_logs:/home/tester/log" "$docker_args"
   assert_success
-  run command grep -Fx -- "HOST_LOG_FOLDER=$root/new logs" "$trace"
+  run command grep -Fx -- "HOST_LOG_FOLDER=$root/new_logs" "$docker_args"
   assert_success
-  assert [ -s "$root/new logs/runner.log" ]
+  assert [ -s "$root/new_logs/runner.log" ]
 }
 
 # tags: unit
@@ -258,7 +271,9 @@ source ./tests/setup_unit.sh
       inspect_status="$2"
       docker() {
         printf "%s\n" "$1" >> "$trace"
-        if [ "$1" == "image" ]; then return "$inspect_status"; fi
+        if [ "$1" == "image" ]; then
+          return "$inspect_status"
+        fi
         return 0
       }
       export -f docker
@@ -336,13 +351,25 @@ source ./tests/setup_unit.sh
 
   run bash -c '
     docker() {
-      if [ "$1" == "image" ]; then return 0; fi
-      for arg in "$@"; do if [ "$arg" == "-t" ]; then return 99; fi; done
+      if [ "$1" == "image" ]; then
+        return 0
+      fi
+      for arg in "$@"; do
+        if [ "$arg" == "-t" ]; then
+          return 99
+        fi
+      done
       printf "%s\n" "suite output"
-      if [ "${!#}" == "failing-suite" ]; then return 7; fi
+      if [ "${!#}" == "failing-suite" ]; then
+        return 7
+      fi
     }
     export -f docker
+<<<<<<< HEAD
     bash ./tests/run_parallel.sh --config-folder "$1/config" --log-folder "$1/suite logs" --max-parallel-jobs 1 --html-report "$2" fake-image "pass&<\"suite\">,failing-suite"
+=======
+    bash ./tests/run_parallel.sh --config-folder "$1/config" --log-folder "$1/suite logs" --max-parallel-jobs 1 --html-report "$2" fake-image "pass&<suite>,failing-suite"
+>>>>>>> 18e1d896 (test: add HTML status report, easier log locating, for local parallel runs)
   ' bash "$BATS_TEST_TMPDIR" "$report"
 
   assert_failure 1
@@ -391,7 +418,9 @@ source ./tests/setup_unit.sh
       mode="$1"
       marker="$2"
       function ./tests/run.sh {
-        if [ "$mode" == "failed" ]; then return 7; fi
+        if [ "$mode" == "failed" ]; then
+          return 7
+        fi
         printf "   \n"
       }
       docker() { touch "$marker"; }
