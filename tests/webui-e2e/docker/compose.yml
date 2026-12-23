@@ -13,7 +13,7 @@ name: vgw-webui-e2e
 
 services:
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
     # The fixed hostname makes the issuer the same for the browser and the
     # gateway, whichever address they reach Keycloak at.
     command: start-dev --import-realm --hostname http://127.0.0.1:26180
@@ -38,7 +38,7 @@ services:
       retries: 90
 
   authentik-db:
-    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
+    image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     environment:
       POSTGRES_DB: authentik
       POSTGRES_USER: authentik
@@ -52,7 +52,7 @@ services:
       retries: 30
 
   authentik-server:
-    image: ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398
+    image: ghcr.io/goauthentik/server:2026.11.1@sha256:14657b22a2a406c7f33bf4884c6bef5ae69ac328fd9e8df183adccd9b28f1c9d
     command: server
     environment: &authentik-env
       AUTHENTIK_POSTGRESQL__HOST: authentik-db
@@ -90,7 +90,7 @@ services:
       retries: 100
 
   authentik-worker:
-    image: ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398
+    image: ghcr.io/goauthentik/server:2026.11.1@sha256:14657b22a2a406c7f33bf4884c6bef5ae69ac328fd9e8df183adccd9b28f1c9d
     command: worker
     environment: *authentik-env
     volumes:
