@@ -464,7 +464,7 @@ print_correct_docker_host_log_path_on_failure() {
 }
 
 append_to_main_log_and_print_log_location_on_failure() {
-  local error
+  local error display_log_path display_log_path
 
   if ! error=$(cat "${TEST_LOG_FILE}.${TEST_ID}" 2>&1 >> "$TEST_LOG_FILE"); then
     echo "error appending temp log to main log '$TEST_LOG_FILE': $error" >&2
