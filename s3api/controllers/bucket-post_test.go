@@ -142,6 +142,18 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 	emptyETagCode, emptyETagMessage := "InvalidArgument", "The value provided for the ETag field cannot be empty for this API."
 	versionedETagCode, versionedETagMessage := "NotImplemented", "A form field you provided implies functionality that is not implemented"
 
+	emptyVersionId := ""
+	emptyVersionIdBody, err := xml.Marshal(s3response.DeleteObjects{
+		Objects: []types.ObjectIdentifier{
+			{Key: utils.GetStringPtr("empty-ver"), VersionId: &emptyVersionId},
+			{Key: utils.GetStringPtr("invalid-ver"), VersionId: utils.GetStringPtr("invalid-id")},
+			{Key: utils.GetStringPtr("ok")},
+		},
+	})
+	assert.NoError(t, err)
+	emptyVersionIdCode, emptyVersionIdMessage := "InvalidArgument", "Version id cannot be the empty string"
+	invalidVersionIdCode, invalidVersionIdMessage := "InvalidArgument", "Invalid version id specified"
+
 	legalHoldOn, legalHoldOff := true, false
 	lockedObjectCode := "AccessDenied"
 	lockedObjectMessage := "Access Denied because object protected by object lock."
@@ -551,6 +563,58 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 					assert.Len(t, deleteObjectsInput.Delete.Objects, 1)
 					assert.Equal(t, "ok", *deleteObjectsInput.Delete.Objects[0].Key)
 					assert.Equal(t, "etag", *deleteObjectsInput.Delete.Objects[0].ETag)
+					return s3response.DeleteResult{
+						Deleted: []types.DeletedObject{{Key: utils.GetStringPtr("ok")}},
+					}, nil
+				}
+			},
+		},
+		{
+			name: "empty and invalid versionId return per-object errors without failing batch",
+			input: testInput{
+				locals: defaultLocals,
+				body:   emptyVersionIdBody,
+			},
+			output: testOutput{
+				response: &Response{
+					Data: s3response.DeleteResult{
+						Deleted: []types.DeletedObject{
+							{Key: utils.GetStringPtr("ok")},
+						},
+						Error: []types.Error{
+							{Key: utils.GetStringPtr("empty-ver"), VersionId: &emptyVersionId, Code: &emptyVersionIdCode, Message: &emptyVersionIdMessage},
+							{Key: utils.GetStringPtr("invalid-ver"), VersionId: utils.GetStringPtr("invalid-id"), Code: &invalidVersionIdCode, Message: &invalidVersionIdMessage},
+						},
+					},
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+						EventName:   s3event.EventObjectRemovedDeleteObjects,
+						ObjectCount: 3,
+					},
+				},
+			},
+			configureMock: func(be *BackendMock) {
+				be.GetObjectLockConfigurationFunc = func(contextMoqParam context.Context, bucket string) ([]byte, error) {
+					return lockConfig, nil
+				}
+				be.GetBucketVersioningFunc = func(contextMoqParam context.Context, bucket string) (s3response.GetBucketVersioningOutput, error) {
+					return s3response.GetBucketVersioningOutput{}, nil
+				}
+				be.GetObjectRetentionFunc = func(contextMoqParam context.Context, bucket, object, versionId string) ([]byte, error) {
+					if versionId == "invalid-id" {
+						return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId)
+					}
+					return []byte("{}"), nil
+				}
+				be.GetObjectLegalHoldFunc = func(contextMoqParam context.Context, bucket, object, versionId string) (*bool, error) {
+					if object == "empty-ver" {
+						return &legalHoldOn, nil
+					}
+					return &legalHoldOff, nil
+				}
+				be.DeleteObjectsFunc = func(contextMoqParam context.Context, deleteObjectsInput *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
+					assert.Len(t, deleteObjectsInput.Delete.Objects, 1)
+					assert.Equal(t, "ok", *deleteObjectsInput.Delete.Objects[0].Key)
 					return s3response.DeleteResult{
 						Deleted: []types.DeletedObject{{Key: utils.GetStringPtr("ok")}},
 					}, nil
