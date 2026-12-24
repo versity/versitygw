@@ -28,10 +28,29 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend/meta"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 )
+
+// expectedFileSyncs returns how many syncFile calls publishing a staged object
+// makes: 2 when an O_TMPFILE is used (data before link, link count after), and
+// 1 for the rename fallback.
+func expectedFileSyncs(t *testing.T, p *Posix, bucket string) int {
+	t.Helper()
+	dir := p.BucketPath(bucket)
+	tmp, err := p.openTmpFileIn(dir, dir, bucket, ".fsync-probe", 0, auth.Account{}, false, false, odirectNotAllowed)
+	if err != nil {
+		t.Fatalf("probe tmpfile: %v", err)
+	}
+	isOTmp := tmp.isOTmp
+	tmp.cleanup()
+	if isOTmp {
+		return 2
+	}
+	return 1
+}
 
 // recordSyncs replaces the sync hooks for one test and returns what they saw.
 func recordSyncs(t *testing.T) (files *int, dirs *[]string) {
@@ -98,8 +117,8 @@ func TestFsyncPutObject(t *testing.T) {
 					}
 					return
 				}
-				if *files != 1 {
-					t.Fatalf("synced %d files, want 1", *files)
+				if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+					t.Fatalf("synced %d files, want %d", *files, wantFiles)
 				}
 				want := []string{
 					filepath.Join(root, bucket, "a", "b"),
@@ -425,8 +444,8 @@ func TestFsyncPutObjectMeta(t *testing.T) {
 					}
 					return
 				}
-				if *files != 1 {
-					t.Fatalf("synced %d files, want 1", *files)
+				if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+					t.Fatalf("synced %d files, want %d", *files, wantFiles)
 				}
 				if !reflect.DeepEqual(atFile, tc.want) {
 					t.Fatalf("attributes at the flush: got %v, want %v", atFile, tc.want)
@@ -487,8 +506,8 @@ func TestFsyncCopyObjectMeta(t *testing.T) {
 		if err != nil {
 			t.Fatalf("copy: %v", err)
 		}
-		if *files != 1 {
-			t.Fatalf("synced %d files, want 1", *files)
+		if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+			t.Fatalf("synced %d files, want %d", *files, wantFiles)
 		}
 		if want := wantAttrs(true, false, false); !reflect.DeepEqual(atFile, want) {
 			t.Fatalf("attributes at the flush: got %v, want %v", atFile, want)
@@ -513,8 +532,8 @@ func TestFsyncCopyObjectMeta(t *testing.T) {
 		if err != nil {
 			t.Fatalf("copy: %v", err)
 		}
-		if *files != 1 {
-			t.Fatalf("synced %d files, want 1", *files)
+		if wantFiles := expectedFileSyncs(t, p, bucket); *files != wantFiles {
+			t.Fatalf("synced %d files, want %d", *files, wantFiles)
 		}
 		if want := wantAttrs(true, false, false); !reflect.DeepEqual(atFile, want) {
 			t.Fatalf("attributes at the flush: got %v, want %v", atFile, want)

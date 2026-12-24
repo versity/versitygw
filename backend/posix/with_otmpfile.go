@@ -473,7 +473,8 @@ const (
 // remembered on tmp so that a publishInDir retry after a failed Renameat
 // renames from it instead of calling Linkat again on the already-linked
 // O_TMPFILE. With tmp.noReplace set, basename is
-// not replaced: EEXIST is returned.
+// not replaced: EEXIST is returned. The inode is flushed again once it has a
+// name, before any overwriting renameat.
 func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename string) error {
 	if tmp.linkedPath != "" {
 		if err := renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
@@ -484,6 +485,9 @@ func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename s
 	}
 
 	err := unix.Linkat(procdirFd, fdName, dirFd, basename, unix.AT_SYMLINK_FOLLOW)
+	if err == nil {
+		return tmp.syncLinkCount()
+	}
 	if tmp.noReplace || !errors.Is(err, syscall.EEXIST) {
 		return err
 	}
@@ -497,6 +501,12 @@ func (tmp *tmpfile) linkatOTmpfile(procdirFd, dirFd int, fdName, dir, basename s
 		linkedPath = filepath.Join(dir, tmpName)
 	}
 	tmp.linkedPath = linkedPath
+
+	if err := tmp.syncLinkCount(); err != nil {
+		_ = os.Remove(tmp.linkedPath)
+		tmp.linkedPath = ""
+		return err
+	}
 
 	if err := renameat(unix.AT_FDCWD, tmp.linkedPath, dirFd, basename); err != nil {
 		return fmt.Errorf("overwriting renameat failed: %w", err)
@@ -648,6 +658,28 @@ func (tmp *tmpfile) link() (err error) {
 	}
 
 	return tmp.syncNamespace(syncd)
+}
+
+// chownFile is swapped out by tests to observe the chown that marks a linked
+// O_TMPFILE dirty before the second fsync.
+var chownFile = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+
+// syncLinkCount flushes a linked O_TMPFILE again. It had no links when
+// syncData flushed it, and without a journal the directory flush does not
+// write the inode, so a crash would leave a name pointing at a deleted inode.
+func (tmp *tmpfile) syncLinkCount() error {
+	if !tmp.fsync {
+		return nil
+	}
+	// On ext4 without a journal, linkat() does not mark the inode dirty and
+	// fsync() skips a clean inode. A chown that changes no owner marks it.
+	if err := chownFile(tmp.f, -1, -1); err != nil {
+		return fmt.Errorf("mark linked object dirty: %w", err)
+	}
+	if err := syncFile(tmp.f); err != nil {
+		return fmt.Errorf("fsync linked object: %w", err)
+	}
+	return nil
 }
 
 func (tmp *tmpfile) fallbackLink() error {
