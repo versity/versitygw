@@ -1403,7 +1403,7 @@ func TestS3ApiController_ListObjectsV2(t *testing.T) {
 			},
 		},
 		{
-			name: "echoes encoded continuation-token even when decoded key is xml-safe",
+			name: "passes a continuation-token the encoder never emits to the backend unchanged",
 			input: testInput{
 				locals: defaultLocals,
 				queries: map[string]string{
@@ -1411,10 +1411,10 @@ func TestS3ApiController_ListObjectsV2(t *testing.T) {
 				},
 				beRes: s3response.ListObjectsV2Result{
 					Name:              utils.GetStringPtr("name"),
-					ContinuationToken: utils.GetStringPtr("b-"),
+					ContinuationToken: utils.GetStringPtr("vgwxml1.Yi0"),
 				},
 			},
-			wantCToken: utils.GetStringPtr("b-"),
+			wantCToken: utils.GetStringPtr("vgwxml1.Yi0"),
 			output: testOutput{
 				response: &Response{
 					Headers: map[string]*string{

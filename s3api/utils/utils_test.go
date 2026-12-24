@@ -2366,6 +2366,24 @@ func TestEncodeDecodeContinuationToken(t *testing.T) {
 			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"YgF")),
 			wantDecoded: xmlContinuationTokenPrefix + "YgF",
 		},
+		{
+			name:        "prefix with xml-safe payload",
+			input:       xmlContinuationTokenPrefix + "Yi0",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"Yi0")),
+			wantDecoded: xmlContinuationTokenPrefix + "Yi0",
+		},
+		{
+			name:        "prefix with newline alias",
+			input:       xmlContinuationTokenPrefix + "Yg\nE",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"Yg\nE")),
+			wantDecoded: xmlContinuationTokenPrefix + "Yg\nE",
+		},
+		{
+			name:        "prefix with carriage return alias",
+			input:       xmlContinuationTokenPrefix + "YgE\r",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"YgE\r")),
+			wantDecoded: xmlContinuationTokenPrefix + "YgE\r",
+		},
 	}
 
 	for _, tt := range tests {

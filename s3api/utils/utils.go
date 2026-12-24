@@ -1530,21 +1530,23 @@ func EncodeContinuationToken(token string) string {
 	return xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(token))
 }
 
-// DecodeContinuationToken reverses EncodeContinuationToken. A token without
-// the prefix, with nothing after it, or whose remainder is not raw URL base64
-// is returned unchanged, so a client that sends an object key directly resumes
-// after that key — except when the key itself starts with
-// xmlContinuationTokenPrefix followed by valid raw URL base64, which is decoded.
+// DecodeContinuationToken reverses EncodeContinuationToken. A token that
+// EncodeContinuationToken cannot have returned is left unchanged, so a client
+// that sends an object key directly resumes after that key — except when the
+// key itself is what EncodeContinuationToken returns for another key, which is
+// decoded.
 func DecodeContinuationToken(token string) string {
-	if !strings.HasPrefix(token, xmlContinuationTokenPrefix) {
-		return token
-	}
-	rest := strings.TrimPrefix(token, xmlContinuationTokenPrefix)
-	if rest == "" {
+	rest, ok := strings.CutPrefix(token, xmlContinuationTokenPrefix)
+	if !ok {
 		return token
 	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(rest)
 	if err != nil {
+		return token
+	}
+	// Strict still ignores CR and LF, and the payload can be a key that is
+	// sent as is, so check that encoding it gives the same token.
+	if EncodeContinuationToken(string(raw)) != token {
 		return token
 	}
 	return string(raw)
