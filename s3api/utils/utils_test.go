@@ -554,9 +554,14 @@ func TestParseObjectAttributes(t *testing.T) {
 		{name: "single", headers: []string{"ETag"}, want: []s3response.ObjectAttributes{etag}},
 		{name: "comma separated", headers: []string{"ETag,Checksum,ObjectSize"}, want: []s3response.ObjectAttributes{etag, checksum, size}},
 		{name: "comma and space separated", headers: []string{"ETag, Checksum, ObjectSize"}, want: []s3response.ObjectAttributes{etag, checksum, size}},
-		{name: "white space on both sides", headers: []string{"ETag ,\tChecksum"}, want: []s3response.ObjectAttributes{etag, checksum}},
+		{name: "spaces on both sides", headers: []string{"ETag , Checksum"}, want: []s3response.ObjectAttributes{etag, checksum}},
+		{name: "trailing commas", headers: []string{"ETag,Checksum,,"}, want: []s3response.ObjectAttributes{etag, checksum}},
 		{name: "repeated header", headers: []string{"ETag, Checksum", "ObjectSize"}, want: []s3response.ObjectAttributes{etag, checksum, size}},
-		{name: "invalid name in a list", headers: []string{"ETag, invalid"}, err: invalid("ETag, invalid")},
+		{name: "invalid name in a list", headers: []string{"ETag, invalid"}, err: invalid("invalid")},
+		{name: "first of several invalid headers", headers: []string{"bad1", "bad2"}, err: invalid("bad1")},
+		{name: "tab before a name", headers: []string{"ETag,\tChecksum"}, err: invalid("\tChecksum")},
+		{name: "leading comma", headers: []string{",ETag"}, err: invalid("")},
+		{name: "empty name in a list", headers: []string{"ETag,,ObjectSize"}, err: invalid("")},
 		{name: "space inside a name", headers: []string{"Object Size"}, err: invalid("Object Size")},
 	}
 	for _, tt := range tests {

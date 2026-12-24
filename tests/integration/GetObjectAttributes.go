@@ -242,32 +242,38 @@ func GetObjectAttributes_existing_object(s *S3Conf) error {
 func GetObjectAttributes_space_separated_attrs(s *S3Conf) error {
 	testName := "GetObjectAttributes_space_separated_attrs"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
-		obj := "my-obj"
-		_, err := putObjects(s3client, []string{obj}, bucket)
+		obj, dataLen := "my-obj", int64(1234)
+		put, err := putObjectWithData(dataLen, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+		}, s3client)
 		if err != nil {
 			return err
 		}
 
-		req, err := createSignedReq(
-			http.MethodGet,
-			s.endpoint,
-			fmt.Sprintf("%s/%s?attributes=", bucket, obj),
-			s.awsID,
-			s.awsSecret,
-			"s3",
-			s.awsRegion,
-			"",
-			nil,
-			time.Now(),
-			map[string]string{
-				"x-amz-object-attributes": "ETag, ObjectSize, StorageClass",
-			},
-		)
-		if err != nil {
-			return err
+		getAttrs := func(attrs string) (*http.Response, error) {
+			req, err := createSignedReq(
+				http.MethodGet,
+				s.endpoint,
+				fmt.Sprintf("%s/%s?attributes=", bucket, obj),
+				s.awsID,
+				s.awsSecret,
+				"s3",
+				s.awsRegion,
+				"",
+				nil,
+				time.Now(),
+				map[string]string{
+					"x-amz-object-attributes": attrs,
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			return s.httpClient.Do(req)
 		}
 
-		resp, err := s.httpClient.Do(req)
+		resp, err := getAttrs("ETag, ObjectSize, StorageClass")
 		if err != nil {
 			return err
 		}
@@ -286,18 +292,40 @@ func GetObjectAttributes_space_separated_attrs(s *S3Conf) error {
 		if err := xml.Unmarshal(body, &out); err != nil {
 			return fmt.Errorf("unmarshal response: %w", err)
 		}
-		if out.ETag == nil {
+		if put.res.ETag == nil || out.ETag == nil {
 			return fmt.Errorf("nil ETag output")
+		}
+		if etag := strings.Trim(*put.res.ETag, "\""); *out.ETag != etag {
+			return fmt.Errorf("expected ETag to be %v, instead got %v",
+				etag, *out.ETag)
 		}
 		if out.ObjectSize == nil {
 			return fmt.Errorf("nil object size output")
+		}
+		if *out.ObjectSize != dataLen {
+			return fmt.Errorf("expected object size to be %v, instead got %v",
+				dataLen, *out.ObjectSize)
 		}
 		if out.StorageClass != types.StorageClassStandard {
 			return fmt.Errorf("expected the storage class to be %v, instead got %v",
 				types.StorageClassStandard, out.StorageClass)
 		}
+		if out.Checksum != nil {
+			return fmt.Errorf("expected checksum to be nil, instead got %v",
+				*out.Checksum)
+		}
+		if out.ObjectParts != nil {
+			return fmt.Errorf("expected object parts to be nil, instead got %v",
+				*out.ObjectParts)
+		}
 
-		return nil
+		// only the invalid name is reported, not the whole header
+		resp, err = getAttrs("ETag, invalid")
+		if err != nil {
+			return err
+		}
+		return checkHTTPResponseApiErr(resp,
+			s3err.GetInvalidArgumentErr(s3err.InvalidArgObjectAttributes, "invalid"))
 	})
 }
 
