@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/gofiber/fiber/v3"
@@ -1541,6 +1542,65 @@ func URLEncodeListObjectsV2Result(res s3response.ListObjectsV2Result, encodingTy
 	res.Contents = urlEncodeObjectKeys(res.Contents)
 	res.CommonPrefixes = urlEncodeCommonPrefixes(res.CommonPrefixes)
 	return res
+}
+
+// xmlContinuationTokenPrefix marks a ListObjectsV2 continuation token rewritten
+// because encoding/xml cannot carry the key. It is distinct from the azure
+// backend's "vgw1." prefix (azTokenPrefix), so azure tokens are left unchanged.
+const xmlContinuationTokenPrefix = "vgwxml1."
+
+// EncodeContinuationToken returns token unchanged when it is valid UTF-8,
+// every rune is an XML 1.0 character, and token does not already start with
+// xmlContinuationTokenPrefix. Otherwise it returns that prefix plus the raw
+// URL base64 of the token bytes. encoding/xml replaces invalid UTF-8 and
+// non-XML-1.0 characters with U+FFFD, which is a different key, and a token
+// that already has the prefix has to be wrapped so decoding it once yields
+// the same text.
+func EncodeContinuationToken(token string) string {
+	if xml10Text(token) && !strings.HasPrefix(token, xmlContinuationTokenPrefix) {
+		return token
+	}
+	return xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(token))
+}
+
+// DecodeContinuationToken reverses EncodeContinuationToken. A token that
+// EncodeContinuationToken cannot have returned is left unchanged, so a client
+// that sends an object key directly resumes after that key — except when the
+// key itself is what EncodeContinuationToken returns for another key, which is
+// decoded.
+func DecodeContinuationToken(token string) string {
+	rest, ok := strings.CutPrefix(token, xmlContinuationTokenPrefix)
+	if !ok {
+		return token
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(rest)
+	if err != nil {
+		return token
+	}
+	// Strict still ignores CR and LF, and the payload can be a key that is
+	// sent as is, so check that encoding it gives the same token.
+	if EncodeContinuationToken(string(raw)) != token {
+		return token
+	}
+	return string(raw)
+}
+
+// xml10Text reports whether encoding/xml can emit s without substituting
+// U+FFFD. The ranges are the XML 1.0 Char production.
+func xml10Text(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == 0x9 || r == 0xA || r == 0xD ||
+			(r >= 0x20 && r <= 0xD7FF) ||
+			(r >= 0xE000 && r <= 0xFFFD) ||
+			(r >= 0x10000 && r <= 0x10FFFF) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // URLEncodeListVersionsResult returns res as S3 answers a ListObjectVersions

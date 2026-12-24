@@ -17,6 +17,7 @@ package utils
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"math/rand"
@@ -2250,4 +2251,152 @@ func TestURLEncodeListMultipartUploadsResultKeepsBackendValues(t *testing.T) {
 	assert.Equal(t, "c+d", encoded.CommonPrefixes[0].Prefix)
 	assert.Equal(t, "a b", res.Uploads[0].Key)
 	assert.Equal(t, "c d", res.CommonPrefixes[0].Prefix)
+}
+
+func marshalAndReadXMLText(t *testing.T, s string) string {
+	t.Helper()
+	raw, err := xml.Marshal(struct {
+		XMLName xml.Name `xml:"NextContinuationToken"`
+		Text    string   `xml:",chardata"`
+	}{Text: s})
+	assert.NoError(t, err)
+	assert.False(t, strings.ContainsRune(string(raw), '\uFFFD'), "marshaled XML contains U+FFFD: %s", raw)
+
+	var v struct {
+		Text string `xml:",chardata"`
+	}
+	assert.NoError(t, xml.Unmarshal(raw, &v))
+	text := v.Text
+	assert.False(t, strings.ContainsRune(text, '\uFFFD'), "decoded XML text contains U+FFFD: %q", text)
+	return text
+}
+
+func TestEncodeDecodeContinuationToken(t *testing.T) {
+	azureToken := "vgw1." + base64.RawURLEncoding.EncodeToString([]byte("k"))
+	prefixedKey := xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("b\x01"))
+
+	tests := []struct {
+		name        string
+		input       string
+		wantEncoded string
+		wantDecoded string
+		checkXML    bool
+	}{
+		{
+			name:        "ordinary key",
+			input:       "b-",
+			wantEncoded: "b-",
+			wantDecoded: "b-",
+		},
+		{
+			name:        "key with slash and space",
+			input:       "dir/a+ b.txt",
+			wantEncoded: "dir/a+ b.txt",
+			wantDecoded: "dir/a+ b.txt",
+		},
+		{
+			name:        "azure vgw1 token unchanged",
+			input:       azureToken,
+			wantEncoded: azureToken,
+			wantDecoded: azureToken,
+		},
+		{
+			name:        "empty token",
+			input:       "",
+			wantEncoded: "",
+			wantDecoded: "",
+		},
+		{
+			name:        "control char U+0001",
+			input:       "b\x01",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("b\x01")),
+			wantDecoded: "b\x01",
+			checkXML:    true,
+		},
+		{
+			name:        "control char U+001B",
+			input:       "b\x1b",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("b\x1b")),
+			wantDecoded: "b\x1b",
+			checkXML:    true,
+		},
+		{
+			name:        "noncharacter U+FFFF",
+			input:       "b\uFFFF",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("b\uFFFF")),
+			wantDecoded: "b\uFFFF",
+			checkXML:    true,
+		},
+		{
+			name:        "invalid utf8 latin1",
+			input:       "caf\xe9",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("caf\xe9")),
+			wantDecoded: "caf\xe9",
+			checkXML:    true,
+		},
+		{
+			name:        "invalid utf8 0xff",
+			input:       "b\xff",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte("b\xff")),
+			wantDecoded: "b\xff",
+			checkXML:    true,
+		},
+		{
+			name:        "key starting with prefix and valid base64 is wrapped on encode and decoded on direct decode",
+			input:       prefixedKey,
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(prefixedKey)),
+			wantDecoded: "b\x01",
+			checkXML:    true,
+		},
+		{
+			name:        "prefix with empty remainder",
+			input:       xmlContinuationTokenPrefix,
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix)),
+			wantDecoded: xmlContinuationTokenPrefix,
+		},
+		{
+			name:        "prefix with invalid base64",
+			input:       xmlContinuationTokenPrefix + "not base64!!!",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"not base64!!!")),
+			wantDecoded: xmlContinuationTokenPrefix + "not base64!!!",
+		},
+		{
+			name:        "prefix with non canonical trailing bits",
+			input:       xmlContinuationTokenPrefix + "YgF",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"YgF")),
+			wantDecoded: xmlContinuationTokenPrefix + "YgF",
+		},
+		{
+			name:        "prefix with xml-safe payload",
+			input:       xmlContinuationTokenPrefix + "Yi0",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"Yi0")),
+			wantDecoded: xmlContinuationTokenPrefix + "Yi0",
+		},
+		{
+			name:        "prefix with newline alias",
+			input:       xmlContinuationTokenPrefix + "Yg\nE",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"Yg\nE")),
+			wantDecoded: xmlContinuationTokenPrefix + "Yg\nE",
+		},
+		{
+			name:        "prefix with carriage return alias",
+			input:       xmlContinuationTokenPrefix + "YgE\r",
+			wantEncoded: xmlContinuationTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(xmlContinuationTokenPrefix+"YgE\r")),
+			wantDecoded: xmlContinuationTokenPrefix + "YgE\r",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded := EncodeContinuationToken(tt.input)
+			assert.Equal(t, tt.wantEncoded, encoded)
+			assert.Equal(t, tt.input, DecodeContinuationToken(encoded))
+			assert.Equal(t, tt.wantDecoded, DecodeContinuationToken(tt.input))
+
+			if tt.checkXML {
+				text := marshalAndReadXMLText(t, encoded)
+				assert.Equal(t, tt.input, DecodeContinuationToken(text))
+			}
+		})
+	}
 }
