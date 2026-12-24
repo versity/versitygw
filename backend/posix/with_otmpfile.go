@@ -649,7 +649,8 @@ func (tmp *tmpfile) link() (err error) {
 		return err
 	}
 
-	if err = tmp.f.Close(); err != nil {
+	err = tmp.f.Close()
+	if err != nil {
 		if syncd != nil {
 			syncd.Close()
 		}
@@ -663,7 +664,7 @@ func (tmp *tmpfile) link() (err error) {
 // O_TMPFILE dirty before the second fsync.
 var chownFile = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 
-// syncLinkCount flushes a published O_TMPFILE again. It had no links when
+// syncLinkCount flushes a linked O_TMPFILE again. It had no links when
 // syncData flushed it, and without a journal the directory flush does not
 // write the inode, so a crash would leave a name pointing at a deleted inode.
 func (tmp *tmpfile) syncLinkCount() error {
