@@ -817,6 +817,67 @@ func CopyObject_copy_source_encoded_version_id_separator(s *S3Conf) error {
 	})
 }
 
+func CopyObject_dot_segment_object_names(s *S3Conf) error {
+	testName := "CopyObject_dot_segment_object_names"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		// S3 takes "." and ".." segments as part of the key, in the copy
+		// source too, so none of these is a copy of "obj"
+		srcObjs := []string{"./obj", "a/../obj"}
+		if !s.hostStyle {
+			// without the bucket in the path these climb above its root,
+			// which S3 rejects
+			srcObjs = append(srcObjs, "../obj", "a/../../obj", "../"+bucket+"/obj")
+		}
+
+		for _, obj := range append([]string{"obj"}, srcObjs...) {
+			_, err := putObjectWithData(0, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &obj,
+				Body:   strings.NewReader(obj),
+			}, s3client)
+			if err != nil {
+				return fmt.Errorf("put %v: %w", obj, err)
+			}
+		}
+
+		for _, srcObj := range srcObjs {
+			// the destination key holds the dot segments as well
+			dstObj := srcObj + "-copy"
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:     &bucket,
+				Key:        &dstObj,
+				CopySource: getPtr(bucket + "/" + srcObj),
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("copy %v: %w", srcObj, err)
+			}
+
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: &bucket,
+				Key:    &dstObj,
+			})
+			if err != nil {
+				cancel()
+				return fmt.Errorf("get %v: %w", dstObj, err)
+			}
+			body, err := io.ReadAll(out.Body)
+			out.Body.Close()
+			cancel()
+			if err != nil {
+				return err
+			}
+			if string(body) != srcObj {
+				return fmt.Errorf("expected the body of %v to be %q, instead got %q", dstObj, srcObj, body)
+			}
+		}
+
+		return nil
+	})
+}
+
 func CopyObject_non_existing_dir_object(s *S3Conf) error {
 	testName := "CopyObject_non_existing_dir_object"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
