@@ -6691,24 +6691,6 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 		IfMatchSize:        input.IfMatchSize,
 	}
 
-	// evalVersionPreconditions evaluates the conditions against the
-	// version at bucket/object
-	evalVersionPreconditions := func(bucket, object string) error {
-		path := p.ObjectPath(bucket, object)
-		f, err := os.Stat(path)
-		if err != nil {
-			return nil
-		}
-
-		of, f := p.openForEtag(path, f)
-		if of != nil {
-			defer of.Close()
-		}
-		etag, _, _ := p.objectEtag(of, bucket, object, f)
-
-		return backend.EvaluateObjectDeletePreconditions(etag, f.ModTime(), f.Size(), conds)
-	}
-
 	if p.versioningEnabled() && vStatus != "" {
 		if getString(input.VersionId) == "" {
 			// the delete marker replaces the current version at the object
@@ -6838,12 +6820,7 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 				}
 
 				if isCurrent {
-					// evaluate preconditions
-					err := evalVersionPreconditions(bucket, object)
-					if err != nil {
-						return nil, err
-					}
-					out, err := p.deleteCurrentObjVersion(ctx, bucket, object, *input.VersionId)
+					out, err := p.deleteCurrentObjVersion(ctx, bucket, object, *input.VersionId, conds)
 					if errors.Is(err, errDeletedVersionRestored) {
 						if attempt == maxVersionRestoreRetries {
 							return nil, s3err.GetAPIError(s3err.ErrSlowDown)
@@ -6855,7 +6832,7 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 					}
 				}
 
-				err = evalVersionPreconditions(versionPath, *input.VersionId)
+				err = p.evalVersionPreconditions(versionPath, *input.VersionId, conds)
 				if err != nil {
 					return nil, err
 				}
@@ -6913,6 +6890,12 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 	if versionId := getString(input.VersionId); versionId != "" && versionId != nullVersionId {
 		return &s3.DeleteObjectOutput{VersionId: input.VersionId}, nil
 	}
+
+	unlock, err := p.lockObjectPublish(ctx, bucket, object)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	err = p.checkDeletePreconditions(bucket, object, conds)
 	if err != nil {
@@ -7316,6 +7299,27 @@ func (p *Posix) isCurrentObjVersion(bucket, object, versionId string) (bool, err
 	return string(vId) == versionId, nil
 }
 
+// evalVersionPreconditions evaluates delete preconditions against the
+// version at bucket/object.
+func (p *Posix) evalVersionPreconditions(bucket, object string, conds backend.ObjectDeletePreconditions) error {
+	if !conds.IsSet() {
+		return nil
+	}
+	path := p.ObjectPath(bucket, object)
+	f, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+
+	of, f := p.openForEtag(path, f)
+	if of != nil {
+		defer of.Close()
+	}
+	etag, _, _ := p.objectEtag(of, bucket, object, f)
+
+	return backend.EvaluateObjectDeletePreconditions(etag, f.ModTime(), f.Size(), conds)
+}
+
 // deleteCurrentObjVersion deletes versionId, the current version of the
 // object at bucket/object, and makes the newest version left in the
 // versioning directory the current one. errObjectGone is returned, with
@@ -7331,7 +7335,7 @@ func (p *Posix) isCurrentObjVersion(bucket, object, versionId string) (bool, err
 // checks of the restore keep the requests from failing and from leaving
 // versions unlisted, but a version can still be lost or brought back when
 // they interleave.
-func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, versionId string) (*s3.DeleteObjectOutput, error) {
+func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, versionId string, conds backend.ObjectDeletePreconditions) (*s3.DeleteObjectOutput, error) {
 	unlock, err := p.lockObjectPublish(ctx, bucket, object)
 	if err != nil {
 		return nil, err
@@ -7344,6 +7348,11 @@ func (p *Posix) deleteCurrentObjVersion(ctx context.Context, bucket, object, ver
 	}
 	if !isCurrent {
 		return nil, errObjectGone
+	}
+
+	err = p.evalVersionPreconditions(bucket, object, conds)
+	if err != nil {
+		return nil, err
 	}
 
 	isDelMarker, err := p.isObjDeleteMarker(bucket, object)
@@ -9227,10 +9236,11 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		}
 		defer unlock()
 
-		// A delete doesn't take the publish lock, so the object can be
-		// removed at any step of the rewrite. A step that fails because
-		// of it gets an error of the filesystem or metadata store, so a
-		// failure with the object gone is reported as NoSuchKey.
+		// An external removal or another gateway in local or none lock
+		// mode can still delete the object under the publish lock. A
+		// step that fails because of it gets an error of the filesystem
+		// or metadata store, so a failure with the object gone is
+		// reported as NoSuchKey.
 		defer func() {
 			var apiErr s3err.APIError
 			if err == nil || errors.As(err, &apiErr) {
