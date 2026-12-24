@@ -535,6 +535,54 @@ func TestFilterObjectAttributes(t *testing.T) {
 	}
 }
 
+func TestParseObjectAttributes(t *testing.T) {
+	const (
+		etag     = s3response.ObjectAttributesEtag
+		checksum = s3response.ObjectAttributesChecksum
+		size     = s3response.ObjectAttributesObjectSize
+	)
+	invalid := func(value string) error {
+		return s3err.GetInvalidArgumentErr(s3err.InvalidArgObjectAttributes, value)
+	}
+	tests := []struct {
+		name    string
+		headers []string
+		want    []s3response.ObjectAttributes
+		err     error
+	}{
+		{name: "absent", err: s3err.GetAPIError(s3err.ErrObjectAttributesInvalidHeader)},
+		{name: "single", headers: []string{"ETag"}, want: []s3response.ObjectAttributes{etag}},
+		{name: "comma separated", headers: []string{"ETag,Checksum,ObjectSize"}, want: []s3response.ObjectAttributes{etag, checksum, size}},
+		{name: "comma and space separated", headers: []string{"ETag, Checksum, ObjectSize"}, want: []s3response.ObjectAttributes{etag, checksum, size}},
+		{name: "spaces on both sides", headers: []string{"ETag , Checksum"}, want: []s3response.ObjectAttributes{etag, checksum}},
+		{name: "trailing commas", headers: []string{"ETag,Checksum,,"}, want: []s3response.ObjectAttributes{etag, checksum}},
+		{name: "repeated header", headers: []string{"ETag, Checksum", "ObjectSize"}, want: []s3response.ObjectAttributes{etag, checksum, size}},
+		{name: "invalid name in a list", headers: []string{"ETag, invalid"}, err: invalid("invalid")},
+		{name: "first of several invalid headers", headers: []string{"bad1", "bad2"}, err: invalid("bad1")},
+		{name: "tab before a name", headers: []string{"ETag,\tChecksum"}, err: invalid("\tChecksum")},
+		{name: "leading comma", headers: []string{",ETag"}, err: invalid("")},
+		{name: "empty name in a list", headers: []string{"ETag,,ObjectSize"}, err: invalid("")},
+		{name: "space inside a name", headers: []string{"Object Size"}, err: invalid("Object Size")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := fiberCtxFromURL(t, http.MethodGet, "http://localhost/bucket/key?attributes",
+				http.Header{"X-Amz-Object-Attributes": tt.headers})
+			attrs, err := ParseObjectAttributes(ctx)
+			if tt.err != nil {
+				assert.Equal(t, tt.err, err)
+				return
+			}
+			assert.NoError(t, err)
+			want := make(map[s3response.ObjectAttributes]struct{}, len(tt.want))
+			for _, attr := range tt.want {
+				want[attr] = struct{}{}
+			}
+			assert.Equal(t, want, attrs)
+		})
+	}
+}
+
 func TestIsValidOwnership(t *testing.T) {
 	type args struct {
 		val types.ObjectOwnership

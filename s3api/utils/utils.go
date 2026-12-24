@@ -429,27 +429,24 @@ func FilterObjectAttributes(attrs map[s3response.ObjectAttributes]struct{}, outp
 
 func ParseObjectAttributes(ctx fiber.Ctx) (map[s3response.ObjectAttributes]struct{}, error) {
 	attrs := map[s3response.ObjectAttributes]struct{}{}
-	var err error
 	for key, value := range ctx.Request().Header.All() {
 		if string(key) == "X-Amz-Object-Attributes" {
 			if len(value) == 0 {
 				break
 			}
-			oattrs := strings.SplitSeq(string(value), ",")
+			// trailing commas are ignored, any other empty name is invalid
+			oattrs := strings.SplitSeq(strings.TrimRight(string(value), ","), ",")
 			for a := range oattrs {
-				attr := s3response.ObjectAttributes(a)
+				// spaces around a name are ignored, other white space isn't:
+				// some SDKs send the attributes separated by ", "
+				attr := s3response.ObjectAttributes(strings.Trim(a, " "))
 				if !attr.IsValid() {
 					debuglogger.Logf("invalid object attribute: %v\n", attr)
-					err = s3err.GetInvalidArgumentErr(s3err.InvalidArgObjectAttributes, string(value))
-					break
+					return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgObjectAttributes, string(attr))
 				}
 				attrs[attr] = struct{}{}
 			}
 		}
-	}
-
-	if err != nil {
-		return nil, err
 	}
 
 	if len(attrs) == 0 {
