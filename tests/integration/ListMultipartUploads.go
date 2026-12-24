@@ -153,6 +153,63 @@ func ListMultipartUploads_max_uploads(s *S3Conf) error {
 	})
 }
 
+func ListMultipartUploads_zero_max_uploads(s *S3Conf) error {
+	testName := "ListMultipartUploads_zero_max_uploads"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		for _, key := range []string{"bar", "dir/baz", "foo"} {
+			_, err := createMp(s3client, bucket, key)
+			if err != nil {
+				return err
+			}
+		}
+
+		for _, delimiter := range []string{"", "/"} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
+				Bucket:     &bucket,
+				Delimiter:  &delimiter,
+				MaxUploads: getPtr(int32(0)),
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+
+			if len(out.Uploads) != 0 {
+				return fmt.Errorf("delimiter %q: expected 0 uploads, instead got %v",
+					delimiter, len(out.Uploads))
+			}
+			if len(out.CommonPrefixes) != 0 {
+				return fmt.Errorf("delimiter %q: expected 0 common prefixes, instead got %v",
+					delimiter, len(out.CommonPrefixes))
+			}
+			if out.IsTruncated == nil {
+				return fmt.Errorf("delimiter %q: unexpected nil is-truncated", delimiter)
+			}
+			if *out.IsTruncated {
+				return fmt.Errorf("delimiter %q: expected is-truncated to be false", delimiter)
+			}
+			if out.MaxUploads == nil {
+				return fmt.Errorf("delimiter %q: unexpected nil max-uploads", delimiter)
+			}
+			if *out.MaxUploads != 0 {
+				return fmt.Errorf("delimiter %q: expected max-uploads to be 0, instead got %v",
+					delimiter, *out.MaxUploads)
+			}
+			if getString(out.NextKeyMarker) != "" {
+				return fmt.Errorf("delimiter %q: expected empty next-key-marker, instead got %v",
+					delimiter, getString(out.NextKeyMarker))
+			}
+			if getString(out.NextUploadIdMarker) != "" {
+				return fmt.Errorf("delimiter %q: expected empty next-upload-id-marker, instead got %v",
+					delimiter, getString(out.NextUploadIdMarker))
+			}
+		}
+
+		return nil
+	})
+}
+
 func ListMultipartUploads_next_markers_not_truncated(s *S3Conf) error {
 	testName := "ListMultipartUploads_next_markers_not_truncated"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
