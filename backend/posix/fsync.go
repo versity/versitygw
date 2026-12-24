@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/versity/versitygw/backend"
@@ -183,8 +184,20 @@ func (p *Posix) syncObjectMeta(bucket, object string) error {
 	return nil
 }
 
-// syncDirPath opens the directory dir and flushes it. Windows cannot fsync a
-// directory handle, so nothing is synced there.
+// syncDeletedMeta flushes the attributes that a delete changed on an entry it
+// leaves in place. When another request removed the entry meanwhile there is
+// nothing left to flush: that request flushes the removal.
+func (p *Posix) syncDeletedMeta(bucket, object string) error {
+	err := p.syncObjectMeta(bucket, object)
+	if IsEntryGone(err) {
+		return nil
+	}
+	return err
+}
+
+// syncDirPath opens the directory dir and flushes it. An entry that is not a
+// directory fails with ENOTDIR. Windows cannot fsync a directory handle, so
+// nothing is synced there.
 func syncDirPath(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -194,5 +207,88 @@ func syncDirPath(dir string) error {
 		return err
 	}
 	defer d.Close()
+	fi, err := d.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return &fs.PathError{Op: "open", Path: dir, Err: syscall.ENOTDIR}
+	}
 	return syncDir(dir, d)
+}
+
+// checkDirsForSync opens dir and every directory above it up to stop, which a
+// delete may flush afterwards, so that one the gateway can't read fails the
+// request before anything is changed, as openDirForSync does for a PUT. Other
+// errors are left to the delete itself.
+func (p *Posix) checkDirsForSync(dir, stop string) error {
+	if !p.fsync || runtime.GOOS == "windows" {
+		return nil
+	}
+	stop = filepath.Clean(stop)
+	dir = filepath.Clean(dir)
+	for {
+		d, err := os.Open(dir)
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("open directory for fsync: %w", err)
+		}
+		if err == nil {
+			d.Close()
+		}
+		parent := filepath.Dir(dir)
+		if dir == stop || parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+// checkObjectDirsForSync is checkDirsForSync for the directories of the object
+// at bucket/object: a directory object is flushed itself, too.
+func (p *Posix) checkObjectDirsForSync(bucket, object string) error {
+	dir := p.ObjectPath(bucket, object)
+	if !strings.HasSuffix(object, "/") {
+		dir = filepath.Dir(dir)
+	}
+	return p.checkDirsForSync(dir, p.BucketPath(bucket))
+}
+
+// checkVersionDirsForSync is checkDirsForSync for the directories that hold
+// the versions of the object at bucket/object.
+func (p *Posix) checkVersionDirsForSync(bucket, object string) error {
+	return p.checkDirsForSync(p.genObjVersionPath(bucket, object),
+		filepath.Join(p.versioningDir, bucket))
+}
+
+// syncRemoveParent flushes the directory that held path, or the first
+// surviving ancestor up to stop when removeParents removed it. Directories
+// that are gone are skipped, also when a concurrent PUT has put a file in
+// place of one, because the removal has to be flushed in the real parent.
+func (p *Posix) syncRemoveParent(path, stop string) error {
+	if !p.fsync || runtime.GOOS == "windows" {
+		return nil
+	}
+	stop = filepath.Clean(stop)
+	dir := filepath.Dir(filepath.Clean(path))
+	for {
+		err := syncDirPath(dir)
+		if err == nil {
+			return nil
+		}
+		if !IsEntryGone(err) {
+			return fmt.Errorf("fsync directory %q: %w", dir, err)
+		}
+		parent := filepath.Dir(dir)
+		if dir == stop || parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+// syncRemovedVersion flushes the removal of versionId of the object at
+// bucket/object from the versioning directory.
+func (p *Posix) syncRemovedVersion(bucket, object, versionId string) error {
+	return p.syncRemoveParent(filepath.Join(p.genObjVersionPath(bucket, object), versionId),
+		filepath.Join(p.versioningDir, bucket))
 }
