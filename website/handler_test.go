@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -460,6 +461,171 @@ func TestWebsiteHandlerPostErrorRoutingUsesOriginalKeyBeforeIndexExpansion(t *te
 	}
 	if countCalls(be.calls, "GetObject") != 1 {
 		t.Fatalf("GetObject calls = %d, want 1; calls: %v", countCalls(be.calls, "GetObject"), be.calls)
+	}
+}
+
+func TestWebsiteHandlerFolderWithoutTrailingSlash(t *testing.T) {
+	const docsIndex = "docs/index.html"
+
+	tests := []struct {
+		name         string
+		method       string
+		path         string
+		objects      map[string]string
+		redirects    map[string]string
+		errors       map[string]error
+		rules        []s3response.RoutingRule
+		wantStatus   int
+		wantLocation string
+		wantBody     string
+		wantKeys     []string
+	}{
+		{
+			name:         "GET redirects to the folder",
+			path:         "/docs",
+			objects:      map[string]string{docsIndex: "docs home"},
+			wantStatus:   http.StatusFound,
+			wantLocation: "/docs/",
+			wantKeys:     []string{"docs", docsIndex},
+		},
+		{
+			name:         "HEAD redirects to the folder",
+			method:       http.MethodHead,
+			path:         "/docs",
+			objects:      map[string]string{docsIndex: "docs home"},
+			wantStatus:   http.StatusFound,
+			wantLocation: "/docs/",
+			wantKeys:     []string{"docs", docsIndex},
+		},
+		{
+			name:         "nested folder keeps the encoding and the query",
+			path:         "/a/my%20docs%3F?x=1&y=%2F",
+			objects:      map[string]string{"a/my docs?/index.html": "docs home"},
+			wantStatus:   http.StatusFound,
+			wantLocation: "/a/my%20docs%3F/?x=1&y=%2F",
+			wantKeys:     []string{"a/my docs?", "a/my docs?/index.html"},
+		},
+		{
+			name:         "index document with a redirect location",
+			path:         "/docs",
+			objects:      map[string]string{docsIndex: "docs home"},
+			redirects:    map[string]string{docsIndex: "/moved"},
+			wantStatus:   http.StatusFound,
+			wantLocation: "/docs/",
+			wantKeys:     []string{"docs", docsIndex},
+		},
+		{
+			name:    "folder is not a 404 for the routing rules",
+			path:    "/docs",
+			objects: map[string]string{docsIndex: "docs home"},
+			rules: []s3response.RoutingRule{{
+				Condition: &s3response.RoutingRuleCondition{HttpErrorCodeReturnedEquals: "404"},
+				Redirect:  &s3response.Redirect{ReplaceKeyWith: "fallback"},
+			}},
+			wantStatus:   http.StatusFound,
+			wantLocation: "/docs/",
+			wantKeys:     []string{"docs", docsIndex},
+		},
+		{
+			name:       "object with the same name as the folder",
+			path:       "/docs",
+			objects:    map[string]string{"docs": "docs object", docsIndex: "docs home"},
+			wantStatus: http.StatusOK,
+			wantBody:   "docs object",
+			wantKeys:   []string{"docs"},
+		},
+		{
+			name:       "folder without an index document",
+			path:       "/docs",
+			objects:    map[string]string{"docs/page.html": "page", "error.html": "custom error"},
+			wantStatus: http.StatusNotFound,
+			wantBody:   "custom error",
+			wantKeys:   []string{"docs", docsIndex, "error.html"},
+		},
+		{
+			name:       "trailing slash without an index document",
+			path:       "/docs/",
+			objects:    map[string]string{"error.html": "custom error"},
+			wantStatus: http.StatusNotFound,
+			wantBody:   "custom error",
+			wantKeys:   []string{docsIndex, "error.html"},
+		},
+		{
+			name:       "access denied to the requested key",
+			path:       "/docs",
+			objects:    map[string]string{docsIndex: "docs home", "error.html": "custom error"},
+			errors:     map[string]error{"docs": s3err.GetAPIError(s3err.ErrAccessDenied)},
+			wantStatus: http.StatusForbidden,
+			wantBody:   "custom error",
+			wantKeys:   []string{"docs", "error.html"},
+		},
+		{
+			name:       "backend failure on the index document",
+			path:       "/docs",
+			objects:    map[string]string{"error.html": "custom error"},
+			errors:     map[string]error{docsIndex: s3err.GetAPIError(s3err.ErrInternalError)},
+			wantStatus: http.StatusInternalServerError,
+			wantKeys:   []string{"docs", docsIndex},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			be := newWebsiteTestBackend(t, s3response.WebsiteConfiguration{
+				IndexDocument: &s3response.IndexDocument{Suffix: "index.html"},
+				ErrorDocument: &s3response.ErrorDocument{Key: "error.html"},
+				RoutingRules:  tt.rules,
+			}, tt.objects, true)
+			be.objectErrors = tt.errors
+			if tt.redirects != nil {
+				be.objectRedirects = tt.redirects
+			}
+			method := tt.method
+			if method == "" {
+				method = http.MethodGet
+			}
+
+			resp := websiteRequestWithMethod(t, be, method, tt.path)
+			defer resp.Body.Close()
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if got := resp.Header.Get("Location"); got != tt.wantLocation {
+				t.Fatalf("Location = %q, want %q", got, tt.wantLocation)
+			}
+			if tt.wantBody != "" {
+				if got := readBody(t, resp); got != tt.wantBody {
+					t.Fatalf("body = %q, want %q", got, tt.wantBody)
+				}
+			}
+			if !slices.Equal(be.objectKeys, tt.wantKeys) {
+				t.Fatalf("object keys = %q, want %q", be.objectKeys, tt.wantKeys)
+			}
+		})
+	}
+}
+
+// verbatimKeysBackend is a backend that accepts keys with a leading slash.
+type verbatimKeysBackend struct {
+	*websiteTestBackend
+}
+
+func (verbatimKeysBackend) StoresKeysVerbatim() bool { return true }
+
+func TestWebsiteHandlerFolderKeyWithLeadingSlashIsNotRedirected(t *testing.T) {
+	be := verbatimKeysBackend{newWebsiteTestBackend(t, s3response.WebsiteConfiguration{
+		IndexDocument: &s3response.IndexDocument{Suffix: "index.html"},
+	}, map[string]string{"/other.test/index.html": "home"}, true)}
+
+	resp := websiteRequest(t, be, "/%2Fother.test")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusNotFound)
+	}
+	if got := resp.Header.Get("Location"); got != "" {
+		t.Fatalf("Location = %q, want none", got)
 	}
 }
 
