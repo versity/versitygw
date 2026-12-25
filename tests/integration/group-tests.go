@@ -1276,6 +1276,7 @@ func TestPosix(ts *TestState) {
 			ts.Run(GetObject_etag_race_with_put)
 			ts.Run(PutObject_race_with_delete_same_key)
 		}
+		ts.Run(UploadPartCopy_race_with_put)
 		ts.Run(ListObjectsV2_race_with_overwrite)
 		ts.Run(DeleteObject_race_with_delete)
 		if ts.conf.versioningEnabled {
@@ -4204,6 +4205,7 @@ func GetIntTests() IntTests {
 		"ListObjects_race_with_prefix_removal":                                             ListObjects_race_with_prefix_removal,
 		"HeadObject_GetObject_race_with_delete":                                            HeadObject_GetObject_race_with_delete,
 		"GetObject_etag_race_with_put":                                                     GetObject_etag_race_with_put,
+		"UploadPartCopy_race_with_put":                                                     UploadPartCopy_race_with_put,
 		"ListObjectsV2_race_with_overwrite":                                                ListObjectsV2_race_with_overwrite,
 		"PutObject_race_with_delete_same_key":                                              PutObject_race_with_delete_same_key,
 		"DeleteObject_race_with_delete":                                                    DeleteObject_race_with_delete,

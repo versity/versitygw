@@ -805,6 +805,7 @@ func TestRemoveVersionFile(t *testing.T) {
 }
 
 // metaHook runs hook, when set, before each attribute read and listing, and
+// after each attribute read with "read " and the attribute,
 // after the attributes of an object are removed, so that a test can change
 // the files at that point of a request the way a concurrent request does.
 // hook gets an empty attribute for a listing and "*" for a removal. hookMeta
@@ -828,7 +829,9 @@ type hookMeta struct {
 
 func (m hookMeta) RetrieveAttribute(f *os.File, bucket, object, attribute string) ([]byte, error) {
 	m.run(bucket, object, attribute)
-	return m.XattrMeta.RetrieveAttribute(f, bucket, object, attribute)
+	val, err := m.XattrMeta.RetrieveAttribute(f, bucket, object, attribute)
+	m.run(bucket, object, "read "+attribute)
+	return val, err
 }
 
 func (m hookMeta) ListAttributes(bucket, object string) ([]string, error) {
@@ -855,7 +858,9 @@ type hookSideCar struct {
 
 func (m hookSideCar) RetrieveAttribute(f *os.File, bucket, object, attribute string) ([]byte, error) {
 	m.run(bucket, object, attribute)
-	return m.SideCar.RetrieveAttribute(f, bucket, object, attribute)
+	val, err := m.SideCar.RetrieveAttribute(f, bucket, object, attribute)
+	m.run(bucket, object, "read "+attribute)
+	return val, err
 }
 
 func (m hookSideCar) ListAttributes(bucket, object string) ([]string, error) {
@@ -906,8 +911,9 @@ func newGatewayPair(t *testing.T, mode ObjectLockMode, sidecar bool) (p, other *
 	t.Chdir(t.TempDir())
 	root := t.TempDir()
 	opts := PosixOpts{
-		VersioningDir:  t.TempDir(),
-		ObjectLockMode: mode,
+		VersioningDir:       t.TempDir(),
+		ObjectLockMode:      mode,
+		CopyObjectThreshold: 5 * 1024 * 1024,
 	}
 	hook = new(func(bucket, object, attribute string))
 	var ms, hooked meta.MetadataStorer = meta.XattrMeta{}, hookMeta{metaHook: metaHook{hook: hook}}
@@ -1665,5 +1671,94 @@ func TestLinkNoReplace(t *testing.T) {
 				assert.Empty(t, ents)
 			}
 		})
+	}
+}
+
+// copyCheckBody completes a one-part upload of the part copied from the
+// source and returns the bytes of the object it makes
+func copyCheckBody(t *testing.T, p *Posix, key, uploadID string, etag *string) string {
+	t.Helper()
+	ctx := context.Background()
+	_, _, err := p.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String("bucket"),
+		Key:      aws.String(key),
+		UploadId: &uploadID,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{{ETag: etag, PartNumber: aws.Int32(1)}},
+		},
+	})
+	require.NoError(t, err)
+	return getBody(t, p, key)
+}
+
+func getBody(t *testing.T, p *Posix, key string) string {
+	t.Helper()
+	out, err := p.GetObject(context.Background(), &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String(key)})
+	require.NoError(t, err)
+	defer out.Body.Close()
+	body, err := io.ReadAll(out.Body)
+	require.NoError(t, err)
+	return string(body)
+}
+
+// copySources runs run with a copy of source by CopyObject and one by UploadPartCopy
+// that return the bytes of the copy
+func copySources(t *testing.T, p *Posix, source string, run func(name string, copy func() string)) {
+	t.Helper()
+	ctx := context.Background()
+	run("CopyObject", func() string {
+		_, err := p.CopyObject(ctx, s3response.CopyObjectInput{
+			Bucket:              aws.String("bucket"),
+			Key:                 aws.String("copy"),
+			CopySource:          aws.String(source),
+			ExpectedBucketOwner: aws.String(""),
+		})
+		require.NoError(t, err)
+		return getBody(t, p, "copy")
+	})
+	run("UploadPartCopy", func() string {
+		mp, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+			Bucket: aws.String("bucket"),
+			Key:    aws.String("mp"),
+		})
+		require.NoError(t, err)
+		part, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:          aws.String("bucket"),
+			Key:             aws.String("mp"),
+			UploadId:        &mp.UploadId,
+			PartNumber:      aws.Int32(1),
+			CopySource:      aws.String(source),
+			CopySourceRange: aws.String(""),
+		})
+		require.NoError(t, err)
+		return copyCheckBody(t, p, "mp", mp.UploadId, part.ETag)
+	})
+}
+
+// TestCopySourceVersionReplacedDuringLookup covers a copy of a named version
+// that is the live object when its version id is looked up, and is replaced
+// by another PUT right after. The copy is of the requested version.
+func TestCopySourceVersionReplacedDuringLookup(t *testing.T) {
+	for _, sidecar := range []bool{false, true} {
+		for _, op := range []string{"CopyObject", "UploadPartCopy"} {
+			name := op + "/xattr"
+			if sidecar {
+				name = op + "/sidecar"
+			}
+			t.Run(name, func(t *testing.T) {
+				p, other, hook := newGatewayPair(t, ObjectLockModeLocal, sidecar)
+				vX := putVersion(t, p, "obj", "version X")
+				hookOnce(hook, "bucket", "obj", "read "+versionIdKey, func() {
+					putVersion(t, other, "obj", "a newer and longer version")
+				})
+				copySources(t, p, "bucket/obj?versionId="+vX, func(n string, copy func() string) {
+					if n != op {
+						return
+					}
+					assert.Equal(t, "version X", copy())
+				})
+				assert.Len(t, listVersionIds(t, p, "obj"), 2)
+			})
+		}
 	}
 }

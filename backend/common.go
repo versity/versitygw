@@ -263,8 +263,9 @@ func ParseCopySourceRange(size int64, acceptRange string) (int64, int64, error) 
 		return 0, 0, s3err.GetInvalidArgExceedingRange(size)
 	}
 
+	// S3 requires both offsets, an open-ended range is invalid
 	if bRange[1] == "" {
-		return startOffset, size - startOffset + 1, nil
+		return 0, 0, errInvalidCopySourceRange
 	}
 
 	endOffset, err := strconv.ParseInt(bRange[1], 10, 64)

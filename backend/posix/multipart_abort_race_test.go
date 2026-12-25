@@ -1492,3 +1492,93 @@ func TestAbortMultipartUploadCrashRecovery(t *testing.T) {
 		})
 	}
 }
+
+// TestUploadPartCopySourceReplacedDuringCopy covers a source replaced by a
+// smaller or a bigger object by another gateway's PutObject while the part
+// is copied. The part is exactly one of the two versions.
+func TestUploadPartCopySourceReplacedDuringCopy(t *testing.T) {
+	ctx := context.Background()
+	for _, sidecar := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			repl string
+		}{
+			{"smaller", strings.Repeat("s", 64*1024)},
+			{"bigger", strings.Repeat("B", 256*1024)},
+		} {
+			// before the source is opened, and after, as it is read
+			for _, point := range []string{versioningKey, deleteMarkerKey} {
+				name := tc.name + "/" + point + "/xattr"
+				if sidecar {
+					name = tc.name + "/" + point + "/sidecar"
+				}
+				t.Run(name, func(t *testing.T) {
+					orig := strings.Repeat("o", 160*1024)
+					p, other, hook := newGatewayPair(t, ObjectLockModeLocal, sidecar)
+					putVersion(t, p, "src", orig)
+					obj := "src"
+					if point == versioningKey {
+						obj = ""
+					}
+					hookOnce(hook, "bucket", obj, point, func() {
+						putVersion(t, other, "src", tc.repl)
+					})
+					mp, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+						Bucket: aws.String("bucket"), Key: aws.String("dst"),
+					})
+					require.NoError(t, err)
+					part, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+						Bucket:          aws.String("bucket"),
+						Key:             aws.String("dst"),
+						UploadId:        &mp.UploadId,
+						PartNumber:      aws.Int32(1),
+						CopySource:      aws.String("bucket/src"),
+						CopySourceRange: aws.String(""),
+					})
+					require.NoError(t, err)
+					body := copyCheckBody(t, p, "dst", mp.UploadId, part.ETag)
+					assert.True(t, body == orig || body == tc.repl,
+						"part of %d bytes is neither version of the source", len(body))
+				})
+			}
+		}
+	}
+}
+
+// TestUploadPartCopySourceTruncatedDuringCopy covers a source truncated in
+// place after its size was read. The copy fails and no part is stored.
+func TestUploadPartCopySourceTruncatedDuringCopy(t *testing.T) {
+	ctx := context.Background()
+	for _, sidecar := range []bool{false, true} {
+		name := "xattr"
+		if sidecar {
+			name = "sidecar"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, _, hook := newGatewayPair(t, ObjectLockModeLocal, sidecar)
+			putVersion(t, p, "src", strings.Repeat("o", 160*1024))
+			hookOnce(hook, "bucket", "src", deleteMarkerKey, func() {
+				require.NoError(t, os.Truncate(p.ObjectPath("bucket", "src"), 64*1024))
+			})
+			mp, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+				Bucket: aws.String("bucket"), Key: aws.String("dst"),
+			})
+			require.NoError(t, err)
+			_, err = p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:          aws.String("bucket"),
+				Key:             aws.String("dst"),
+				UploadId:        &mp.UploadId,
+				PartNumber:      aws.Int32(1),
+				CopySource:      aws.String("bucket/src"),
+				CopySourceRange: aws.String(""),
+			})
+			require.Error(t, err)
+			res, err := p.ListParts(ctx, &s3.ListPartsInput{
+				Bucket: aws.String("bucket"), Key: aws.String("dst"), UploadId: &mp.UploadId,
+				MaxParts: aws.Int32(1000),
+			})
+			require.NoError(t, err)
+			assert.Empty(t, res.Parts)
+		})
+	}
+}
