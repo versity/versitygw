@@ -89,7 +89,7 @@ func NewAdminServer(be backend.Backend, root middlewares.RootUserConfig, region 
 		}
 	}
 
-	app := fiber.NewWithCustomCtx(httpctx.NewCtx, fiber.Config{
+	app := httpctx.NewApp(fiber.Config{
 		AppName:      "versitygw",
 		ServerHeader: "VERSITYGW",
 		ErrorHandler: errorHandler(""),
@@ -292,7 +292,8 @@ func (sa *S3AdminServer) ServeMultiPort(ports []string) error {
 	})
 }
 
-// ShutDown gracefully shuts down the server with a context timeout
+// Shutdown stops accepting connections and waits up to shutDownDuration for
+// the open requests to finish. Those still running then are canceled.
 func (sa S3AdminServer) Shutdown() error {
 	return sa.app.ShutdownWithTimeout(shutDownDuration)
 }

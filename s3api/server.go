@@ -140,7 +140,7 @@ func New(
 		server.clientIPHeader = header
 	}
 
-	app := fiber.NewWithCustomCtx(httpctx.NewCtx, fiber.Config{
+	app := httpctx.NewApp(fiber.Config{
 		AppName:           "versitygw",
 		ServerHeader:      "VERSITYGW",
 		StreamRequestBody: true,
@@ -658,7 +658,8 @@ func reportBandwidthWait(mm metrics.BandwidthWaitReporter, ingress, egress *bwli
 	}
 }
 
-// ShutDown gracefully shuts down the server with a context timeout
+// ShutDown stops accepting connections and waits up to shutDownDuration for
+// the open requests to finish. Those still running then are canceled.
 func (sa *S3ApiServer) ShutDown() error {
 	// Lift the limits so in-flight transfers drain and connections, including
 	// TLS close_notify writes, close within the shutdown timeout.

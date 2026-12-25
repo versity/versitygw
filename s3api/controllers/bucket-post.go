@@ -152,7 +152,7 @@ func (c S3ApiController) DeleteObjects(ctx fiber.Ctx) (*Response, error) {
 
 	var backendResult s3response.DeleteResult
 	if len(toDelete) > 0 {
-		backendResult, err = c.be.DeleteObjects(ctx.RequestCtx(),
+		backendResult, err = c.be.DeleteObjects(ctx.Context(),
 			&s3.DeleteObjectsInput{
 				Bucket: &bucket,
 				Delete: &types.Delete{
@@ -318,7 +318,7 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 
 	// lock fields need a bucket with Object Lock
 	if objLock.LegalHoldStatus != "" || objLock.ObjectLockMode != "" {
-		if _, err := auth.VerifyWriteObjectLock(ctx.RequestCtx(), c.be, bucket, true); err != nil {
+		if _, err := auth.VerifyWriteObjectLock(ctx.Context(), c.be, bucket, true); err != nil {
 			return &Response{
 				MetaOpts: &MetaOptions{
 					BucketOwner: parsedAcl.Owner,
@@ -367,7 +367,7 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 		}
 	}
 
-	res, err := c.be.PutObject(ctx.RequestCtx(), s3response.PutObjectInput{
+	res, err := c.be.PutObject(ctx.Context(), s3response.PutObjectInput{
 		SSECustomerAlgorithm:      ssec.Algorithm,
 		SSECustomerKey:            ssec.Key,
 		SSECustomerKeyMD5:         ssec.KeyMD5,

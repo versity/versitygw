@@ -97,7 +97,7 @@ func (c *websiteController) Options(ctx fiber.Ctx) error {
 		return sendError(ctx, err)
 	}
 
-	cors, err := c.be.GetBucketCors(ctx.RequestCtx(), bucket)
+	cors, err := c.be.GetBucketCors(ctx.Context(), bucket)
 	if err != nil {
 		debuglogger.Logf("failed to get bucket cors: %v", err)
 		if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchCORSConfiguration)) {
@@ -216,7 +216,7 @@ func (c *websiteController) resolveRequest(ctx fiber.Ctx) (*websiteRequestInfo, 
 		return nil, err
 	}
 
-	data, err := c.be.GetBucketWebsite(ctx.RequestCtx(), bucket)
+	data, err := c.be.GetBucketWebsite(ctx.Context(), bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -353,7 +353,7 @@ func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) website
 		}
 	}
 
-	result, err := c.be.GetObject(ctx.RequestCtx(), &s3.GetObjectInput{
+	result, err := c.be.GetObject(ctx.Context(), &s3.GetObjectInput{
 		Bucket: &bucket,
 		Key:    &key,
 	})
@@ -386,7 +386,7 @@ func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string) websit
 		}
 	}
 
-	result, err := c.be.HeadObject(ctx.RequestCtx(), &s3.HeadObjectInput{
+	result, err := c.be.HeadObject(ctx.Context(), &s3.HeadObjectInput{
 		Bucket: &bucket,
 		Key:    &key,
 	})

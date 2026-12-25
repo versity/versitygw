@@ -316,7 +316,7 @@ func (h *Handler) stageGet(ctx fiber.Ctx, sessionID, bucket, key string,
 	// Bind the object read to the service context so gateway
 	// shutdown cancels it through RCSvc.Close instead of letting
 	// the ops wait spin on a stalled backend.
-	objCtx, stopSvc := svcCtx(ctx.RequestCtx(), h.svc.Context())
+	objCtx, stopSvc := svcCtx(ctx.Context(), h.svc.Context())
 	defer stopSvc()
 	res, err := h.be.GetObject(objCtx, &s3.GetObjectInput{
 		Bucket: &bucket,
@@ -601,7 +601,7 @@ func (h *Handler) commitPut(ctx fiber.Ctx, sessionID, bucket, key string,
 	}()
 
 	contentLength := int64(len(view.Buf))
-	putCtx, stopSvc := svcCtx(ctx.RequestCtx(), h.svc.Context())
+	putCtx, stopSvc := svcCtx(ctx.Context(), h.svc.Context())
 	defer stopSvc()
 	res, err := h.be.PutObject(putCtx, s3response.PutObjectInput{
 		Bucket:        &bucket,
@@ -669,7 +669,7 @@ func (h *Handler) cancelCore(ctx fiber.Ctx) error {
 // them too.
 func (h *Handler) authorize(ctx fiber.Ctx, acct auth.Account, isRoot bool,
 	bucket, key string, isPut bool) error {
-	authCtx, stopSvc := svcCtx(ctx.RequestCtx(), h.svc.Context())
+	authCtx, stopSvc := svcCtx(ctx.Context(), h.svc.Context())
 	defer stopSvc()
 	acl, err := h.be.GetBucketAcl(authCtx,
 		&s3.GetBucketAclInput{Bucket: &bucket})

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/logger"
@@ -29,6 +30,8 @@ import (
 	"github.com/versity/versitygw/s3api/middlewares"
 	"github.com/versity/versitygw/s3api/utils"
 )
+
+const shutDownDuration = time.Second * 10
 
 // Server is the static website hosting endpoint.
 type Server struct {
@@ -100,7 +103,7 @@ func WithTrustedProxies(trusted utils.TrustedProxies) Option {
 //   - Host "blog.<domain>" resolves to bucket "blog"
 //   - Host "<domain>" (apex, no subdomain) resolves to bucket "<domain>"
 func NewServer(be backend.Backend, domain string, opts ...Option) *Server {
-	app := fiber.NewWithCustomCtx(httpctx.NewCtx, fiber.Config{
+	app := httpctx.NewApp(fiber.Config{
 		AppName:      "versitygw-website",
 		ServerHeader: "VERSITYGW",
 	})
@@ -202,7 +205,8 @@ func (s *Server) ServeMultiPort(ports []string) error {
 	})
 }
 
-// Shutdown gracefully shuts down the server.
+// Shutdown stops accepting connections and waits up to shutDownDuration for
+// the open requests to finish. Those still running then are canceled.
 func (s *Server) Shutdown() error {
-	return s.app.Shutdown()
+	return s.app.ShutdownWithTimeout(shutDownDuration)
 }
