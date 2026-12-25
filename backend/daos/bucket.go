@@ -141,6 +141,9 @@ func (d *Daos) bucketAlreadyExists(ctx context.Context, bucket string) error {
 }
 
 func (d *Daos) DeleteBucket(_ context.Context, bucket string) error {
+	gate := d.coord.bucketLock(bucket)
+	gate.Lock()
+	defer gate.Unlock()
 	if err := d.bucketExists(bucket); err != nil {
 		return err
 	}

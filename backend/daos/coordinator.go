@@ -137,6 +137,7 @@ type recoveryRec struct {
 type coord struct {
 	ns       namespace
 	uploads  uploadLocks
+	buckets  [64]sync.RWMutex
 	mu       sync.Mutex // guards all below
 	keys     map[string]*keyRec
 	recovery map[string]*recoveryRec // operations that did not finish, by id
@@ -149,6 +150,16 @@ func newCoord() *coord {
 		recovery: map[string]*recoveryRec{},
 		hold:     map[string]bool{},
 	}
+}
+
+// bucketLock picks the lock of a bucket. An operation that moves an
+// object aside holds it shared until it has committed or put the
+// object back. DeleteBucket holds it exclusively, so that it does not
+// take the bucket for empty in between.
+func (c *coord) bucketLock(bucket string) *sync.RWMutex {
+	h := fnv.New32a()
+	h.Write([]byte(bucket))
+	return &c.buckets[h.Sum32()%uint32(len(c.buckets))]
 }
 
 // canonicalKey is the path of an object, which is the same for every spelling of

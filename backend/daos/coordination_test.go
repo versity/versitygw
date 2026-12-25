@@ -17,11 +17,14 @@ package daos
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -215,4 +218,99 @@ func plantFile(fs FS, p string) error {
 		return err
 	}
 	return fs.Release(obj)
+}
+
+// retireHookFS calls hook once, right after a file was moved aside.
+type retireHookFS struct {
+	FS
+	hook func()
+}
+
+func (r *retireHookFS) Move(src, dst string) error {
+	err := r.FS.Move(src, dst)
+	if hook := r.hook; hook != nil && err == nil && strings.Contains(dst, "/retire-") {
+		r.hook = nil
+		hook()
+	}
+	return err
+}
+
+// deleteBucketMidway starts a bucket deletion once d has moved a file aside,
+// and gives it time to finish before d goes on. The returned function waits
+// for its result.
+func deleteBucketMidway(d *Daos) func() error {
+	done := make(chan error, 1)
+	d.fs = &retireHookFS{FS: d.fs, hook: func() {
+		go func() { done <- d.DeleteBucket(context.Background(), "bucket") }()
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}}
+	return func() error { return <-done }
+}
+
+// While an object is being replaced, its bucket holds only temporary files. A
+// bucket deletion must not take it for empty.
+func TestBucketDeletionDuringAnOverwrite(t *testing.T) {
+	d, _ := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	result := deleteBucketMidway(d)
+	putBody(t, d, "obj", []byte("new"))
+	if err := result(); !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "bucket")) {
+		t.Fatalf("bucket deletion = %v", err)
+	}
+}
+
+// DeleteBucket and the operations that move an object aside exclude each other.
+func TestBucketLockIsHeld(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	gate := d.coord.bucketLock("bucket")
+	moved := 0
+	held := func() {
+		moved++
+		if gate.TryLock() {
+			gate.Unlock()
+			t.Error("an object is moved aside without the lock")
+		}
+	}
+	d.fs = &retireHookFS{FS: fs, hook: held}
+	putBody(t, d, "obj", []byte("new"))
+	d.fs = &retireHookFS{FS: fs, hook: held}
+	if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("obj"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if moved != 2 {
+		t.Fatalf("%d objects moved aside", moved)
+	}
+	list := &listHookFS{FS: fs, hook: func() {
+		if gate.TryRLock() {
+			gate.RUnlock()
+			t.Error("DeleteBucket does not hold the lock alone")
+		}
+	}}
+	d.fs = list
+	_ = d.DeleteBucket(context.Background(), "bucket")
+	if list.hook != nil {
+		t.Fatal("DeleteBucket did not list the bucket")
+	}
+}
+
+// listHookFS calls hook once, when a directory is listed.
+type listHookFS struct {
+	FS
+	hook func()
+}
+
+func (l *listHookFS) ReadDir(p string) ([]Info, error) {
+	if hook := l.hook; hook != nil {
+		l.hook = nil
+		hook()
+	}
+	return l.FS.ReadDir(p)
 }

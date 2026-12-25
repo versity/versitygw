@@ -50,6 +50,9 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 		return st, err
 	}
 
+	gate := d.coord.bucketLock(bucket)
+	gate.RLock()
+	defer gate.RUnlock()
 	stripe := d.coord.ns.stripeFor(bucket, key)
 	stripe.Lock()
 	defer stripe.Unlock()
@@ -126,6 +129,9 @@ func (d *Daos) deleteFile(bucket, key string) error {
 		return err
 	}
 
+	gate := d.coord.bucketLock(bucket)
+	gate.RLock()
+	defer gate.RUnlock()
 	stripe := d.coord.ns.stripeFor(bucket, key)
 	stripe.Lock()
 	defer stripe.Unlock()
