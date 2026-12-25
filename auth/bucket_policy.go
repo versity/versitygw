@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/versity/versitygw/internal/condition"
 	"github.com/versity/versitygw/s3err"
@@ -61,6 +62,12 @@ const (
 	policyErrInvalidConditionKey     = policyErr("Policy has an invalid condition key")
 	policyErrConditionActionMismatch = policyErr("Conditions do not apply to combination of actions and resources in statement")
 	policyErrInvalidIPCondition      = policyErr("Invalid IP address in Conditions")
+	policyErrInvalidSyntax           = policyErr("Invalid policy syntax.")
+	policyErrMissingResource         = policyErr("Statement is missing required element")
+	policyErrAllowNotPrincipal       = policyErr("Allow with NotPrincipal is not allowed.")
+	policyErrEmptyPrincipal          = policyErr("Missing required field Principal cannot be empty!")
+	policyErrEmptyNotPrincipal       = policyErr("Missing required field NotPrincipal cannot be empty!")
+	policyErrEmptyNotAction          = policyErr("Missing required field NotAction cannot be empty!")
 	policyErrTooLarge                = policyErr("Normalized policy document exceeds the maximum allowed size of 20480 bytes")
 )
 
@@ -196,12 +203,18 @@ func (bp *BucketPolicy) IsPublic() bool {
 	return false
 }
 
+// BucketPolicyItem is one statement of a bucket policy. Principal, Action
+// and Resource are each written either as such, covering what they name, or
+// in their Not form, covering everything but what they name.
 type BucketPolicyItem struct {
-	Effect     BucketPolicyAccessType `json:"Effect"`
-	Principals Principals             `json:"Principal"`
-	Actions    Actions                `json:"Action"`
-	Resources  Resources              `json:"Resource"`
-	Condition  json.RawMessage        `json:"Condition,omitempty"`
+	Effect        BucketPolicyAccessType `json:"Effect"`
+	Principals    Principals             `json:"Principal"`
+	NotPrincipals NotPrincipals          `json:"NotPrincipal"`
+	Actions       Actions                `json:"Action"`
+	NotActions    NotActions             `json:"NotAction"`
+	Resources     Resources              `json:"Resource"`
+	NotResources  NotResources           `json:"NotResource"`
+	Condition     json.RawMessage        `json:"Condition,omitempty"`
 }
 
 func (bpi *BucketPolicyItem) Validate(bucket string, iam IAMService) error {
@@ -211,8 +224,23 @@ func (bpi *BucketPolicyItem) Validate(bucket string, iam IAMService) error {
 	if err := bpi.Principals.Validate(iam); err != nil {
 		return err
 	}
+	if err := bpi.NotPrincipals.Validate(iam); err != nil {
+		return err
+	}
+	if len(bpi.Resources) == 0 && len(bpi.NotResources) == 0 {
+		return policyErrMissingResource
+	}
+	if err := bpi.NotActions.Validate(); err != nil {
+		return err
+	}
 	if err := bpi.Resources.Validate(bucket); err != nil {
 		return err
+	}
+	if err := bpi.NotResources.Validate(bucket); err != nil {
+		return err
+	}
+	if len(bpi.NotActions) > 0 || len(bpi.NotResources) > 0 {
+		return bpi.validateNotElements(bucket)
 	}
 
 	// Condition applicability is checked before the action/resource-type
@@ -244,6 +272,43 @@ func (bpi *BucketPolicyItem) Validate(bucket string, iam IAMService) error {
 	return nil
 }
 
+// validateNotElements checks the actions and the Condition of a statement
+// with a NotAction or a NotResource against the resources it covers, which
+// S3 requires them to apply to.
+func (bpi *BucketPolicyItem) validateNotElements(bucket string) error {
+	coversBucket, coversObjects := bpi.Resources.ContainsBucketPattern(), bpi.Resources.ContainsObjectPattern()
+	if len(bpi.NotResources) > 0 {
+		coversBucket, coversObjects = bpi.NotResources.leaves(bucket)
+	}
+
+	// the actions that can be made on what the statement covers
+	var applicable []Action
+	for action := range supportedActionList {
+		_, isObjectAction := supportedObjectActionList[action]
+		if action != AllActions && (isObjectAction && coversObjects || !isObjectAction && coversBucket) {
+			applicable = append(applicable, action)
+		}
+	}
+
+	if len(bpi.NotActions) > 0 {
+		// S3 knows actions the gateway doesn't, so a NotAction naming every
+		// action known here is still a valid one.
+		return validateNotActionCondition(bpi.Condition, slices.DeleteFunc(applicable, bpi.NotActions.FindMatch))
+	}
+
+	conditionErr := validateBucketPolicyCondition(bpi.Condition, bpi.Actions)
+	if conditionErr != nil && conditionErr != policyErrConditionActionMismatch {
+		return conditionErr
+	}
+	for pattern := range bpi.Actions {
+		// a wildcard applies when any of the actions it stands for does
+		if !slices.ContainsFunc(applicable, func(action Action) bool { return action.Match(pattern) }) {
+			return policyErrResourceMismatch
+		}
+	}
+	return conditionErr
+}
+
 // findMatch reports whether the statement's principal/action/resource cover
 // this request, and — only when they do — whether its Condition block holds
 // against condCtx. matched is only meaningful when evaluable is true; see
@@ -254,7 +319,7 @@ func (bpi *BucketPolicyItem) Validate(bucket string, iam IAMService) error {
 // Deny and to fail in an Allow, so not knowing them can only refuse a
 // request that knowing them might have let through, never the reverse.
 func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource string, condCtx map[string][]string, unknownKeys []string, version PolicyVersion, normalizeObjectKey objectKeyNormalizer) (matched bool, evaluable bool) {
-	if !(bpi.matchesPrincipal(acc) && bpi.Actions.FindMatch(action) && bpi.Resources.FindMatch(resource, normalizeObjectKey)) {
+	if !(bpi.matchesPrincipal(acc) && bpi.matchesAction(action) && bpi.matchesResource(resource, normalizeObjectKey)) {
 		return false, true
 	}
 	if len(unknownKeys) > 0 {
@@ -263,9 +328,57 @@ func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource stri
 	return condition.Evaluate(bpi.Condition, condCtx, string(version))
 }
 
-// matchesPrincipal reports whether this statement's Principal element
-// covers acc, given what this statement's Effect makes of an account-level
-// match.
+// matchesElement decides whether a statement covers a request by one of its
+// elements, which it carries as such, in its Not form, or not at all.
+// matched is whether the request is among what the element names, excluded
+// whether it is among what the Not form names. An element carried in neither
+// form covers nothing.
+//
+// S3 refuses a statement carrying both forms, and so does PutBucketPolicy,
+// but one stored before the gateway knew the Not forms may. It is read the
+// way that lets less through: an Allow covers what both forms cover, a Deny
+// what either does.
+func (bpi *BucketPolicyItem) matchesElement(has, matched, hasNot, excluded bool) bool {
+	switch {
+	case !hasNot:
+		return matched
+	case !has:
+		return !excluded
+	case bpi.Effect == BucketPolicyAccessTypeDeny:
+		return matched || !excluded
+	default:
+		return matched && !excluded
+	}
+}
+
+// matchesAction reports whether the statement's Action or NotAction covers
+// action.
+func (bpi *BucketPolicyItem) matchesAction(action Action) bool {
+	return bpi.matchesElement(len(bpi.Actions) > 0, bpi.Actions.FindMatch(action),
+		len(bpi.NotActions) > 0, bpi.NotActions.FindMatch(action))
+}
+
+// matchesResource reports whether the statement's Resource or NotResource
+// covers resource.
+func (bpi *BucketPolicyItem) matchesResource(resource string, normalizeObjectKey objectKeyNormalizer) bool {
+	return bpi.matchesElement(len(bpi.Resources) > 0, bpi.Resources.FindMatch(resource, normalizeObjectKey),
+		len(bpi.NotResources) > 0, bpi.NotResources.FindMatch(resource, normalizeObjectKey))
+}
+
+// matchesPrincipals is matchesElement for the Principal element. An Allow
+// naming nobody but whom it excludes is refused by S3 and PutBucketPolicy
+// alike, since it would grant access to anonymous callers too, so a stored
+// one grants nothing.
+func (bpi *BucketPolicyItem) matchesPrincipals(matched, excluded bool) bool {
+	if bpi.Effect != BucketPolicyAccessTypeDeny && len(bpi.Principals) == 0 {
+		return false
+	}
+	return bpi.matchesElement(len(bpi.Principals) > 0, matched, len(bpi.NotPrincipals) > 0, excluded)
+}
+
+// matchesPrincipal reports whether this statement's Principal or
+// NotPrincipal element covers acc, given what this statement's Effect makes
+// of an account-level match.
 //
 // A statement naming the account — its root ARN, or the bare account id —
 // only delegates to the account: it says the account's own IAM may grant
@@ -278,14 +391,20 @@ func (bpi *BucketPolicyItem) findMatch(acc Account, action Action, resource stri
 // Deny is not symmetric with that: a statement denying the account denies
 // every principal in it outright, delegating nothing.
 func (bpi *BucketPolicyItem) matchesPrincipal(acc Account) bool {
+	var matched bool
 	switch bpi.Principals.matchFor(acc) {
 	case principalDirectMatch:
-		return true
+		matched = true
 	case principalAccountMatch:
-		return bpi.Effect == BucketPolicyAccessTypeDeny
-	default:
-		return false
+		matched = bpi.Effect == BucketPolicyAccessTypeDeny
 	}
+	return bpi.matchesPrincipals(matched, bpi.NotPrincipals.excludes(acc))
+}
+
+// matchesAnonymous reports whether this statement's Principal or
+// NotPrincipal element covers an anonymous caller, whom only "*" names.
+func (bpi *BucketPolicyItem) matchesAnonymous() bool {
+	return bpi.matchesPrincipals(bpi.Principals.isPublic(), bpi.NotPrincipals.excludesEveryone())
 }
 
 // isPublicFor checks if the bucket policy statement grants public access
@@ -294,7 +413,7 @@ func (bpi *BucketPolicyItem) matchesPrincipal(acc Account) bool {
 // Condition is evaluated with whatever request-derived keys condCtx carries;
 // there is no caller identity to resolve for an anonymous request
 func (bpi *BucketPolicyItem) isPublicFor(resource string, action Action, condCtx map[string][]string, version PolicyVersion, normalizeObjectKey objectKeyNormalizer) (matched bool, evaluable bool) {
-	if !(bpi.Principals.isPublic() && bpi.Actions.FindMatch(action) && bpi.Resources.FindMatch(resource, normalizeObjectKey)) {
+	if !(bpi.matchesAnonymous() && bpi.matchesAction(action) && bpi.matchesResource(resource, normalizeObjectKey)) {
 		return false, true
 	}
 	return condition.Evaluate(bpi.Condition, condCtx, string(version))
@@ -338,6 +457,9 @@ func ValidatePolicyDocument(policyBin []byte, bucket string, iam IAMService) err
 	var normalized bytes.Buffer
 	if json.Compact(&normalized, policyBin) == nil && normalized.Len() > maxNormalizedPolicyBytes {
 		return ErrPolicyTooLarge
+	}
+	if err := validatePolicyElements(policyBin); err != nil {
+		return getMalformedPolicyError(err)
 	}
 	policy, err := ParsePolicyDocument(policyBin)
 	if err != nil {

@@ -470,3 +470,124 @@ func getObjectDenied(p *s3IAMPrincipal, bucket, key string, want s3err.S3Error) 
 	_, err := p.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
 	return checkApiErr(err, want)
 }
+
+// S3IAMPrincipal_not_principal_forms covers what a NotPrincipal may name: it
+// resolves the way a Principal does, except that the wildcard may be listed
+// next to other principals.
+func S3IAMPrincipal_not_principal_forms(s *S3Conf) error {
+	testName := "S3IAMPrincipal_not_principal_forms"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		roleName, roleCleanup, err := newS3IAMBareRole(root)
+		if err != nil {
+			return err
+		}
+		defer roleCleanup()
+
+		put := func(notPrincipal any) error {
+			return putBucketPolicyDoc(s, bucket, bucketStatement{
+				Effect: "Deny", NotPrincipal: notPrincipal, Action: actS3GetObject, Resource: objectsArn(bucket),
+			})
+		}
+
+		for _, notPrincipal := range []any{
+			"*",
+			map[string]any{"AWS": "*"},
+			map[string]any{"AWS": user.arn},
+			map[string]any{"AWS": roleArnFor(roleName)},
+			map[string]any{"AWS": assumedRoleArnFor(roleName, "any-session-name")},
+			map[string]any{"AWS": accountArn()},
+			map[string]any{"AWS": testAccountID},
+			map[string]any{"AWS": []string{user.arn, accountArn()}},
+			map[string]any{"AWS": []string{"*", user.arn}},
+			map[string]any{"AWS": []string{testAccountID, "*"}},
+		} {
+			if err := put(notPrincipal); err != nil {
+				return fmt.Errorf("%v: expected the policy to be accepted: %w", notPrincipal, err)
+			}
+		}
+
+		for _, name := range []any{
+			user.conf.awsID,
+			userArnFor("no-such-user"),
+			user.arn[:len(user.arn)-2] + "*",
+			[]string{user.arn, userArnFor("no-such-user")},
+			[]string{"*", userArnFor("no-such-user")},
+			[]string{"", user.arn},
+		} {
+			err := put(map[string]any{"AWS": name})
+			if err := checkApiErr(err, wantInvalidPrincipal()); err != nil {
+				return fmt.Errorf("%v: %w", name, err)
+			}
+		}
+		return nil
+	})
+}
+
+// S3IAMPrincipal_not_principal_exempts_only_the_named_user verifies whom a
+// Deny with a NotPrincipal leaves alone: a user named by its own ARN and
+// nobody else. Naming the account exempts its root user, not the users in
+// it, though a Principal naming the account covers them all.
+func S3IAMPrincipal_not_principal_exempts_only_the_named_user(s *S3Conf) error {
+	testName := "S3IAMPrincipal_not_principal_exempts_only_the_named_user"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if err := putObjectAsRoot(s, bucket, "obj"); err != nil {
+			return err
+		}
+
+		// One is granted access by its identity policy, the other by the
+		// bucket policy: the Deny overrides both.
+		user1, cleanup1, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: objectsArn(bucket)}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup1()
+		user2, cleanup2, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup2()
+		roleName, roleCleanup, err := newS3IAMBareRole(root)
+		if err != nil {
+			return err
+		}
+		defer roleCleanup()
+
+		var scenarios []policyScenario
+		for _, tc := range []struct {
+			name         string
+			notPrincipal any
+			want1, want2 accessResult
+		}{
+			{"first user", user1.arn, accessAllowed, accessDeniedByPolicy},
+			{"second user", user2.arn, accessDeniedByPolicy, accessAllowed},
+			{"both users", []string{user1.arn, user2.arn}, accessAllowed, accessAllowed},
+			{"user and account", []string{user1.arn, accountArn()}, accessAllowed, accessDeniedByPolicy},
+			{"account", accountArn(), accessDeniedByPolicy, accessDeniedByPolicy},
+			{"account id", testAccountID, accessDeniedByPolicy, accessDeniedByPolicy},
+			{"role", roleArnFor(roleName), accessDeniedByPolicy, accessDeniedByPolicy},
+			{"everyone", "*", accessAllowed, accessAllowed},
+			{"everyone and a user", []string{"*", user1.arn}, accessAllowed, accessAllowed},
+		} {
+			scenarios = append(scenarios, policyScenario{
+				name: tc.name,
+				statements: []bucketStatement{
+					{Effect: "Allow", Principal: map[string]any{"AWS": user2.arn}, Action: actS3GetObject, Resource: objectsArn(bucket)},
+					{Effect: "Deny", NotPrincipal: map[string]any{"AWS": tc.notPrincipal}, Action: actS3GetObject, Resource: objectsArn(bucket)},
+				},
+				probes: []accessProbe{
+					{user1.asCaller(), actS3GetObject, "obj", tc.want1},
+					{user2.asCaller(), actS3GetObject, "obj", tc.want2},
+				},
+			})
+		}
+		return runPolicyScenarios(s, bucket, scenarios)
+	})
+}

@@ -1831,3 +1831,54 @@ func S3IAMSession_web_identity_session_on_s3(s *S3Conf) error {
 		return checkApiErr(err, wantImplicitDeny(session.arn, actS3PutObject, objectArn(bucket, "other")))
 	})
 }
+
+// S3IAMSession_bucket_policy_not_principal verifies which sessions a Deny
+// with a NotPrincipal leaves alone: only one whose own ARN and whose role's
+// ARN are both named. A role ARN alone exempts none of the role's sessions,
+// though as a Principal it names them all.
+func S3IAMSession_bucket_policy_not_principal(s *S3Conf) error {
+	testName := "S3IAMSession_bucket_policy_not_principal"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if err := putObjectAsRoot(s, bucket, "obj"); err != nil {
+			return err
+		}
+
+		session, cleanup, err := newRoleSession(root, s, nil, "")
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		other, err := anotherSessionOfRole(s, session)
+		if err != nil {
+			return err
+		}
+
+		var scenarios []policyScenario
+		for _, tc := range []struct {
+			name         string
+			notPrincipal []string
+			want         accessResult
+			wantOther    accessResult
+		}{
+			{"role", []string{roleArnFor(session.name)}, accessDeniedByPolicy, accessDeniedByPolicy},
+			{"role and account", []string{roleArnFor(session.name), accountArn()}, accessDeniedByPolicy, accessDeniedByPolicy},
+			{"session", []string{session.arn}, accessDeniedByPolicy, accessDeniedByPolicy},
+			{"session and account", []string{session.arn, accountArn()}, accessDeniedByPolicy, accessDeniedByPolicy},
+			{"session and role", []string{session.arn, roleArnFor(session.name)}, accessAllowed, accessDeniedByPolicy},
+			{"everyone", []string{"*"}, accessAllowed, accessAllowed},
+		} {
+			scenarios = append(scenarios, policyScenario{
+				name: tc.name,
+				statements: []bucketStatement{grantEverything(bucket), {
+					Effect: "Deny", NotPrincipal: map[string]any{"AWS": tc.notPrincipal},
+					Action: actS3GetObject, Resource: objectsArn(bucket),
+				}},
+				probes: []accessProbe{
+					{session.asCaller(), actS3GetObject, "obj", tc.want},
+					{other.asCaller(), actS3GetObject, "obj", tc.wantOther},
+				},
+			})
+		}
+		return runPolicyScenarios(s, bucket, scenarios)
+	})
+}

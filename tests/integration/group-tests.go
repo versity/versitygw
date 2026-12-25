@@ -846,6 +846,14 @@ func TestPutBucketPolicy(ts *TestState) {
 	ts.Run(PutBucketPolicy_condition_invalid_ip)
 	ts.Run(PutBucketPolicy_normalized_size_limit)
 	ts.Run(PutBucketPolicy_body_size_limit)
+	ts.Run(PutBucketPolicy_missing_required_element)
+	ts.Run(PutBucketPolicy_unknown_element)
+	ts.Run(PutBucketPolicy_duplicate_element)
+	ts.Run(PutBucketPolicy_invalid_not_principal)
+	ts.Run(PutBucketPolicy_invalid_not_action)
+	ts.Run(PutBucketPolicy_invalid_not_resource)
+	ts.Run(PutBucketPolicy_not_elements_success)
+	ts.Run(PutBucketPolicy_not_elements_condition)
 }
 
 func TestGetBucketPolicy(ts *TestState) {
@@ -858,6 +866,7 @@ func TestGetBucketPolicyStatus(ts *TestState) {
 	ts.Run(GetBucketPolicyStatus_non_existing_bucket)
 	ts.Run(GetBucketPolicyStatus_no_such_bucket_policy)
 	ts.Run(GetBucketPolicyStatus_success)
+	ts.Run(GetBucketPolicyStatus_not_elements)
 }
 
 func TestDeleteBucketPolicy(ts *TestState) {
@@ -2096,10 +2105,12 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMAccessControl_post_object_tagging_identity_policy)
 	ts.Run(S3IAMAccessControl_post_object_lock_identity_policy)
 	ts.Run(S3IAMAccessControl_identity_policy_not_action_and_not_resource)
+	ts.Run(S3IAMAccessControl_identity_policy_not_action_and_not_resource_deny)
 	ts.Run(S3IAMAccessControl_identity_policy_explicit_deny_wins)
 	ts.Run(S3IAMAccessControl_multiple_inline_policies_combine)
 	ts.Run(S3IAMAccessControl_bucket_policy_allows_without_identity_policy)
 	ts.Run(S3IAMAccessControl_bucket_policy_explicit_deny)
+	ts.Run(S3IAMAccessControl_bucket_policy_not_action_and_not_resource)
 	ts.Run(S3IAMAccessControl_policy_combinations)
 	ts.Run(S3IAMAccessControl_copy_object_requires_both_sides)
 	ts.Run(S3IAMAccessControl_put_object_tagging_split_sources)
@@ -2152,6 +2163,8 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMPrincipal_role_arn_does_not_match_a_user)
 	ts.Run(S3IAMPrincipal_deleted_user_arn_rejected)
 	ts.Run(S3IAMPrincipal_wildcard_grants_everyone)
+	ts.Run(S3IAMPrincipal_not_principal_forms)
+	ts.Run(S3IAMPrincipal_not_principal_exempts_only_the_named_user)
 	ts.Run(S3IAMSession_role_policy_allows)
 	ts.Run(S3IAMSession_role_without_policy_denied)
 	ts.Run(S3IAMSession_role_policy_explicit_deny_wins)
@@ -2165,6 +2178,7 @@ func TestS3IAMAccessControl(ts *TestState) {
 	ts.Run(S3IAMSession_bucket_policy_allows_without_role_policy)
 	ts.Run(S3IAMSession_bucket_policy_role_arn_covers_every_session)
 	ts.Run(S3IAMSession_bucket_policy_names_one_session)
+	ts.Run(S3IAMSession_bucket_policy_not_principal)
 	ts.Run(S3IAMSession_bucket_policy_account_delegates)
 	ts.Run(S3IAMSession_bucket_policy_session_principal_forms)
 	ts.Run(S3IAMSession_session_policy_filters_bucket_policy_grant)
@@ -2305,6 +2319,12 @@ func TestAccessControl(ts *TestState) {
 	ts.Run(AccessControl_bucket_policy_condition_s3_authType_deny)
 	ts.Run(AccessControl_bucket_policy_condition_s3_authType_values)
 	ts.Run(AccessControl_bucket_policy_condition_s3_signatureAge)
+	ts.Run(AccessControl_bucket_policy_not_principal)
+	ts.Run(AccessControl_bucket_policy_not_principal_overrides_acl)
+	ts.Run(AccessControl_bucket_policy_not_action)
+	ts.Run(AccessControl_bucket_policy_not_resource)
+	ts.Run(AccessControl_bucket_policy_not_resource_delete_objects)
+	ts.Run(AccessControl_bucket_policy_not_elements_combined)
 	ts.Run(AccessControl_owner_deny_only_policy_keeps_access)
 	ts.Run(AccessControl_owner_policy_lockout_protection)
 	ts.Run(AccessControl_acl_grant_with_bucket_policy)
@@ -2324,6 +2344,7 @@ func TestPublicBuckets(ts *TestState) {
 	}
 	ts.Run(PublicBucket_public_acl)
 	ts.Run(PublicBucket_policy_deny_overrides_public_acl)
+	ts.Run(PublicBucket_policy_not_elements)
 	ts.Run(PublicBucket_post_object_policy)
 	ts.Run(PublicBucket_post_object_policy_deny_overrides_public_acl)
 	ts.Run(PublicBucket_bucket_policy_condition_signature_keys)
@@ -2753,10 +2774,12 @@ func GetIntTests() IntTests {
 		"S3IAMAccessControl_post_object_tagging_identity_policy":                           S3IAMAccessControl_post_object_tagging_identity_policy,
 		"S3IAMAccessControl_post_object_lock_identity_policy":                              S3IAMAccessControl_post_object_lock_identity_policy,
 		"S3IAMAccessControl_identity_policy_not_action_and_not_resource":                   S3IAMAccessControl_identity_policy_not_action_and_not_resource,
+		"S3IAMAccessControl_identity_policy_not_action_and_not_resource_deny":              S3IAMAccessControl_identity_policy_not_action_and_not_resource_deny,
 		"S3IAMAccessControl_identity_policy_explicit_deny_wins":                            S3IAMAccessControl_identity_policy_explicit_deny_wins,
 		"S3IAMAccessControl_multiple_inline_policies_combine":                              S3IAMAccessControl_multiple_inline_policies_combine,
 		"S3IAMAccessControl_bucket_policy_allows_without_identity_policy":                  S3IAMAccessControl_bucket_policy_allows_without_identity_policy,
 		"S3IAMAccessControl_bucket_policy_explicit_deny":                                   S3IAMAccessControl_bucket_policy_explicit_deny,
+		"S3IAMAccessControl_bucket_policy_not_action_and_not_resource":                     S3IAMAccessControl_bucket_policy_not_action_and_not_resource,
 		"S3IAMAccessControl_policy_combinations":                                           S3IAMAccessControl_policy_combinations,
 		"S3IAMAccessControl_copy_object_requires_both_sides":                               S3IAMAccessControl_copy_object_requires_both_sides,
 		"S3IAMAccessControl_put_object_tagging_split_sources":                              S3IAMAccessControl_put_object_tagging_split_sources,
@@ -2792,6 +2815,7 @@ func GetIntTests() IntTests {
 		"S3IAMAccessControl_inactive_and_deleted_credentials":                              S3IAMAccessControl_inactive_and_deleted_credentials,
 		"S3IAMSession_bucket_policy_role_arn_covers_every_session":                         S3IAMSession_bucket_policy_role_arn_covers_every_session,
 		"S3IAMSession_bucket_policy_names_one_session":                                     S3IAMSession_bucket_policy_names_one_session,
+		"S3IAMSession_bucket_policy_not_principal":                                         S3IAMSession_bucket_policy_not_principal,
 		"S3IAMSession_bucket_policy_account_delegates":                                     S3IAMSession_bucket_policy_account_delegates,
 		"S3IAMSession_bucket_policy_session_principal_forms":                               S3IAMSession_bucket_policy_session_principal_forms,
 		"S3IAMPrincipal_accepted_forms":                                                    S3IAMPrincipal_accepted_forms,
@@ -2803,6 +2827,8 @@ func GetIntTests() IntTests {
 		"S3IAMPrincipal_role_arn_does_not_match_a_user":                                    S3IAMPrincipal_role_arn_does_not_match_a_user,
 		"S3IAMPrincipal_deleted_user_arn_rejected":                                         S3IAMPrincipal_deleted_user_arn_rejected,
 		"S3IAMPrincipal_wildcard_grants_everyone":                                          S3IAMPrincipal_wildcard_grants_everyone,
+		"S3IAMPrincipal_not_principal_forms":                                               S3IAMPrincipal_not_principal_forms,
+		"S3IAMPrincipal_not_principal_exempts_only_the_named_user":                         S3IAMPrincipal_not_principal_exempts_only_the_named_user,
 		"S3IAMAccessControl_access_key_last_used_records_s3":                               S3IAMAccessControl_access_key_last_used_records_s3,
 		"Authentication_invalid_auth_header":                                               Authentication_invalid_auth_header,
 		"Authentication_unsupported_signature_version":                                     Authentication_unsupported_signature_version,
@@ -3984,6 +4010,14 @@ func GetIntTests() IntTests {
 		"PutBucketPolicy_any_char_match":                                                   PutBucketPolicy_any_char_match,
 		"PutBucketPolicy_normalized_size_limit":                                            PutBucketPolicy_normalized_size_limit,
 		"PutBucketPolicy_body_size_limit":                                                  PutBucketPolicy_body_size_limit,
+		"PutBucketPolicy_missing_required_element":                                         PutBucketPolicy_missing_required_element,
+		"PutBucketPolicy_unknown_element":                                                  PutBucketPolicy_unknown_element,
+		"PutBucketPolicy_duplicate_element":                                                PutBucketPolicy_duplicate_element,
+		"PutBucketPolicy_invalid_not_principal":                                            PutBucketPolicy_invalid_not_principal,
+		"PutBucketPolicy_invalid_not_action":                                               PutBucketPolicy_invalid_not_action,
+		"PutBucketPolicy_invalid_not_resource":                                             PutBucketPolicy_invalid_not_resource,
+		"PutBucketPolicy_not_elements_success":                                             PutBucketPolicy_not_elements_success,
+		"PutBucketPolicy_not_elements_condition":                                           PutBucketPolicy_not_elements_condition,
 		"PutBucketPolicy_version":                                                          PutBucketPolicy_version,
 		"PutBucketPolicy_success":                                                          PutBucketPolicy_success,
 		"PutBucketPolicy_status":                                                           PutBucketPolicy_status,
@@ -3999,6 +4033,7 @@ func GetIntTests() IntTests {
 		"GetBucketPolicyStatus_non_existing_bucket":                                        GetBucketPolicyStatus_non_existing_bucket,
 		"GetBucketPolicyStatus_no_such_bucket_policy":                                      GetBucketPolicyStatus_no_such_bucket_policy,
 		"GetBucketPolicyStatus_success":                                                    GetBucketPolicyStatus_success,
+		"GetBucketPolicyStatus_not_elements":                                               GetBucketPolicyStatus_not_elements,
 		"DeleteBucketPolicy_non_existing_bucket":                                           DeleteBucketPolicy_non_existing_bucket,
 		"DeleteBucketPolicy_remove_before_setting":                                         DeleteBucketPolicy_remove_before_setting,
 		"DeleteBucketPolicy_success":                                                       DeleteBucketPolicy_success,
@@ -4300,6 +4335,12 @@ func GetIntTests() IntTests {
 		"AccessControl_bucket_policy_condition_s3_authType_deny":                           AccessControl_bucket_policy_condition_s3_authType_deny,
 		"AccessControl_bucket_policy_condition_s3_authType_values":                         AccessControl_bucket_policy_condition_s3_authType_values,
 		"AccessControl_bucket_policy_condition_s3_signatureAge":                            AccessControl_bucket_policy_condition_s3_signatureAge,
+		"AccessControl_bucket_policy_not_principal":                                        AccessControl_bucket_policy_not_principal,
+		"AccessControl_bucket_policy_not_principal_overrides_acl":                          AccessControl_bucket_policy_not_principal_overrides_acl,
+		"AccessControl_bucket_policy_not_action":                                           AccessControl_bucket_policy_not_action,
+		"AccessControl_bucket_policy_not_resource":                                         AccessControl_bucket_policy_not_resource,
+		"AccessControl_bucket_policy_not_resource_delete_objects":                          AccessControl_bucket_policy_not_resource_delete_objects,
+		"AccessControl_bucket_policy_not_elements_combined":                                AccessControl_bucket_policy_not_elements_combined,
 		"AccessControl_owner_deny_only_policy_keeps_access":                                AccessControl_owner_deny_only_policy_keeps_access,
 		"AccessControl_owner_policy_lockout_protection":                                    AccessControl_owner_policy_lockout_protection,
 		"AccessControl_acl_grant_with_bucket_policy":                                       AccessControl_acl_grant_with_bucket_policy,
@@ -4309,6 +4350,7 @@ func GetIntTests() IntTests {
 		"PublicBucket_public_object_policy":                                                PublicBucket_public_object_policy,
 		"PublicBucket_public_acl":                                                          PublicBucket_public_acl,
 		"PublicBucket_policy_deny_overrides_public_acl":                                    PublicBucket_policy_deny_overrides_public_acl,
+		"PublicBucket_policy_not_elements":                                                 PublicBucket_policy_not_elements,
 		"PublicBucket_post_object_policy":                                                  PublicBucket_post_object_policy,
 		"PublicBucket_post_object_policy_deny_overrides_public_acl":                        PublicBucket_post_object_policy_deny_overrides_public_acl,
 		"PublicBucket_bucket_policy_condition_signature_keys":                              PublicBucket_bucket_policy_condition_signature_keys,
