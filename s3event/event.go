@@ -36,6 +36,9 @@ type EventMeta struct {
 	ObjectSize  int64
 	ObjectETag  *string
 	VersionId   *string
+	// ObjectKey is set when the key is not part of the request path,
+	// as in browser-based POST uploads.
+	ObjectKey string
 }
 
 type EventSchema struct {
@@ -154,6 +157,9 @@ func createEventSchema(ctx fiber.Ctx, meta EventMeta, configId ConfigurationId) 
 	if len(path) > 1 {
 		bucket, object = path[1], strings.Join(path[2:], "/")
 	}
+	if meta.ObjectKey != "" {
+		object = meta.ObjectKey
+	}
 
 	acc := utils.ContextKeyAccount.Get(ctx).(auth.Account)
 
@@ -172,8 +178,8 @@ func createEventSchema(ctx fiber.Ctx, meta EventMeta, configId ConfigurationId) 
 					SourceIPAddress: utils.ClientIP(ctx),
 				},
 				ResponseElements: EventResponseElements{
-					RequestId: ctx.Get("X-Amz-Request-Id"),
-					HostId:    ctx.Get("X-Amz-Id-2"),
+					RequestId: utils.RequestID(ctx),
+					HostId:    utils.HostID(ctx),
 				},
 				S3: EventS3Data{
 					S3SchemaVersion: "1.0",
@@ -183,7 +189,7 @@ func createEventSchema(ctx fiber.Ctx, meta EventMeta, configId ConfigurationId) 
 						OwnerIdentity: EventUserIdentity{
 							PrincipalId: meta.BucketOwner,
 						},
-						Arn: fmt.Sprintf("arn:aws:s3:::%v", strings.Join(path, "/")),
+						Arn: fmt.Sprintf("arn:aws:s3:::%v", bucket),
 					},
 					Object: EventObjectData{
 						Key:       object,

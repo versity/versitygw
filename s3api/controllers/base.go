@@ -198,6 +198,7 @@ type MetaOptions struct {
 	BucketOwner   string
 	ObjectSize    int64
 	ObjectCount   int64
+	ObjectKey     string
 	EventName     s3event.EventType
 	ObjectETag    *string
 	VersionId     *string
@@ -355,6 +356,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 			ObjectETag:  opts.ObjectETag,
 			VersionId:   opts.VersionId,
 			EventName:   opts.EventName,
+			ObjectKey:   opts.ObjectKey,
 		})
 	}
 
