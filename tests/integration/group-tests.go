@@ -401,6 +401,7 @@ func TestListObjectVersions_VD(ts *TestState) {
 	ts.Run(ListObjectVersions_VD_success)
 	ts.Run(ListObjectVersions_VD_key_marker)
 	ts.Run(ListObjectVersions_VD_max_keys_0)
+	ts.Run(ListObjectVersions_invalid_version_id_marker)
 }
 
 func TestDeleteObject(ts *TestState) {
@@ -2452,6 +2453,7 @@ func TestVersioning(ts *TestState) {
 	// ListObjectVersions
 	ts.Run(ListObjectVersions_non_existing_bucket)
 	ts.Run(ListObjectVersions_negative_max_keys)
+	ts.Run(ListObjectVersions_invalid_version_id_marker)
 	ts.Run(ListObjectVersions_max_keys_0)
 	ts.Run(ListObjectVersions_list_single_object_versions)
 	ts.Run(ListObjectVersions_list_multiple_object_versions)
@@ -4417,6 +4419,7 @@ func GetIntTests() IntTests {
 		"Versioning_DeleteObjects_conditional":                                             Versioning_DeleteObjects_conditional,
 		"ListObjectVersions_non_existing_bucket":                                           ListObjectVersions_non_existing_bucket,
 		"ListObjectVersions_negative_max_keys":                                             ListObjectVersions_negative_max_keys,
+		"ListObjectVersions_invalid_version_id_marker":                                     ListObjectVersions_invalid_version_id_marker,
 		"ListObjectVersions_max_keys_0":                                                    ListObjectVersions_max_keys_0,
 		"ListObjectVersions_list_single_object_versions":                                   ListObjectVersions_list_single_object_versions,
 		"ListObjectVersions_list_multiple_object_versions":                                 ListObjectVersions_list_multiple_object_versions,

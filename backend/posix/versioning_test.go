@@ -273,6 +273,32 @@ func TestLiveObjVersionIdObjectRemoved(t *testing.T) {
 	}
 }
 
+// TestValidateVersionId verifies that only "null" and valid ulids are taken as
+// version ids. An empty one stands for a version id that isn't specified.
+func TestValidateVersionId(t *testing.T) {
+	p := &Posix{}
+
+	id := ulid.Make().String()
+	for _, versionId := range []string{"", nullVersionId, id, strings.ToLower(id)} {
+		assert.NoError(t, p.validateVersionId(versionId), "versionId %q", versionId)
+	}
+
+	for _, versionId := range []string{
+		"invalid",
+		"NULL",
+		id[1:],
+		id + "0",
+		// the length of a ulid, but not its characters
+		"0" + strings.Repeat("!", ulid.EncodedSize-1),
+		"0/" + strings.Repeat(".", ulid.EncodedSize-2),
+		// more than 128 bits
+		"8" + id[1:],
+	} {
+		assert.Equal(t, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId),
+			p.validateVersionId(versionId), "versionId %q", versionId)
+	}
+}
+
 // TestVersionDirNotDir covers reading a version directory that fails with
 // ENOTDIR, which some shared filesystems return when another client removes
 // the directory. A regular file in place of the directory produces the same
