@@ -16,12 +16,15 @@
 
 source ./tests/commands/list_buckets.sh
 
+# seconds a gateway gets to answer each request of its status check
+STATUS_CHECK_TIMEOUT=10
+
 start_versity_process() {
   if ! check_param_count_ge "versity app index, command array" 2 $#; then
     exit 1
   fi
   local versity_app_index="$1" command_array=("${@:2}")
-  local log_file_name response process_id
+  local log_file_name response process_id start_time
 
   log_file_name="$(get_test_log_folder)/versity-${TEST_ID}-${versity_app_index}-$(uuidgen)"
   printf -v "VERSITY_LOG_FILE_${versity_app_index}" '%s' "$log_file_name"
@@ -31,11 +34,12 @@ start_versity_process() {
     log 2 "error building, logging, and/or running 'versitygw' executable: $response"
     return 1
   fi
-  process_id="$response"
+  read -r process_id start_time <<< "$response"
 
   printf -v "VERSITYGW_PID_${versity_app_index}" '%s' "$process_id"
+  printf -v "VERSITYGW_START_TIME_${versity_app_index}" '%s' "$start_time"
   log 4 "versitygw PID for ${versity_app_index}:  $process_id"
-  export VERSITYGW_PID_"${versity_app_index}"
+  export VERSITYGW_PID_"${versity_app_index}" VERSITYGW_START_TIME_"${versity_app_index}"
 
   return 0
 }
@@ -45,7 +49,7 @@ build_run_and_log_command() {
     return 1
   fi
   local process_number="$1" log_file="$2" command_array=("${@:3}")
-  local response full_command pid check_result
+  local response full_command pid start_time
 
   IFS=' ' read -r -a full_command <<< "${command_array[@]}"
   log 5 "versity command: ${full_command[*]}"
@@ -61,11 +65,15 @@ build_run_and_log_command() {
   "${full_command[@]}" >> "$log_file" 2>&1 &
 
   pid="$!"
+  start_time=$(get_process_start_time "$pid")
   if ! verify_process_started "$process_number" "$pid" "$log_file"; then
+    # the caller doesn't get the PID of a gateway that failed to start, so
+    # one that is only slow has to be stopped here
+    stop_versity_process "$pid" "$start_time"
     return 1
   fi
 
-  echo "$pid"
+  echo "$pid $start_time"
   return 0
 }
 
@@ -86,7 +94,8 @@ verify_process_started() {
     return 1
   fi
   local app_id="$1" pid="$2" log_file="$3"
-  local check_result process_running="false" proc_state params endpoint_url
+  local check_result process_running="false" proc_state endpoint_url
+  local params="MAX_TIME=$STATUS_CHECK_TIMEOUT"
 
   for ((check_num=1; check_num<=3; check_num++)); do
     sleep 1
@@ -97,9 +106,11 @@ verify_process_started() {
       proc_state=$(ps -p "$pid" -o state= 2>/dev/null | tr -d ' ')
       if [ "$app_id" == 2 ]; then
         endpoint_url="$(get_app_two_endpoint_url)"
-        params="AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID_TWO AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY_TWO AWS_ENDPOINT_URL=$endpoint_url"
+        params="MAX_TIME=$STATUS_CHECK_TIMEOUT AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID_TWO AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY_TWO AWS_ENDPOINT_URL=$endpoint_url"
       fi
-      if [ "$proc_state" != "Z" ] && list_buckets_rest "$params" "" >/dev/null; then
+      # the error is only reported if every check fails: the caller reads the
+      # PID from the output of a gateway that passed
+      if [ "$proc_state" != "Z" ] && check_result=$(list_buckets_rest "$params" "" 2>&1); then
         return 0
       fi
     fi
@@ -110,7 +121,7 @@ verify_process_started() {
   elif [[ "$proc_state" == "Z" ]]; then
     log 1 "versitygw process running in zombie state"
   else
-    log 1 "process running in state '$proc_state', but not communicating properly"
+    log 1 "process running in state '$proc_state', but not communicating properly: $check_result"
   fi
   if [[ -n "$log_file" ]]; then
     log 1 "log data: '$(cat "$log_file")'"
@@ -250,7 +261,7 @@ run_versity_app() {
     log 1 "unrecognized backend type $BACKEND"
     return 1
   fi
-  printf '%s %s\n' "$VERSITYGW_PID_1" "$VERSITYGW_PID_2"
+  printf '%s %s %s %s\n' "$VERSITYGW_PID_1" "$VERSITYGW_START_TIME_1" "$VERSITYGW_PID_2" "$VERSITYGW_START_TIME_2"
   if [[ $IAM_TYPE != "s3" ]]; then
     return 0
   fi
@@ -265,18 +276,69 @@ run_versity_app() {
   return 0
 }
 
+# stop_versity_process stops a gateway and waits for it to exit, so that its
+# ports are free for the next one. It polls, as the gateway usually isn't a child
+# of this shell and can't be waited for. The gateway gets 15 seconds, more than
+# the 10 it gives requests to finish, before it is killed. A process that started
+# at another time only reuses the PID of a gateway that has exited, and gets no
+# signal.
 stop_versity_process() {
-  if ! check_param_count "stop_single_process" "versitygw PID" 1 $#; then
+  if ! check_param_count "stop_versity_process" "versitygw PID, start time" 2 $#; then
     return 1
   fi
-  log 5 "stop process with ID: $1"
-  # shellcheck disable=SC2086
-  if ps_result=$(ps -p $1 2>&1) > /dev/null; then
-    kill "$1"
-    wait "$1" 2>/dev/null || true
-  else
-    log 3 "error stopping versity app: $ps_result"
+  local pid="$1" start_time="$2" signal check_num
+
+  log 5 "stop process with ID: $pid"
+  for signal in TERM KILL; do
+    if ! is_process_running "$pid" "$start_time"; then
+      return 0
+    fi
+    kill -s "$signal" "$pid" 2>/dev/null || true
+    for ((check_num=1; check_num<=150; check_num++)); do
+      if ! is_process_running "$pid" "$start_time"; then
+        return 0
+      fi
+      sleep 0.1
+    done
+    log 3 "versitygw process $pid is still running after SIG$signal"
+  done
+  return 1
+}
+
+# is_process_running fails if the process has exited, or is a zombie. The start
+# time tells it apart from a later process with the same PID.
+is_process_running() {
+  if ! check_param_count "is_process_running" "PID, start time" 2 $#; then
+    return 1
   fi
+  local pid="$1" start_time="$2" proc_state
+
+  if [ -z "$start_time" ] || [ "$(get_process_start_time "$pid")" != "$start_time" ]; then
+    return 1
+  fi
+  proc_state=$(ps -p "$pid" -o state= 2>/dev/null | tr -d ' ')
+  [[ -n "$proc_state" && "$proc_state" != Z* ]]
+}
+
+# get_process_start_time prints when a process started, without spaces, or
+# nothing if it doesn't exist. Linux keeps the start time in clock ticks since
+# boot, which unlike the date ps prints doesn't move when the clock is set.
+get_process_start_time() {
+  if ! check_param_count "get_process_start_time" "PID" 1 $#; then
+    return 1
+  fi
+  local proc_stat
+  local -a fields
+
+  if [ -r "/proc/$1/stat" ]; then
+    proc_stat=$(cat "/proc/$1/stat" 2>/dev/null)
+    # field 22, counted after the command name, which can contain spaces
+    read -r -a fields <<< "${proc_stat##*) }"
+    echo "${fields[19]}"
+  else
+    TZ=UTC LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null | tr -d ' '
+  fi
+  return 0
 }
 
 check_versity_process_status() {

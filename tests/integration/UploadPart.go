@@ -1033,6 +1033,16 @@ func UploadPart_default_retention_checksum_required(s *S3Conf) error {
 	}, withLock())
 }
 
+// streamingPartChunk is half of the part that the concurrent abort and
+// complete tests stream. The gateway can answer NoSuchUpload before it has read
+// any of the part. It then discards up to 256 KiB of the body and closes the
+// connection, so the client of a larger part can get a connection reset instead
+// of the response.
+//
+// A chunk this small also fits in the socket buffers. Writing it only shows that
+// the client sent it, not that the gateway has started to read the part.
+const streamingPartChunk = 64 * 1024
+
 type uploadPartHTTPResult struct {
 	resp *http.Response
 	err  error
@@ -1103,9 +1113,11 @@ func startStreamingUploadPart(s *S3Conf, bucket, obj, uploadID string, partNumbe
 	}, nil
 }
 
-// UploadPart_concurrent_abort streams a part body and aborts the multipart
-// upload mid-stream, verifying the in-flight UploadPart returns NoSuchUpload
-// and does not resurrect the aborted upload.
+// UploadPart_concurrent_abort aborts the multipart upload while the client is
+// still sending a part, verifying UploadPart returns NoSuchUpload and does not
+// resurrect the aborted upload. The abort can finish before the gateway starts
+// on the part (see streamingPartChunk). For posix,
+// TestUploadPartAfterAbortDoesNotResurrect aborts while the body is being read.
 func UploadPart_concurrent_abort(s *S3Conf) error {
 	testName := "UploadPart_concurrent_abort"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -1115,10 +1127,9 @@ func UploadPart_concurrent_abort(s *S3Conf) error {
 			return err
 		}
 
-		const chunkSize = 1024 * 1024
-		chunk := bytes.Repeat([]byte("a"), chunkSize)
+		chunk := bytes.Repeat([]byte("a"), streamingPartChunk)
 
-		up, err := startStreamingUploadPart(s, bucket, obj, *upload.UploadId, 1, 2*chunkSize)
+		up, err := startStreamingUploadPart(s, bucket, obj, *upload.UploadId, 1, 2*streamingPartChunk)
 		if err != nil {
 			return err
 		}
@@ -1199,9 +1210,12 @@ func UploadPart_concurrent_abort(s *S3Conf) error {
 	})
 }
 
-// UploadPart_concurrent_complete streams part 2 while completing the upload
-// with part 1, verifying part 2 returns NoSuchUpload, the upload is not
-// resurrected, and the completed object matches part 1.
+// UploadPart_concurrent_complete completes the upload with part 1 while the
+// client is still sending part 2, verifying part 2 returns NoSuchUpload, the
+// upload is not resurrected, and the completed object matches part 1. The
+// complete can finish before the gateway starts on part 2 (see
+// streamingPartChunk). For posix, TestUploadPartAfterCompleteDoesNotResurrect
+// completes while the body is being read.
 func UploadPart_concurrent_complete(s *S3Conf) error {
 	testName := "UploadPart_concurrent_complete"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
@@ -1226,10 +1240,9 @@ func UploadPart_concurrent_complete(s *S3Conf) error {
 			return fmt.Errorf("upload part 1: %w", err)
 		}
 
-		const chunkSize = 1024 * 1024
-		chunk := bytes.Repeat([]byte("b"), chunkSize)
+		chunk := bytes.Repeat([]byte("b"), streamingPartChunk)
 
-		up, err := startStreamingUploadPart(s, bucket, obj, *upload.UploadId, 2, 2*chunkSize)
+		up, err := startStreamingUploadPart(s, bucket, obj, *upload.UploadId, 2, 2*streamingPartChunk)
 		if err != nil {
 			return err
 		}

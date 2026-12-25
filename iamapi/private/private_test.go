@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/storage"
 	"github.com/versity/versitygw/iamapi/types"
@@ -125,7 +126,7 @@ func doPrivateRequest(t *testing.T, p *PrivateAPI, method, target, access, secre
 	hash := sigv4auth.PayloadSHA256Hex(body)
 	signPrivateRequest(t, req, access, secret, hash)
 
-	resp, err := p.app.Test(req)
+	resp, err := p.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -147,7 +148,7 @@ func doPrivateRequestWithProtocol(t *testing.T, p *PrivateAPI, target, protocol 
 
 	signPrivateRequest(t, req, testRoot.Access, testRoot.Secret, sigv4auth.PayloadSHA256Hex(body))
 
-	resp, err := p.app.Test(req)
+	resp, err := p.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -854,7 +855,7 @@ func TestPrivateAPIRejectsUnsignedRequest(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, DerivePath, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.app.Test(req)
+	resp, err := p.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}

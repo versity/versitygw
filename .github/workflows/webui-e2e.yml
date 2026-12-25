@@ -36,10 +36,15 @@ jobs:
           cache: npm
           cache-dependency-path: tests/webui-e2e/package-lock.json
 
+      # Without --with-deps: the runner image has the libraries Chromium
+      # needs, and lacks only fonts the tests don't use. With it, Playwright
+      # runs apt-get as root, which retry.sh isn't allowed to stop when it
+      # runs out of time, and which then keeps the dpkg lock from every
+      # further attempt.
       - name: Install the test dependencies
         run: |
           npm ci
-          ../retry.sh npx playwright install --with-deps chromium
+          ../retry.sh npx playwright install chromium
 
       - name: Type-check the tests
         run: npm run typecheck

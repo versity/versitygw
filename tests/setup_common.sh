@@ -127,14 +127,16 @@ teardown_common() {
       teardown_status=1
     fi
   fi
-  if [ "$proc_status_one" == "running" ]; then
-    if ! stop_versity_process "$VERSITYGW_PID_1"; then
+  # a gateway that failed its status check is stopped too: left running, it
+  # would hold its ports and fail every later test
+  if [ "$proc_status_one" != "none" ] && [ -n "$VERSITYGW_PID_1" ]; then
+    if ! stop_versity_process "$VERSITYGW_PID_1" "$VERSITYGW_START_TIME_1"; then
       log 3 "unable to properly stop versitygw process"
       teardown_status=1
     fi
   fi
-  if [ "$proc_status_two" == "running" ]; then
-    if ! stop_versity_process "$VERSITYGW_PID_2"; then
+  if [ "$proc_status_two" != "none" ] && [ -n "$VERSITYGW_PID_2" ]; then
+    if ! stop_versity_process "$VERSITYGW_PID_2" "$VERSITYGW_START_TIME_2"; then
       log 3 "unable to properly stop second versity process"
       teardown_status=1
     fi
