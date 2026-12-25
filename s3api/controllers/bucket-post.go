@@ -134,16 +134,17 @@ func (c S3ApiController) DeleteObjects(ctx fiber.Ctx) (*Response, error) {
 
 	toDelete := make([]types.ObjectIdentifier, 0, len(dObj.Objects))
 	for i, obj := range dObj.Objects {
-		// The ETag condition of an object is validated ahead of its
-		// authorization. It only applies to the current version, so it
-		// can't be combined with a version id.
-		if obj.ETag != nil {
-			switch {
-			case *obj.ETag == "":
-				checkErrs[i] = s3err.GetInvalidArgumentErr(s3err.InvalidArgEmptyETag, "")
-			case backend.GetStringFromPtr(obj.VersionId) != "":
-				checkErrs[i] = s3err.GetAPIError(s3err.ErrNotImplementedFormField)
-			}
+		// The ETag condition and the version id of an object are validated
+		// ahead of its authorization. The condition only applies to the
+		// current version, so it can't be combined with a version id, not
+		// even an empty one. An empty version id names no version.
+		switch {
+		case obj.ETag != nil && *obj.ETag == "":
+			checkErrs[i] = s3err.GetInvalidArgumentErr(s3err.InvalidArgEmptyETag, "")
+		case obj.ETag != nil && obj.VersionId != nil:
+			checkErrs[i] = s3err.GetAPIError(s3err.ErrNotImplementedFormField)
+		case obj.VersionId != nil && *obj.VersionId == "":
+			checkErrs[i] = s3err.GetAPIError(s3err.ErrNoSuchVersion)
 		}
 		if checkErrs[i] == nil {
 			toDelete = append(toDelete, obj)

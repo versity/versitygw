@@ -792,6 +792,77 @@ func DeleteObjects_invalid_object_keys(s *S3Conf) error {
 	})
 }
 
+func DeleteObjects_empty_version_id(s *S3Conf) error {
+	testName := "DeleteObjects_empty_version_id"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		kept := []string{"empty-ver", "empty-ver-empty-etag", "empty-ver-etag"}
+		if _, err := putObjects(s3client, append([]string{"ok"}, kept...), bucket); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{
+				Objects: []types.ObjectIdentifier{
+					{Key: getPtr("empty-ver"), VersionId: getPtr("")},
+					{Key: getPtr("empty-ver-empty-etag"), VersionId: getPtr(""), ETag: getPtr("")},
+					{Key: getPtr("empty-ver-etag"), VersionId: getPtr(""), ETag: getPtr("*")},
+					{Key: getPtr("ok")},
+				},
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Deleted) != 1 || getString(out.Deleted[0].Key) != "ok" {
+			return fmt.Errorf("expected only ok to be deleted, instead got %+v", out.Deleted)
+		}
+
+		wantErrs := map[string]s3err.S3Error{
+			"empty-ver":            s3err.GetAPIError(s3err.ErrNoSuchVersion),
+			"empty-ver-empty-etag": s3err.GetInvalidArgumentErr(s3err.InvalidArgEmptyETag, ""),
+			"empty-ver-etag":       s3err.GetAPIError(s3err.ErrNotImplementedFormField),
+		}
+		if len(out.Errors) != len(wantErrs) {
+			return fmt.Errorf("expected %v errors, instead got %v", len(wantErrs), out.Errors)
+		}
+		for _, e := range out.Errors {
+			key := getString(e.Key)
+			wantErr, ok := wantErrs[key]
+			if !ok {
+				return fmt.Errorf("unexpected error for %v: %v", key, getString(e.Code))
+			}
+			if err := checkDeleteObjectsErr(e, key, wantErr); err != nil {
+				return err
+			}
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.ListObjects(ctx, &s3.ListObjectsInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		var gotKept []string
+		for _, obj := range res.Contents {
+			gotKept = append(gotKept, getString(obj.Key))
+		}
+		slices.Sort(kept)
+		if !slices.Equal(gotKept, kept) {
+			return fmt.Errorf("expected the remaining objects to be %v, instead got %v",
+				kept, gotKept)
+		}
+
+		return nil
+	})
+}
+
 func DeleteObjects_body_size_limit(s *S3Conf) error {
 	testName := "DeleteObjects_body_size_limit"
 	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {
