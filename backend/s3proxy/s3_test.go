@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1175,5 +1176,39 @@ func TestCompleteMultipartUploadForwardsZeroObjectSize(t *testing.T) {
 	}
 	if got := capture.header.Get("X-Amz-Mp-Object-Size"); got != "0" {
 		t.Errorf("expected x-amz-mp-object-size=0 to be sent, got %q", got)
+	}
+}
+
+// The storage class decides where the upstream stores the object, so
+// PutObject forwards it as CreateMultipartUpload and CopyObject do.
+func TestPutObjectForwardsStorageClass(t *testing.T) {
+	for _, class := range []types.StorageClass{
+		"",
+		types.StorageClassStandardIa,
+		types.StorageClassGlacierIr,
+	} {
+		t.Run("class="+string(class), func(t *testing.T) {
+			p, capture := newCaptureProxy(t)
+			capture.respHeader.Set("ETag", `"etag"`)
+
+			_, err := p.PutObject(context.Background(), s3response.PutObjectInput{
+				Bucket:        aws.String("test-bucket"),
+				Key:           aws.String("obj"),
+				ContentLength: aws.Int64(4),
+				StorageClass:  class,
+				Body:          strings.NewReader("data"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var want []string
+			if class != "" {
+				want = []string{string(class)}
+			}
+			if got := capture.header.Values("X-Amz-Storage-Class"); !slices.Equal(got, want) {
+				t.Errorf("x-amz-storage-class = %q, want %q", got, want)
+			}
+		})
 	}
 }

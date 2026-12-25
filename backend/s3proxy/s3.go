@@ -1212,6 +1212,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		SSEKMSEncryptionContext:   input.SSEKMSEncryptionContext,
 		SSEKMSKeyId:               input.SSEKMSKeyId,
 		WebsiteRedirectLocation:   input.WebsiteRedirectLocation,
+		StorageClass:              input.StorageClass,
 	}, upstreamUploadOptions(input.ChecksumAlgorithm)...)
 	if err != nil {
 		return s3response.PutObjectOutput{}, handleError(err)
