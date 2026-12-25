@@ -16,6 +16,7 @@ package auth
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -348,6 +349,50 @@ func (a Actions) FindMatch(action Action) bool {
 	}
 
 	return false
+}
+
+// NotActions is the NotAction element of a statement, which covers every
+// action but the ones these patterns match. S3 takes any name in it, an
+// unknown one or another service's included, and matches them ignoring case.
+type NotActions policyStrings
+
+// UnmarshalJSON reads a malformed value as the element being absent, see
+// validatePolicyElements.
+func (n *NotActions) UnmarshalJSON(data []byte) error {
+	if (*policyStrings)(n).UnmarshalJSON(data) != nil {
+		*n = nil
+	}
+	return nil
+}
+
+// Validate refuses a pattern that excludes every action, as S3 does: the
+// statement could never apply.
+func (n NotActions) Validate() error {
+	for _, pattern := range n {
+		excludesAll := true
+		for action := range supportedActionList {
+			if !matchPatternFold(pattern, string(action)) {
+				excludesAll = false
+				break
+			}
+		}
+		if excludesAll {
+			return policyErrInvalidAction
+		}
+	}
+	return nil
+}
+
+// FindMatch reports whether action is one of those excluded.
+func (n NotActions) FindMatch(action Action) bool {
+	return slices.ContainsFunc(n, func(pattern string) bool {
+		return matchPatternFold(pattern, string(action))
+	})
+}
+
+// matchPatternFold is matchPattern ignoring case.
+func matchPatternFold(pattern, input string) bool {
+	return matchPattern(strings.ToLower(pattern), strings.ToLower(input))
 }
 
 // ObjectUploadActions returns the actions an object upload is authorized

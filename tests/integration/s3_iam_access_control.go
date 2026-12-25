@@ -557,6 +557,133 @@ func S3IAMAccessControl_identity_policy_not_action_and_not_resource(s *S3Conf) e
 	})
 }
 
+// S3IAMAccessControl_identity_policy_not_action_and_not_resource_deny
+// verifies the other effect: a Deny with a NotAction or a NotResource takes
+// away everything but what it names, here from a user the bucket policy
+// grants everything.
+func S3IAMAccessControl_identity_policy_not_action_and_not_resource_deny(s *S3Conf) error {
+	testName := "S3IAMAccessControl_identity_policy_not_action_and_not_resource_deny"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		for _, key := range []string{"obj", "public/obj"} {
+			if err := putObjectAsRoot(s, bucket, key); err != nil {
+				return err
+			}
+		}
+
+		// an identity-based Deny, where asCaller's is a resource-based one
+		caller := func(user *s3IAMPrincipal) accessCaller {
+			c := user.asCaller()
+			c.explicitDeny = func(action, resourceArn string) s3err.S3Error {
+				return wantExplicitIdentityDeny(user.arn, action, resourceArn)
+			}
+			return c
+		}
+
+		notAction, cleanupAction, err := newS3IAMUser(root, s, map[string]string{
+			// actions match ignoring case
+			"p": policyDoc(accessStatement{Effect: "Deny", NotAction: []string{"s3:getobject", actS3ListBucket}, Resource: "*"}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanupAction()
+		notResource, cleanupResource, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{Effect: "Deny", Action: "s3:*", NotResource: []string{objectArn(bucket, "public/*"), bucketArn(bucket)}}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanupResource()
+
+		return runPolicyScenarios(s, bucket, []policyScenario{{
+			name:       "public bucket policy",
+			statements: []bucketStatement{grantEverything(bucket)},
+			probes: []accessProbe{
+				{caller(notAction), actS3GetObject, "obj", accessAllowed},
+				{caller(notAction), actS3ListBucket, "", accessAllowed},
+				{caller(notAction), actS3PutObject, "new", accessDeniedByPolicy},
+				{caller(notAction), actS3DeleteObject, "gone", accessDeniedByPolicy},
+
+				{caller(notResource), actS3GetObject, "public/obj", accessAllowed},
+				{caller(notResource), actS3PutObject, "public/new", accessAllowed},
+				{caller(notResource), actS3ListBucket, "", accessAllowed},
+				{caller(notResource), actS3GetObject, "obj", accessDeniedByPolicy},
+				{caller(notResource), actS3PutObject, "new", accessDeniedByPolicy},
+			},
+		}})
+	})
+}
+
+// S3IAMAccessControl_bucket_policy_not_action_and_not_resource verifies the
+// same two elements in a bucket policy: an Allow grants what the caller's
+// identity policy doesn't, and a Deny overrides what it does.
+func S3IAMAccessControl_bucket_policy_not_action_and_not_resource(s *S3Conf) error {
+	testName := "S3IAMAccessControl_bucket_policy_not_action_and_not_resource"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		for _, key := range []string{"obj", "private/obj", "public/obj"} {
+			if err := putObjectAsRoot(s, bucket, key); err != nil {
+				return err
+			}
+		}
+
+		bare, cleanupBare, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanupBare()
+		granted, cleanupGranted, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{Effect: "Allow", Action: "s3:*", Resource: "*"}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanupGranted()
+
+		own, objects := bucketArn(bucket), objectsArn(bucket)
+		return runPolicyScenarios(s, bucket, []policyScenario{
+			{
+				name:       "allow with NotAction",
+				statements: []bucketStatement{{Effect: "Allow", Principal: map[string]any{"AWS": bare.arn}, NotAction: actS3GetObject, Resource: []string{own, objects}}},
+				probes: []accessProbe{
+					{bare.asCaller(), actS3GetObject, "obj", accessNotGranted},
+					{bare.asCaller(), actS3PutObject, "new", accessAllowed},
+					{bare.asCaller(), actS3ListBucket, "", accessAllowed},
+				},
+			},
+			{
+				name:       "allow with NotResource",
+				statements: []bucketStatement{{Effect: "Allow", Principal: map[string]any{"AWS": bare.arn}, Action: actS3GetObject, NotResource: objectArn(bucket, "private/*")}},
+				probes: []accessProbe{
+					{bare.asCaller(), actS3GetObject, "obj", accessAllowed},
+					{bare.asCaller(), actS3GetObject, "private/obj", accessNotGranted},
+					{bare.asCaller(), actS3PutObject, "new", accessNotGranted},
+				},
+			},
+			{
+				name:       "deny with NotAction",
+				statements: []bucketStatement{{Effect: "Deny", Principal: "*", NotAction: []string{"s3:Get*", "s3:List*"}, Resource: []string{own, objects}}},
+				probes: []accessProbe{
+					{granted.asCaller(), actS3GetObject, "obj", accessAllowed},
+					{granted.asCaller(), actS3ListBucket, "", accessAllowed},
+					{granted.asCaller(), actS3PutObject, "new", accessDeniedByPolicy},
+					{granted.asCaller(), actS3DeleteObject, "gone", accessDeniedByPolicy},
+				},
+			},
+			{
+				name:       "deny with NotResource",
+				statements: []bucketStatement{{Effect: "Deny", Principal: "*", Action: "s3:*", NotResource: objectArn(bucket, "public/*")}},
+				probes: []accessProbe{
+					{granted.asCaller(), actS3GetObject, "public/obj", accessAllowed},
+					{granted.asCaller(), actS3GetObject, "obj", accessDeniedByPolicy},
+					{granted.asCaller(), actS3PutObject, "public/new", accessAllowed},
+					{granted.asCaller(), actS3PutObject, "new", accessDeniedByPolicy},
+					{granted.asCaller(), actS3ListBucket, "", accessDeniedByPolicy},
+				},
+			},
+		})
+	})
+}
+
 // S3IAMAccessControl_identity_policy_explicit_deny_wins verifies an explicit
 // Deny beats a matching Allow regardless of statement order or of whether
 // the two live in the same inline policy document.

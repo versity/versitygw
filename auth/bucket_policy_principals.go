@@ -16,6 +16,7 @@ package auth
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -125,8 +126,14 @@ func (p Principals) Validate(iam IAMService) error {
 		return policyErrInvalidPrincipal
 	}
 
+	return validatePrincipalsExist(p.ToSlice(), iam)
+}
+
+// validatePrincipalsExist checks that every one of principals names
+// somebody iam knows.
+func validatePrincipalsExist(principals []string, iam IAMService) error {
 	if pr, ok := iam.(PrincipalResolver); ok {
-		invalid, err := pr.ResolvePrincipals(p.ToSlice())
+		invalid, err := pr.ResolvePrincipals(principals)
 		if err != nil {
 			return principalLookupError{err}
 		}
@@ -136,7 +143,7 @@ func (p Principals) Validate(iam IAMService) error {
 		return nil
 	}
 
-	accs, err := iam.ResolveAccounts(p.ToSlice())
+	accs, err := iam.ResolveAccounts(principals)
 	if err != nil {
 		return err
 	}
@@ -222,6 +229,95 @@ func (p Principals) matchFor(acc Account) principalMatch {
 func (p Principals) isPublic() bool {
 	_, ok := p["*"]
 	return ok
+}
+
+// NotPrincipals is the NotPrincipal element of a statement, which covers
+// every caller, anonymous ones included, but the ones it names. It is
+// written like a Principal.
+type NotPrincipals map[string]struct{}
+
+// UnmarshalJSON reads a malformed value as the element being absent, see
+// validatePolicyElements.
+func (n *NotPrincipals) UnmarshalJSON(data []byte) error {
+	names, err := notPrincipalNames(data)
+	if err != nil {
+		*n = nil
+		return nil
+	}
+
+	*n = make(NotPrincipals, len(names))
+	for _, name := range names {
+		(*n)[name] = struct{}{}
+	}
+	return nil
+}
+
+// notPrincipalNames returns the principals a NotPrincipal value names.
+func notPrincipalNames(data []byte) (policyStrings, error) {
+	var names policyStrings
+	if names.UnmarshalJSON(data) == nil {
+		return names, nil
+	}
+
+	var element struct {
+		AWS policyStrings
+	}
+	if err := json.Unmarshal(data, &element); err != nil {
+		return nil, policyErrInvalidSyntax
+	}
+	return element.AWS, nil
+}
+
+// Validate checks that every principal named here exists. Unlike in a
+// Principal, S3 takes "*" next to named principals.
+func (n NotPrincipals) Validate(iam IAMService) error {
+	named := Principals(n).ToSlice()
+	if len(named) == 0 {
+		return nil
+	}
+	if slices.Contains(named, "") {
+		return policyErrInvalidPrincipal
+	}
+	return validatePrincipalsExist(named, iam)
+}
+
+// excludesEveryone reports whether n names every caller, anonymous ones
+// included.
+func (n NotPrincipals) excludesEveryone() bool {
+	return Principals(n).isPublic()
+}
+
+// excludes reports whether n names acc, taking it out of the statement.
+//
+// Only naming the caller itself does, whereas a Principal also covers a
+// caller through its account or role (see Principals.matchFor). As measured
+// on S3:
+//
+//   - The account's root ARN and the bare account id name the account's
+//     root user and nobody else, so a user stays covered by a statement
+//     excluding only its account.
+//   - A role session is excluded when both its own ARN and its role's ARN
+//     are named. Either one alone leaves it covered.
+//
+// An account with no ARN is named by its access key id.
+func (n NotPrincipals) excludes(acc Account) bool {
+	if n.excludesEveryone() {
+		return true
+	}
+	if acc.Arn == "" {
+		_, found := n[acc.Access]
+		return found
+	}
+
+	_, found := n[acc.Arn]
+	if accountID := accountIDFromArn(acc.Arn); !found && acc.Arn == accountRootArn(accountID) {
+		_, found = n[accountID]
+	}
+	if !found || acc.RoleArn == "" {
+		return found
+	}
+	_, found = n[acc.RoleArn]
+	return found
 }
 
 // accountIDFromArn returns the account id field of arn, or "" if arn isn't

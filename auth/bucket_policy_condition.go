@@ -17,6 +17,7 @@ package auth
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/versity/versitygw/internal/condition"
@@ -162,6 +163,34 @@ func lookupConditionKeyRule(key string) (conditionKeyRule, bool) {
 //     an IP address or CIDR range -> policyErrInvalidIPCondition,
 //     regardless of which operator wraps it.
 func validateBucketPolicyCondition(raw json.RawMessage, actions Actions) error {
+	concreteActions := make([]Action, 0, len(actions))
+	for action := range actions {
+		if strings.ContainsAny(string(action), "*?") {
+			continue
+		}
+		concreteActions = append(concreteActions, action)
+	}
+
+	return validateConditionBlock(raw, func(rule conditionKeyRule) bool {
+		return !slices.ContainsFunc(concreteActions, func(action Action) bool {
+			return !rule.appliesTo(action)
+		})
+	})
+}
+
+// validateNotActionCondition is validateBucketPolicyCondition for a
+// statement with a NotAction, given the actions it covers. The statement
+// names none of them, so S3 asks only that a key apply to one of them. When
+// there are none, any key may be used.
+func validateNotActionCondition(raw json.RawMessage, actions []Action) error {
+	return validateConditionBlock(raw, func(rule conditionKeyRule) bool {
+		return len(actions) == 0 || slices.ContainsFunc(actions, rule.appliesTo)
+	})
+}
+
+// validateConditionBlock checks raw as validateBucketPolicyCondition
+// describes, with applies deciding whether the statement may use a key.
+func validateConditionBlock(raw json.RawMessage, applies func(conditionKeyRule) bool) error {
 	block, err := condition.Parse(raw)
 	if err != nil {
 		op, ok := unrecognizedConditionOperator(raw)
@@ -172,24 +201,14 @@ func validateBucketPolicyCondition(raw json.RawMessage, actions Actions) error {
 		return policyErrInvalidPolicy
 	}
 
-	concreteActions := make([]Action, 0, len(actions))
-	for action := range actions {
-		if strings.ContainsAny(string(action), "*?") {
-			continue
-		}
-		concreteActions = append(concreteActions, action)
-	}
-
 	for _, kvs := range block {
 		for key, values := range kvs {
 			rule, ok := lookupConditionKeyRule(key)
 			if !ok {
 				return policyErrInvalidConditionKey
 			}
-			for _, action := range concreteActions {
-				if !rule.appliesTo(action) {
-					return policyErrConditionActionMismatch
-				}
+			if !applies(rule) {
+				return policyErrConditionActionMismatch
 			}
 			if rule.ipSemantic {
 				for _, v := range values {

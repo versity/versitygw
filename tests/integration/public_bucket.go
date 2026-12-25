@@ -3559,3 +3559,59 @@ func PublicBucket_object_version_actions_public_acl(s *S3Conf) error {
 		return nil
 	}, withAnonymousClient(), withOwnership(types.ObjectOwnershipBucketOwnerPreferred), withVersioning(types.BucketVersioningStatusEnabled))
 }
+
+// PublicBucket_policy_not_elements covers anonymous requests against a
+// public bucket policy with a NotAction or a NotResource, in the Allow that
+// makes it public and in a Deny. NotPrincipal is covered by
+// AccessControl_bucket_policy_not_principal.
+func PublicBucket_policy_not_elements(s *S3Conf) error {
+	testName := "PublicBucket_policy_not_elements"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		if _, err := putObjects(s.GetClient(), []string{"obj", "private/obj", "public/obj"}, bucket); err != nil {
+			return err
+		}
+		caller := anonymousCaller(s)
+
+		return runPolicyScenarios(s, bucket, []policyScenario{
+			{
+				name:       "allow with NotAction",
+				statements: []bucketStatement{{Effect: "Allow", Principal: "*", NotAction: "s3:GetObject", Resource: objectsArn(bucket)}},
+				probes: []accessProbe{
+					{caller, "s3:GetObject", "obj", accessNotGranted},
+					{caller, "s3:PutObject", "new", accessAllowed},
+					{caller, "s3:DeleteObject", "gone", accessAllowed},
+					{caller, "s3:ListBucket", "", accessNotGranted},
+				},
+			},
+			{
+				name:       "allow with NotResource",
+				statements: []bucketStatement{{Effect: "Allow", Principal: "*", Action: "s3:GetObject", NotResource: objectArn(bucket, "private/*")}},
+				probes: []accessProbe{
+					{caller, "s3:GetObject", "obj", accessAllowed},
+					{caller, "s3:GetObject", "private/obj", accessNotGranted},
+					{caller, "s3:PutObject", "new", accessNotGranted},
+				},
+			},
+			{
+				name:       "deny with NotAction",
+				statements: []bucketStatement{grantEverything(bucket), {Effect: "Deny", Principal: "*", NotAction: "s3:GetObject", Resource: objectsArn(bucket)}},
+				probes: []accessProbe{
+					{caller, "s3:GetObject", "obj", accessAllowed},
+					{caller, "s3:PutObject", "new", accessDeniedByPolicy},
+					{caller, "s3:DeleteObject", "gone", accessDeniedByPolicy},
+					{caller, "s3:ListBucket", "", accessAllowed},
+				},
+			},
+			{
+				name:       "deny with NotResource",
+				statements: []bucketStatement{grantEverything(bucket), {Effect: "Deny", Principal: "*", Action: "s3:GetObject", NotResource: objectArn(bucket, "public/*")}},
+				probes: []accessProbe{
+					{caller, "s3:GetObject", "obj", accessDeniedByPolicy},
+					{caller, "s3:GetObject", "private/obj", accessDeniedByPolicy},
+					{caller, "s3:GetObject", "public/obj", accessAllowed},
+					{caller, "s3:PutObject", "new", accessAllowed},
+				},
+			},
+		})
+	}, withAnonymousClient())
+}

@@ -6160,3 +6160,147 @@ func overLimitTags(key string) []types.Tag {
 
 	return append(tags, types.Tag{Key: &key, Value: getPtr("value")})
 }
+
+// accessCaller is who a bucket policy test sends its requests as, and the
+// errors its denials are reported with.
+type accessCaller struct {
+	name   string
+	client *s3.Client
+	// implicitDeny and explicitDeny are the errors for a request no policy
+	// allows and for one the bucket policy denies.
+	implicitDeny func(action, resourceArn string) s3err.S3Error
+	explicitDeny func(action, resourceArn string) s3err.S3Error
+}
+
+func genericAccessDenied(_, _ string) s3err.S3Error {
+	return s3err.GetAPIError(s3err.ErrAccessDenied)
+}
+
+// anonymousCaller sends unsigned requests, whose denials name nobody.
+func anonymousCaller(s *S3Conf) accessCaller {
+	return accessCaller{
+		name:         "anonymous",
+		client:       s.GetAnonymousClient(),
+		implicitDeny: genericAccessDenied,
+		explicitDeny: genericAccessDenied,
+	}
+}
+
+// userCaller is an account of an IAM backend without identity policies.
+func userCaller(s *S3Conf, usr user) accessCaller {
+	return accessCaller{
+		name:         usr.access,
+		client:       s.getUserClient(usr),
+		implicitDeny: genericAccessDenied,
+		explicitDeny: func(action, resourceArn string) s3err.S3Error {
+			return s3err.GetExplicitDenyAccessErr(usr.access, action, resourceArn, "a resource-based policy")
+		},
+	}
+}
+
+type accessResult int
+
+const (
+	accessAllowed accessResult = iota
+	// accessNotGranted is a request no policy allows.
+	accessNotGranted
+	// accessDeniedByPolicy is a request the bucket policy explicitly denies.
+	accessDeniedByPolicy
+)
+
+// accessProbe is one request and what should come of it. key is empty for an
+// action on the bucket.
+type accessProbe struct {
+	caller accessCaller
+	action string
+	key    string
+	want   accessResult
+}
+
+// policyScenario is a bucket policy and the requests that tell whether it is
+// enforced.
+type policyScenario struct {
+	name       string
+	statements []bucketStatement
+	probes     []accessProbe
+}
+
+// runPolicyScenarios installs each scenario's policy in turn and makes its
+// requests.
+func runPolicyScenarios(s *S3Conf, bucket string, scenarios []policyScenario) error {
+	for _, scenario := range scenarios {
+		if err := putBucketPolicyDoc(s, bucket, scenario.statements...); err != nil {
+			return fmt.Errorf("%s: put the bucket policy: %w", scenario.name, err)
+		}
+		for _, probe := range scenario.probes {
+			if err := probe.run(bucket); err != nil {
+				return fmt.Errorf("%s: %s %s on %q: %w", scenario.name, probe.caller.name, probe.action, probe.key, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (p accessProbe) run(bucket string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	var err error
+	switch p.action {
+	case "s3:GetObject":
+		var out *s3.GetObjectOutput
+		out, err = p.caller.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &p.key})
+		if err == nil {
+			out.Body.Close()
+		}
+	case "s3:PutObject":
+		_, err = p.caller.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &p.key, Body: strings.NewReader("data")})
+	case "s3:DeleteObject":
+		_, err = p.caller.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &p.key})
+	case "s3:ListBucket":
+		_, err = p.caller.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket})
+	case "s3:ListBucketMultipartUploads":
+		_, err = p.caller.client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: &bucket})
+	default:
+		return fmt.Errorf("no request for the action %q", p.action)
+	}
+
+	resourceArn := bucketArn(bucket)
+	if p.key != "" {
+		resourceArn = objectArn(bucket, p.key)
+	}
+	switch p.want {
+	case accessNotGranted:
+		return checkApiErr(err, p.caller.implicitDeny(p.action, resourceArn))
+	case accessDeniedByPolicy:
+		return checkApiErr(err, p.caller.explicitDeny(p.action, resourceArn))
+	}
+	return err
+}
+
+// grantEverything is the statement that allows everyone everything on
+// bucket, for a Deny under test to take access away from.
+func grantEverything(bucket string) bucketStatement {
+	return bucketStatement{
+		Effect: "Allow", Principal: "*", Action: "s3:*",
+		Resource: []string{bucketArn(bucket), objectsArn(bucket)},
+	}
+}
+
+// invalidPolicyCase is a one-statement bucket policy PutBucketPolicy refuses
+// with a MalformedPolicy error carrying message.
+type invalidPolicyCase struct {
+	name      string
+	statement bucketStatement
+	message   string
+}
+
+func checkInvalidPolicies(s *S3Conf, bucket string, cases []invalidPolicyCase) error {
+	for _, tc := range cases {
+		err := putBucketPolicyDoc(s, bucket, tc.statement)
+		if err := checkApiErr(err, getMalformedPolicyError(tc.message)); err != nil {
+			return fmt.Errorf("%s: %w", tc.name, err)
+		}
+	}
+	return nil
+}

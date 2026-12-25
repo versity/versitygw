@@ -16,6 +16,7 @@ package auth
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -108,6 +109,66 @@ func (r Resources) FindMatch(resource string, normalizer objectKeyNormalizer) bo
 	}
 
 	return false
+}
+
+// NotResources is the NotResource element of a statement, which covers every
+// resource but the ones these patterns match. Unlike a Resource, a pattern
+// may name anything, and is matched against the whole resource ARN: "*"
+// matches every resource, and another bucket's ARN none of this one's.
+type NotResources policyStrings
+
+// UnmarshalJSON reads a malformed value as the element being absent, see
+// validatePolicyElements.
+func (n *NotResources) UnmarshalJSON(data []byte) error {
+	if (*policyStrings)(n).UnmarshalJSON(data) != nil {
+		*n = nil
+	}
+	return nil
+}
+
+// Validate refuses patterns that together exclude both the bucket and all of
+// its objects, as S3 does: the statement could never apply.
+func (n NotResources) Validate(bucket string) error {
+	if len(n) == 0 {
+		return nil
+	}
+	if coversBucket, coversObjects := n.leaves(bucket); !coversBucket && !coversObjects {
+		return policyErrInvalidResource
+	}
+	return nil
+}
+
+// leaves reports whether a statement of bucket's policy still covers the
+// bucket itself, and any object in it, the way S3 decides that when the
+// policy is stored: the bucket is left only when every pattern is one for
+// objects of this bucket, and objects are left unless a pattern names all
+// of them. This is coarser than matching the patterns, which evaluating the
+// policy does: "*" leaves the objects here, though it excludes them all.
+func (n NotResources) leaves(bucket string) (coversBucket, coversObjects bool) {
+	coversBucket, coversObjects = true, true
+	for _, pattern := range n {
+		key, ok := strings.CutPrefix(pattern, ResourceArnPrefix+bucket+"/")
+		if !ok || key == "" {
+			coversBucket = false
+			continue
+		}
+		if strings.Contains(key, "*") && strings.Trim(key, "*?") == "" {
+			coversObjects = false
+		}
+	}
+	return coversBucket, coversObjects
+}
+
+// FindMatch reports whether resource is one of those excluded.
+func (n NotResources) FindMatch(resource string, normalizer objectKeyNormalizer) bool {
+	return slices.ContainsFunc(n, func(pattern string) bool {
+		// the prefix is no part of the name the backend normalizes
+		var prefix string
+		if name, ok := strings.CutPrefix(pattern, ResourceArnPrefix); ok {
+			prefix, pattern = ResourceArnPrefix, name
+		}
+		return matchPattern(prefix+normalizePolicyResource(pattern, normalizer), ResourceArnPrefix+resource)
+	})
 }
 
 // Match matches the given input resource with the pattern

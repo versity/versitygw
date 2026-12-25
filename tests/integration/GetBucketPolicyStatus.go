@@ -112,3 +112,47 @@ func GetBucketPolicyStatus_success(s *S3Conf) error {
 		return nil
 	})
 }
+
+// GetBucketPolicyStatus_not_elements covers the policies with a Not element:
+// an Allow to everyone is public whatever it excludes, and a Deny, even one
+// covering everyone but one user, is not.
+func GetBucketPolicyStatus_not_elements(s *S3Conf) error {
+	testName := "GetBucketPolicyStatus_not_elements"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		named := map[string]any{"AWS": testuser.access}
+
+		for _, tc := range []struct {
+			name      string
+			statement bucketStatement
+			public    bool
+		}{
+			{"allow everyone with NotAction", bucketStatement{Effect: "Allow", Principal: "*", NotAction: "s3:GetObject", Resource: objectsArn(bucket)}, true},
+			{"allow everyone with NotResource", bucketStatement{Effect: "Allow", Principal: "*", Action: "s3:GetObject", NotResource: objectArn(bucket, "private/*")}, true},
+			{"allow one user with NotAction", bucketStatement{Effect: "Allow", Principal: named, NotAction: "s3:GetObject", Resource: objectsArn(bucket)}, false},
+			{"allow one user with NotResource", bucketStatement{Effect: "Allow", Principal: named, Action: "s3:GetObject", NotResource: objectArn(bucket, "private/*")}, false},
+			{"deny with NotPrincipal", bucketStatement{Effect: "Deny", NotPrincipal: named, Action: "s3:GetObject", Resource: objectsArn(bucket)}, false},
+		} {
+			if err := putBucketPolicyDoc(s, bucket, tc.statement); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			res, err := s3client.GetBucketPolicyStatus(ctx, &s3.GetBucketPolicyStatusInput{Bucket: &bucket})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			if res.PolicyStatus == nil || res.PolicyStatus.IsPublic == nil {
+				return fmt.Errorf("%s: expected non nil policy status", tc.name)
+			}
+			if *res.PolicyStatus.IsPublic != tc.public {
+				return fmt.Errorf("%s: expected the policy public status to be %v, instead got %v", tc.name, tc.public, *res.PolicyStatus.IsPublic)
+			}
+		}
+		return nil
+	})
+}

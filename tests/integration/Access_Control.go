@@ -3256,3 +3256,408 @@ func AccessControl_acl_grant_excludes_bucket_configuration(s *S3Conf) error {
 		return checkApiErr(err, s3err.GetAPIError(s3err.ErrAccessDenied))
 	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
 }
+
+// AccessControl_bucket_policy_not_principal covers a Deny with a
+// NotPrincipal, which applies to every caller but the ones it names, however
+// they were granted access.
+func AccessControl_bucket_policy_not_principal(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_not_principal"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser1, testuser2 := getUser("user"), getUser("user")
+		if err := createUsers(s, []user{testuser1, testuser2}); err != nil {
+			return err
+		}
+		if _, err := putObjects(s3client, []string{"obj"}, bucket); err != nil {
+			return err
+		}
+		named, other, anonymous := userCaller(s, testuser1), userCaller(s, testuser2), anonymousCaller(s)
+
+		// get reads the object as each caller
+		get := func(namedWant, otherWant, anonymousWant accessResult) []accessProbe {
+			return []accessProbe{
+				{named, "s3:GetObject", "obj", namedWant},
+				{other, "s3:GetObject", "obj", otherWant},
+				{anonymous, "s3:GetObject", "obj", anonymousWant},
+			}
+		}
+		deny := func(notPrincipal any, condition string) bucketStatement {
+			return bucketStatement{
+				Effect: "Deny", NotPrincipal: notPrincipal, Action: "s3:GetObject", Resource: objectsArn(bucket),
+				Condition: json.RawMessage(condition),
+			}
+		}
+		user1 := map[string]any{"AWS": testuser1.access}
+
+		return runPolicyScenarios(s, bucket, []policyScenario{
+			{
+				name:       "one user excluded",
+				statements: []bucketStatement{grantEverything(bucket), deny(user1, "")},
+				probes: append(get(accessAllowed, accessDeniedByPolicy, accessDeniedByPolicy),
+					// only the denied action is affected
+					accessProbe{other, "s3:PutObject", "new", accessAllowed},
+					accessProbe{other, "s3:ListBucket", "", accessAllowed},
+				),
+			},
+			{
+				name:       "statement order",
+				statements: []bucketStatement{deny(user1, ""), grantEverything(bucket)},
+				probes:     get(accessAllowed, accessDeniedByPolicy, accessDeniedByPolicy),
+			},
+			{
+				name:       "both users excluded",
+				statements: []bucketStatement{grantEverything(bucket), deny(map[string]any{"AWS": []string{testuser1.access, testuser2.access}}, "")},
+				probes:     get(accessAllowed, accessAllowed, accessDeniedByPolicy),
+			},
+			{
+				name:       "everyone excluded",
+				statements: []bucketStatement{grantEverything(bucket), deny("*", "")},
+				probes:     get(accessAllowed, accessAllowed, accessAllowed),
+			},
+			{
+				name:       "everyone excluded next to a user",
+				statements: []bucketStatement{grantEverything(bucket), deny(map[string]any{"AWS": []string{"*", testuser1.access}}, "")},
+				probes:     get(accessAllowed, accessAllowed, accessAllowed),
+			},
+			{
+				name:       "being excluded from a deny grants nothing",
+				statements: []bucketStatement{deny(user1, "")},
+				probes:     get(accessNotGranted, accessDeniedByPolicy, accessDeniedByPolicy),
+			},
+			{
+				name:       "condition that holds",
+				statements: []bucketStatement{grantEverything(bucket), deny(user1, `{"IpAddress":{"aws:SourceIp":"0.0.0.0/0"}}`)},
+				probes:     get(accessAllowed, accessDeniedByPolicy, accessDeniedByPolicy),
+			},
+			{
+				name:       "condition that does not hold",
+				statements: []bucketStatement{grantEverything(bucket), deny(user1, `{"NotIpAddress":{"aws:SourceIp":"0.0.0.0/0"}}`)},
+				probes:     get(accessAllowed, accessAllowed, accessAllowed),
+			},
+		})
+	})
+}
+
+// AccessControl_bucket_policy_not_principal_overrides_acl covers a Deny with
+// a NotPrincipal against access granted by the bucket ACL rather than by the
+// policy.
+func AccessControl_bucket_policy_not_principal_overrides_acl(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_not_principal_overrides_acl"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser1, testuser2 := getUser("user"), getUser("user")
+		if err := createUsers(s, []user{testuser1, testuser2}); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+			Bucket: &bucket,
+			ACL:    types.BucketCannedACLPublicRead,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		named, other, anonymous := userCaller(s, testuser1), userCaller(s, testuser2), anonymousCaller(s)
+		return runPolicyScenarios(s, bucket, []policyScenario{{
+			name: "public-read bucket",
+			statements: []bucketStatement{{
+				Effect: "Deny", NotPrincipal: map[string]any{"AWS": testuser1.access},
+				Action: "s3:ListBucket", Resource: bucketArn(bucket),
+			}},
+			probes: []accessProbe{
+				{named, "s3:ListBucket", "", accessAllowed},
+				{other, "s3:ListBucket", "", accessDeniedByPolicy},
+				{anonymous, "s3:ListBucket", "", accessDeniedByPolicy},
+				// the ACL grants it too, and the Deny doesn't cover it
+				{other, "s3:ListBucketMultipartUploads", "", accessAllowed},
+			},
+		}})
+	}, withOwnership(types.ObjectOwnershipBucketOwnerPreferred))
+}
+
+// AccessControl_bucket_policy_not_action covers statements with a NotAction,
+// which apply to every action but the ones it names, on the resources the
+// statement covers.
+func AccessControl_bucket_policy_not_action(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_not_action"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		if _, err := putObjects(s3client, []string{"obj"}, bucket); err != nil {
+			return err
+		}
+		caller := userCaller(s, testuser)
+
+		// requests makes one request for each action
+		requests := func(get, put, del, list, uploads accessResult) []accessProbe {
+			return []accessProbe{
+				{caller, "s3:GetObject", "obj", get},
+				{caller, "s3:PutObject", "new", put},
+				{caller, "s3:DeleteObject", "gone", del},
+				{caller, "s3:ListBucket", "", list},
+				{caller, "s3:ListBucketMultipartUploads", "", uploads},
+			}
+		}
+		statement := func(effect string, notAction any, resource ...string) bucketStatement {
+			return bucketStatement{
+				Effect: effect, Principal: map[string]any{"AWS": testuser.access}, NotAction: notAction, Resource: resource,
+			}
+		}
+		own, objects := bucketArn(bucket), objectsArn(bucket)
+		const yes, no, denied = accessAllowed, accessNotGranted, accessDeniedByPolicy
+
+		return runPolicyScenarios(s, bucket, []policyScenario{
+			{
+				name:       "allow on objects",
+				statements: []bucketStatement{statement("Allow", "s3:GetObject", objects)},
+				probes:     requests(no, yes, yes, no, no),
+			},
+			{
+				name:       "allow on the bucket and objects",
+				statements: []bucketStatement{statement("Allow", "s3:GetObject", own, objects)},
+				probes:     requests(no, yes, yes, yes, yes),
+			},
+			{
+				name:       "allow on the bucket",
+				statements: []bucketStatement{statement("Allow", "s3:ListBucket", own)},
+				probes:     requests(no, no, no, no, yes),
+			},
+			{
+				name:       "allow with several actions excluded",
+				statements: []bucketStatement{statement("Allow", []string{"s3:Get*", "s3:PutObject"}, own, objects)},
+				probes:     requests(no, no, yes, yes, yes),
+			},
+			{
+				// an excluded action must not be granted for its spelling
+				name:       "allow with an action excluded in another case",
+				statements: []bucketStatement{statement("Allow", "S3:getobject", objects)},
+				probes:     requests(no, yes, yes, no, no),
+			},
+			{
+				name:       "deny on objects",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:GetObject", objects)},
+				probes:     requests(yes, denied, denied, yes, yes),
+			},
+			{
+				name:       "deny on the bucket and objects",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", []string{"s3:Get*", "s3:ListBucket"}, own, objects)},
+				probes:     requests(yes, denied, denied, yes, denied),
+			},
+			{
+				name:       "deny with an action excluded in another case",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:getobject", objects)},
+				probes:     requests(yes, denied, denied, yes, yes),
+			},
+			{
+				name:       "deny excluding an action that does not exist",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:NoSuchAction", objects)},
+				probes:     requests(denied, denied, denied, yes, yes),
+			},
+			{
+				name:       "deny excluding an action of another service",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "ec2:*", objects)},
+				probes:     requests(denied, denied, denied, yes, yes),
+			},
+		})
+	})
+}
+
+// AccessControl_bucket_policy_not_resource covers statements with a
+// NotResource, which apply to every resource but the ones it names: the
+// bucket itself included, when only objects are named.
+func AccessControl_bucket_policy_not_resource(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_not_resource"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		if _, err := putObjects(s3client, []string{"obj", "private/obj", "public/obj"}, bucket); err != nil {
+			return err
+		}
+		caller := userCaller(s, testuser)
+
+		requests := func(get, getPrivate, getPublic, put, putPublic, list accessResult) []accessProbe {
+			return []accessProbe{
+				{caller, "s3:GetObject", "obj", get},
+				{caller, "s3:GetObject", "private/obj", getPrivate},
+				{caller, "s3:GetObject", "public/obj", getPublic},
+				{caller, "s3:PutObject", "new", put},
+				{caller, "s3:PutObject", "public/new", putPublic},
+				{caller, "s3:ListBucket", "", list},
+			}
+		}
+		statement := func(effect string, action any, notResource any) bucketStatement {
+			return bucketStatement{
+				Effect: effect, Principal: map[string]any{"AWS": testuser.access}, Action: action, NotResource: notResource,
+			}
+		}
+		own, objects := bucketArn(bucket), objectsArn(bucket)
+		private, public := objectArn(bucket, "private/*"), objectArn(bucket, "public/*")
+		const yes, no, denied = accessAllowed, accessNotGranted, accessDeniedByPolicy
+
+		return runPolicyScenarios(s, bucket, []policyScenario{
+			{
+				name:       "allow one action",
+				statements: []bucketStatement{statement("Allow", "s3:GetObject", private)},
+				probes:     requests(yes, no, yes, no, no, no),
+			},
+			{
+				name:       "allow every action",
+				statements: []bucketStatement{statement("Allow", "s3:*", private)},
+				probes:     requests(yes, no, yes, yes, yes, yes),
+			},
+			{
+				name:       "allow with several resources excluded",
+				statements: []bucketStatement{statement("Allow", "s3:*", []string{private, public})},
+				probes:     requests(yes, no, no, yes, no, yes),
+			},
+			{
+				name:       "allow with another bucket excluded",
+				statements: []bucketStatement{statement("Allow", "s3:GetObject", "arn:aws:s3:::some-other-bucket/*")},
+				probes:     requests(yes, yes, yes, no, no, no),
+			},
+			{
+				name:       "deny one action",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:GetObject", public)},
+				probes:     requests(denied, denied, yes, yes, yes, yes),
+			},
+			{
+				name:       "deny with a single character wildcard",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:GetObject", objectArn(bucket, "p??lic/ob*"))},
+				probes:     requests(denied, denied, yes, yes, yes, yes),
+			},
+			{
+				name:       "deny every action",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:*", public)},
+				probes:     requests(denied, denied, yes, denied, yes, denied),
+			},
+			{
+				name:       "deny with the bucket excluded",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:*", own)},
+				probes:     requests(denied, denied, denied, denied, denied, yes),
+			},
+			{
+				name:       "deny with the objects excluded",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:*", objects)},
+				probes:     requests(yes, yes, yes, yes, yes, denied),
+			},
+			{
+				name:       "deny with everything excluded",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:GetObject", "*")},
+				probes:     requests(yes, yes, yes, yes, yes, yes),
+			},
+			{
+				name:       "deny with every bucket excluded",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:GetObject", "arn:aws:s3:::*")},
+				probes:     requests(yes, yes, yes, yes, yes, yes),
+			},
+			{
+				name:       "deny excluding what is not a resource",
+				statements: []bucketStatement{grantEverything(bucket), statement("Deny", "s3:GetObject", "not-an-arn")},
+				probes:     requests(denied, denied, denied, yes, yes, yes),
+			},
+		})
+	})
+}
+
+// AccessControl_bucket_policy_not_resource_delete_objects covers a
+// DeleteObjects batch, whose keys are authorized one by one, against a Deny
+// with a NotResource.
+func AccessControl_bucket_policy_not_resource_delete_objects(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_not_resource_delete_objects"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+		if _, err := putObjects(s3client, []string{"obj", "public/obj"}, bucket); err != nil {
+			return err
+		}
+
+		if err := putBucketPolicyDoc(s, bucket, grantEverything(bucket), bucketStatement{
+			Effect: "Deny", Principal: "*", Action: "s3:DeleteObject", NotResource: objectArn(bucket, "public/*"),
+		}); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s.getUserClient(testuser).DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{Objects: []types.ObjectIdentifier{
+				{Key: getPtr("obj")},
+				{Key: getPtr("public/obj")},
+			}},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Deleted) != 1 || getString(out.Deleted[0].Key) != "public/obj" {
+			return fmt.Errorf("expected only public/obj to be deleted, instead got %v", out.Deleted)
+		}
+		if len(out.Errors) != 1 || getString(out.Errors[0].Key) != "obj" {
+			return fmt.Errorf("expected an error for obj only, instead got %v", out.Errors)
+		}
+		want := s3err.GetExplicitDenyAccessErr(testuser.access, "s3:DeleteObject", objectArn(bucket, "obj"), "a resource-based policy").BaseError()
+		if got := out.Errors[0]; getString(got.Code) != want.Code || getString(got.Message) != want.Description {
+			return fmt.Errorf("expected the error for obj to be %v: %v, instead got %v: %v",
+				want.Code, want.Description, getString(got.Code), getString(got.Message))
+		}
+		return nil
+	})
+}
+
+// AccessControl_bucket_policy_not_elements_combined covers statements with
+// more than one Not element: they apply to a request only when none of them
+// excludes it.
+func AccessControl_bucket_policy_not_elements_combined(s *S3Conf) error {
+	testName := "AccessControl_bucket_policy_not_elements_combined"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser1, testuser2 := getUser("user"), getUser("user")
+		if err := createUsers(s, []user{testuser1, testuser2}); err != nil {
+			return err
+		}
+		if _, err := putObjects(s3client, []string{"obj", "private/obj", "public/obj"}, bucket); err != nil {
+			return err
+		}
+		named, other := userCaller(s, testuser1), userCaller(s, testuser2)
+
+		return runPolicyScenarios(s, bucket, []policyScenario{
+			{
+				name: "allow with NotAction and NotResource",
+				statements: []bucketStatement{{
+					Effect: "Allow", Principal: map[string]any{"AWS": testuser1.access},
+					NotAction: "s3:PutObject", NotResource: objectArn(bucket, "private/*"),
+				}},
+				probes: []accessProbe{
+					{named, "s3:GetObject", "obj", accessAllowed},
+					{named, "s3:GetObject", "private/obj", accessNotGranted},
+					{named, "s3:PutObject", "new", accessNotGranted},
+					{named, "s3:ListBucket", "", accessAllowed},
+					{other, "s3:GetObject", "obj", accessNotGranted},
+				},
+			},
+			{
+				name: "deny with all three",
+				statements: []bucketStatement{grantEverything(bucket), {
+					Effect: "Deny", NotPrincipal: map[string]any{"AWS": testuser1.access},
+					NotAction: "s3:GetObject", NotResource: objectArn(bucket, "public/*"),
+				}},
+				probes: []accessProbe{
+					{named, "s3:PutObject", "new", accessAllowed},
+					{named, "s3:ListBucket", "", accessAllowed},
+					{other, "s3:GetObject", "obj", accessAllowed},
+					{other, "s3:PutObject", "new", accessDeniedByPolicy},
+					{other, "s3:PutObject", "public/new", accessAllowed},
+					{other, "s3:DeleteObject", "gone", accessDeniedByPolicy},
+					{other, "s3:ListBucket", "", accessDeniedByPolicy},
+				},
+			},
+		})
+	})
+}

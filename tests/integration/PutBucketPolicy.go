@@ -16,6 +16,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -998,5 +999,464 @@ func PutBucketPolicy_body_size_limit(s *S3Conf) error {
 			limit:  204800,
 			err:    getMalformedPolicyError("Normalized policy document exceeds the maximum allowed size of 20480 bytes"),
 		})
+	})
+}
+
+// PutBucketPolicy_missing_required_element covers a statement lacking one of
+// Effect, Principal, Action and Resource in either of its forms.
+func PutBucketPolicy_missing_required_element(s *S3Conf) error {
+	testName := "PutBucketPolicy_missing_required_element"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkInvalidPolicies(s, bucket, []invalidPolicyCase{
+			{"empty statement", bucketStatement{}, "Missing required field Effect"},
+			{
+				"no Effect",
+				bucketStatement{Principal: "*", Action: "s3:GetObject", Resource: objectsArn(bucket)},
+				"Missing required field Effect",
+			},
+			{
+				"no Principal",
+				bucketStatement{Effect: "Deny", Action: "s3:GetObject", Resource: objectsArn(bucket)},
+				"Missing required field Principal",
+			},
+			{
+				"no Principal next to NotAction and NotResource",
+				bucketStatement{Effect: "Allow", NotAction: "s3:GetObject", NotResource: objectArn(bucket, "private/*")},
+				"Missing required field Principal",
+			},
+			{
+				"no Action",
+				bucketStatement{Effect: "Deny", Principal: "*", Resource: objectsArn(bucket)},
+				"Missing required field Action",
+			},
+			{
+				"no Resource",
+				bucketStatement{Effect: "Deny", Principal: "*", Action: "s3:GetObject"},
+				"Statement is missing required element",
+			},
+			{
+				"neither Principal nor Action",
+				bucketStatement{Effect: "Deny", Resource: objectsArn(bucket)},
+				"Missing required field Principal",
+			},
+		})
+	})
+}
+
+// PutBucketPolicy_unknown_element covers a statement or a document with an
+// element S3 doesn't know. Storing it would leave a restriction the author
+// wrote, such as a misspelled Condition, silently unenforced.
+func PutBucketPolicy_unknown_element(s *S3Conf) error {
+	testName := "PutBucketPolicy_unknown_element"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		statement := `"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"` + objectsArn(bucket) + `"`
+		for _, tc := range []struct {
+			statement string
+			unknown   string
+		}{
+			{statement + `,"Foo":"bar"`, "Foo"},
+			{statement + `,"Conditions":{"StringEquals":{"aws:UserAgent":"x"}}`, "Conditions"},
+			{statement + `,"NotEffect":"Allow"`, "NotEffect"},
+			// element names are case-sensitive
+			{`"Effect":"Deny","notprincipal":"*","Action":"s3:GetObject","Resource":"` + objectsArn(bucket) + `"`, "notprincipal"},
+			{`"Effect":"Deny","Principal":"*","notAction":"s3:GetObject","Resource":"` + objectsArn(bucket) + `"`, "notAction"},
+			// it is reported before a missing element
+			{`"Effect":"Deny","Principal":"*","Resource":"` + objectsArn(bucket) + `","Foo":"bar"`, "Foo"},
+		} {
+			err := putBucketPolicy(s3client, bucket, `{"Statement":[{`+tc.statement+`}]}`)
+			if err := checkApiErr(err, getMalformedPolicyError("Unknown field "+tc.unknown)); err != nil {
+				return fmt.Errorf("%s: %w", tc.unknown, err)
+			}
+		}
+
+		for _, tc := range []struct {
+			document string
+			unknown  string
+		}{
+			{`{"Version":"2012-10-17","Foo":"bar","Statement":[{` + statement + `}]}`, "Foo"},
+			{`{"version":"2012-10-17","Statement":[{` + statement + `}]}`, "version"},
+			{`{"statement":[{` + statement + `}]}`, "statement"},
+			// not a second instance of Statement, on either side of it
+			{`{"Statement":[{` + statement + `}],"statement":[{` + statement + `}]}`, "statement"},
+			{`{"STATEMENT":[{` + statement + `}],"Statement":[{` + statement + `}]}`, "STATEMENT"},
+			// it is reported before anything wrong in a statement
+			{`{"Statement":[{` + statement + `,"Bar":"baz"}],"Foo":"bar"}`, "Foo"},
+		} {
+			err := putBucketPolicy(s3client, bucket, tc.document)
+			if err := checkApiErr(err, getMalformedPolicyError("Unknown field "+tc.unknown)); err != nil {
+				return fmt.Errorf("%s: %w", tc.document, err)
+			}
+		}
+		return nil
+	})
+}
+
+// PutBucketPolicy_duplicate_element covers a statement with an element and
+// its Not form, which are two instances of the same element, and a statement
+// or a document with the same element written twice.
+func PutBucketPolicy_duplicate_element(s *S3Conf) error {
+	testName := "PutBucketPolicy_duplicate_element"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		const instanceOf = "Statement/policy already has instance of "
+		if err := checkInvalidPolicies(s, bucket, []invalidPolicyCase{
+			{
+				"Principal and NotPrincipal in a Deny",
+				bucketStatement{Effect: "Deny", Principal: "*", NotPrincipal: "*", Action: "s3:GetObject", Resource: objectsArn(bucket)},
+				instanceOf + "Principal",
+			},
+			{
+				"Principal and NotPrincipal in an Allow",
+				bucketStatement{Effect: "Allow", Principal: "*", NotPrincipal: "*", Action: "s3:GetObject", Resource: objectsArn(bucket)},
+				instanceOf + "Principal",
+			},
+			{
+				"Action and NotAction",
+				bucketStatement{Effect: "Deny", Principal: "*", Action: "s3:GetObject", NotAction: "s3:PutObject", Resource: objectsArn(bucket)},
+				instanceOf + "Action",
+			},
+			{
+				"Resource and NotResource",
+				bucketStatement{Effect: "Deny", Principal: "*", Action: "s3:GetObject", Resource: objectsArn(bucket), NotResource: objectArn(bucket, "x")},
+				instanceOf + "Resource",
+			},
+		}); err != nil {
+			return err
+		}
+
+		for _, element := range []string{"Action", "NotAction"} {
+			err := putBucketPolicy(s3client, bucket, fmt.Sprintf(
+				`{"Statement":[{"Effect":"Deny","Principal":"*",%[1]q:"s3:GetObject",%[1]q:"s3:PutObject","Resource":%[2]q}]}`,
+				element, objectsArn(bucket)))
+			if err := checkApiErr(err, getMalformedPolicyError(instanceOf+"Action")); err != nil {
+				return fmt.Errorf("%s twice: %w", element, err)
+			}
+		}
+
+		deny := `[{"Effect":"Deny","Principal":"*","NotAction":"s3:GetObject","Resource":"` + objectsArn(bucket) + `"}]`
+		allow := `[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"` + objectsArn(bucket) + `"}]`
+		for _, tc := range []struct {
+			document string
+			element  string
+		}{
+			{`{"Statement":` + deny + `,"Statement":` + allow + `}`, "Statement"},
+			{`{"Statement":` + allow + `,"Statement":` + deny + `}`, "Statement"},
+			{`{"Statement":` + deny + `,"St\u0061tement":` + allow + `}`, "Statement"},
+			{`{"Version":"2012-10-17","Version":"2008-10-17","Statement":` + deny + `}`, "Version"},
+			{`{"Id":"x","Id":"y","Statement":` + deny + `}`, "Id"},
+		} {
+			err := putBucketPolicy(s3client, bucket, tc.document)
+			if err := checkApiErr(err, getMalformedPolicyError(instanceOf+tc.element)); err != nil {
+				return fmt.Errorf("%s: %w", tc.document, err)
+			}
+		}
+		return nil
+	})
+}
+
+func PutBucketPolicy_invalid_not_principal(s *S3Conf) error {
+	testName := "PutBucketPolicy_invalid_not_principal"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser := getUser("user")
+		if err := createUsers(s, []user{testuser}); err != nil {
+			return err
+		}
+
+		const (
+			allowed   = "Allow with NotPrincipal is not allowed."
+			empty     = "Missing required field NotPrincipal cannot be empty!"
+			syntax    = "Invalid policy syntax."
+			principal = "Invalid principal in policy"
+			missing   = "a_rarely_existing_user_account_1"
+		)
+		var cases []invalidPolicyCase
+		for _, tc := range []struct {
+			name         string
+			effect       string
+			notPrincipal any
+			message      string
+		}{
+			{"allow excluding a user", "Allow", map[string]any{"AWS": testuser.access}, allowed},
+			{"allow excluding everyone", "Allow", "*", allowed},
+			{"allow excluding a non existing user", "Allow", map[string]any{"AWS": missing}, allowed},
+			{"empty string", "Deny", "", empty},
+			{"empty object", "Deny", map[string]any{}, empty},
+			{"empty object in an allow", "Allow", map[string]any{}, empty},
+			{"empty AWS string", "Deny", map[string]any{"AWS": ""}, principal},
+			{"empty AWS list", "Deny", map[string]any{"AWS": []string{}}, "Missing required field Principal cannot be empty!"},
+			{"null", "Deny", json.RawMessage("null"), syntax},
+			{"number", "Deny", 5, syntax},
+			{"list with a number", "Deny", map[string]any{"AWS": []any{5}}, syntax},
+			{"unknown principal type", "Deny", map[string]any{"Foo": testuser.access}, syntax},
+			{"non existing user", "Deny", map[string]any{"AWS": missing}, principal},
+			{"non existing user next to an existing one", "Deny", map[string]any{"AWS": []string{testuser.access, missing}}, principal},
+			{"non existing user next to a wildcard", "Deny", map[string]any{"AWS": []string{"*", missing}}, principal},
+		} {
+			cases = append(cases, invalidPolicyCase{tc.name, bucketStatement{
+				Effect: tc.effect, NotPrincipal: tc.notPrincipal, Action: "s3:GetObject", Resource: objectsArn(bucket),
+			}, tc.message})
+		}
+		if err := checkInvalidPolicies(s, bucket, cases); err != nil {
+			return err
+		}
+
+		// an Allow is one however its JSON string is spelled
+		err := putBucketPolicy(s3client, bucket, fmt.Sprintf(
+			`{"Statement":[{"Effect":"\u0041llow","NotPrincipal":{"AWS":%q},"Action":"s3:GetObject","Resource":%q}]}`,
+			testuser.access, objectsArn(bucket)))
+		if err := checkApiErr(err, getMalformedPolicyError(allowed)); err != nil {
+			return fmt.Errorf("escaped allow excluding a user: %w", err)
+		}
+		return nil
+	})
+}
+
+func PutBucketPolicy_invalid_not_action(s *S3Conf) error {
+	testName := "PutBucketPolicy_invalid_not_action"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		const (
+			empty  = "Missing required field NotAction cannot be empty!"
+			syntax = "Invalid policy syntax."
+			action = "Policy has invalid action"
+		)
+		var cases []invalidPolicyCase
+		for _, tc := range []struct {
+			notAction any
+			message   string
+		}{
+			{"", empty},
+			{[]string{}, empty},
+			{json.RawMessage("null"), syntax},
+			{5, syntax},
+			{[]any{5, "s3:GetObject"}, syntax},
+			{map[string]string{"a": "b"}, syntax},
+			// a pattern excluding every action leaves the statement nothing
+			{"*", action},
+			{"**", action},
+			{"*:*", action},
+			{"s3:*", action},
+			{"s3*", action},
+			{"s3:?*", action},
+			{"S3:*", action},
+			{[]string{"s3:GetObject", "s3:*"}, action},
+		} {
+			cases = append(cases, invalidPolicyCase{fmt.Sprintf("NotAction %v", tc.notAction), bucketStatement{
+				Effect: "Deny", Principal: "*", NotAction: tc.notAction, Resource: objectsArn(bucket),
+			}, tc.message})
+		}
+		return checkInvalidPolicies(s, bucket, cases)
+	})
+}
+
+// PutBucketPolicy_invalid_not_resource covers the NotResource values
+// PutBucketPolicy refuses: malformed ones, ones excluding both the bucket
+// and all of its objects, and ones leaving nothing the statement's actions
+// apply to.
+func PutBucketPolicy_invalid_not_resource(s *S3Conf) error {
+	testName := "PutBucketPolicy_invalid_not_resource"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		const (
+			syntax   = "Invalid policy syntax."
+			resource = "Policy has invalid resource"
+			mismatch = "Action does not apply to any resource(s) in statement"
+			other    = "arn:aws:s3:::some-other-bucket/*"
+		)
+		own, objects, prefix := bucketArn(bucket), objectsArn(bucket), objectArn(bucket, "private/*")
+		both := []string{"s3:GetObject", "s3:ListBucket"}
+
+		var cases []invalidPolicyCase
+		for _, tc := range []struct {
+			notResource any
+			action      any
+			message     string
+		}{
+			{json.RawMessage("null"), "s3:GetObject", syntax},
+			{5, "s3:GetObject", syntax},
+			{[]any{prefix, 5}, "s3:GetObject", syntax},
+			{[]string{}, "s3:GetObject", mismatch},
+
+			{[]string{own, objects}, "s3:GetObject", resource},
+			{[]string{own, objects}, "s3:*", resource},
+			{[]string{objects, own, prefix}, "s3:ListBucket", resource},
+			{[]string{other, objects}, "s3:GetObject", resource},
+
+			// no object is left for an object action
+			{objects, "s3:GetObject", mismatch},
+			{objects, "s3:Abort*", mismatch},
+			{objects, both, mismatch},
+			{objectArn(bucket, "**"), "s3:GetObject", mismatch},
+			{objectArn(bucket, "?*"), "s3:GetObject", mismatch},
+			{[]string{prefix, objects}, "s3:GetObject", mismatch},
+			// the bucket isn't left for a bucket action, unless all that is
+			// excluded are objects of this bucket
+			{own, "s3:ListBucket", mismatch},
+			{own, both, mismatch},
+			{own + "*", "s3:ListBucket", mismatch},
+			{[]string{prefix, own}, "s3:ListBucket", mismatch},
+			{"*", "s3:ListBucket", mismatch},
+			{other, "s3:ListBucket", mismatch},
+			{[]string{prefix, other}, "s3:ListBucket", mismatch},
+		} {
+			cases = append(cases, invalidPolicyCase{fmt.Sprintf("NotResource %v with %v", tc.notResource, tc.action), bucketStatement{
+				Effect: "Deny", Principal: "*", Action: tc.action, NotResource: tc.notResource,
+			}, tc.message})
+		}
+		return checkInvalidPolicies(s, bucket, cases)
+	})
+}
+
+// PutBucketPolicy_not_elements_success covers the statements with a
+// NotPrincipal, a NotAction or a NotResource PutBucketPolicy stores, and
+// that GetBucketPolicy returns them as they were written.
+func PutBucketPolicy_not_elements_success(s *S3Conf) error {
+	testName := "PutBucketPolicy_not_elements_success"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		testuser1, testuser2 := getUser("user"), getUser("user")
+		if err := createUsers(s, []user{testuser1, testuser2}); err != nil {
+			return err
+		}
+		own, objects, prefix := bucketArn(bucket), objectsArn(bucket), objectArn(bucket, "private/*")
+
+		var statements []bucketStatement
+		for _, notPrincipal := range []any{
+			"*",
+			map[string]any{"AWS": "*"},
+			map[string]any{"AWS": testuser1.access},
+		} {
+			statements = append(statements, bucketStatement{Effect: "Deny", NotPrincipal: notPrincipal, Action: "s3:GetObject", Resource: objects})
+		}
+		for _, notAction := range []any{
+			"s3:GetObject",
+			[]string{"s3:GetObject", "s3:PutObject"},
+			[]string{"s3:Get*", "s3:List*"},
+			"s3:*Object*",
+			// one not applying to the resources
+			"s3:ListBucket",
+			// any name is taken, known or not, in any case
+			"s3:getobject",
+			"S3:GetObject",
+			"s3:NoSuchAction",
+			"GetObject",
+			"ec2:*",
+			[]string{"", "s3:GetObject"},
+		} {
+			for _, resource := range []any{own, objects, []string{own, objects}} {
+				statements = append(statements, bucketStatement{Effect: "Allow", Principal: "*", NotAction: notAction, Resource: resource})
+			}
+		}
+		for _, tc := range []struct {
+			notResource any
+			action      any
+		}{
+			{prefix, "s3:GetObject"},
+			{prefix, "s3:ListBucket"},
+			{prefix, []string{"s3:GetObject", "s3:ListBucket"}},
+			{[]string{prefix, objectArn(bucket, "public/*")}, "s3:*"},
+			{own, "s3:GetObject"},
+			{own, "s3:*"},
+			{objects, "s3:ListBucket"},
+			{objects, "s3:Get*"},
+			{objects, "s3:*"},
+			{own + "*", "s3:GetObject"},
+			// it may name anything, not only resources of this bucket
+			{"*", "s3:GetObject"},
+			{"arn:aws:s3:::*", "s3:GetObject"},
+			{"arn:aws:s3:::some-other-bucket/*", "s3:GetObject"},
+			{"not-an-arn", "s3:GetObject"},
+			{"", "s3:GetObject"},
+		} {
+			statements = append(statements, bucketStatement{Effect: "Deny", Principal: "*", Action: tc.action, NotResource: tc.notResource})
+		}
+		statements = append(statements,
+			bucketStatement{Effect: "Allow", Principal: "*", NotAction: "s3:PutObject", NotResource: prefix},
+			bucketStatement{Effect: "Deny", NotPrincipal: map[string]any{"AWS": testuser1.access}, NotAction: "s3:GetObject", NotResource: prefix},
+		)
+
+		// S3 may return a list of principals in another order and without its
+		// duplicates, so these are only checked to be accepted.
+		for _, names := range [][]string{
+			{testuser1.access, testuser2.access},
+			{testuser1.access, testuser1.access},
+			// unlike in a Principal, the wildcard may have company
+			{"*", testuser1.access},
+		} {
+			if err := putBucketPolicyDoc(s, bucket, bucketStatement{
+				Effect: "Deny", NotPrincipal: map[string]any{"AWS": names}, Action: "s3:GetObject", Resource: objects,
+			}); err != nil {
+				return fmt.Errorf("NotPrincipal %v: %w", names, err)
+			}
+		}
+
+		for _, statement := range statements {
+			doc := bucketPolicyDoc(statement)
+			if err := putBucketPolicy(s3client, bucket, doc); err != nil {
+				return fmt.Errorf("%s: %w", doc, err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: &bucket})
+			cancel()
+			if err != nil {
+				return err
+			}
+			if getString(out.Policy) != doc {
+				return fmt.Errorf("expected the bucket policy to be %s, instead got %s", doc, getString(out.Policy))
+			}
+		}
+		return nil
+	})
+}
+
+// PutBucketPolicy_not_elements_condition covers the Condition of a statement
+// with a NotAction or a NotResource. Since a NotAction names none of the
+// actions the statement covers, a key may be used when it applies to at
+// least one of them that can be made on the statement's resources.
+func PutBucketPolicy_not_elements_condition(s *S3Conf) error {
+	testName := "PutBucketPolicy_not_elements_condition"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		const mismatch = "Conditions do not apply to combination of actions and resources in statement"
+		own, objects, prefix := bucketArn(bucket), objectsArn(bucket), objectArn(bucket, "private/*")
+		equals := func(key string) string { return fmt.Sprintf(`{"StringEquals":{%q:"foo"}}`, key) }
+		listAndPut := []string{"s3:List*", "s3:Put*"}
+
+		for _, tc := range []struct {
+			name      string
+			statement bucketStatement
+			condition string
+			// message is empty for a policy that is stored
+			message string
+		}{
+			{"list key, objects", bucketStatement{NotAction: "s3:GetObject", Resource: objects}, equals("s3:prefix"), mismatch},
+			{"list key, bucket", bucketStatement{NotAction: "s3:GetObject", Resource: own}, equals("s3:prefix"), ""},
+			{"list key, bucket and objects", bucketStatement{NotAction: "s3:GetObject", Resource: []string{own, objects}}, equals("s3:prefix"), ""},
+			{"list key, one of its actions excluded", bucketStatement{NotAction: "s3:ListBucket", Resource: own}, equals("s3:prefix"), ""},
+			{"list key, all of its actions excluded", bucketStatement{NotAction: listAndPut, Resource: own}, equals("s3:prefix"), mismatch},
+			{"acl key, objects", bucketStatement{NotAction: "s3:GetObject", Resource: objects}, equals("s3:x-amz-acl"), ""},
+			{"acl key, bucket", bucketStatement{NotAction: "s3:GetObject", Resource: own}, equals("s3:x-amz-acl"), ""},
+			{"acl key, all of its actions excluded", bucketStatement{NotAction: listAndPut, Resource: []string{own, objects}}, equals("s3:x-amz-acl"), mismatch},
+			{"version key, objects", bucketStatement{NotAction: listAndPut, Resource: objects}, equals("s3:VersionId"), ""},
+			{"version key, bucket", bucketStatement{NotAction: listAndPut, Resource: own}, equals("s3:VersionId"), mismatch},
+			{"list key, bucket excluded", bucketStatement{NotAction: "s3:GetObject", NotResource: own}, equals("s3:prefix"), mismatch},
+			{"list key, objects excluded", bucketStatement{NotAction: "s3:GetObject", NotResource: objects}, equals("s3:prefix"), ""},
+			{"generic key", bucketStatement{NotAction: listAndPut, Resource: objects}, `{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}`, ""},
+
+			{"NotResource, key of the action", bucketStatement{Action: "s3:ListBucket", NotResource: prefix}, equals("s3:prefix"), ""},
+			{"NotResource, key of another action", bucketStatement{Action: "s3:GetObject", NotResource: prefix}, equals("s3:prefix"), mismatch},
+			{"NotResource, action not applying", bucketStatement{Action: "s3:GetObject", NotResource: objects}, equals("s3:prefix"), "Action does not apply to any resource(s) in statement"},
+
+			{"unknown key", bucketStatement{NotAction: "s3:GetObject", Resource: objects}, equals("s3:FakeKeyDoesNotExist"), "Policy has an invalid condition key"},
+			{"unknown key, action not applying", bucketStatement{Action: "s3:GetObject", NotResource: objects}, equals("s3:FakeKeyDoesNotExist"), "Policy has an invalid condition key"},
+			{"unknown operator", bucketStatement{NotAction: "s3:GetObject", Resource: objects}, `{"NotARealOperator":{"aws:SourceIp":"1.2.3.4/32"}}`, "Invalid Condition type : NotARealOperator"},
+			{"invalid address", bucketStatement{NotAction: "s3:GetObject", Resource: objects}, `{"IpAddress":{"aws:SourceIp":"not-an-ip"}}`, "Invalid IP address in Conditions"},
+		} {
+			tc.statement.Effect, tc.statement.Principal, tc.statement.Condition = "Deny", "*", json.RawMessage(tc.condition)
+			err := putBucketPolicyDoc(s, bucket, tc.statement)
+			if tc.message != "" {
+				err = checkApiErr(err, getMalformedPolicyError(tc.message))
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
 	})
 }

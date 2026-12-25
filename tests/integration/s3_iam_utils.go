@@ -233,8 +233,9 @@ func putBucketPolicyDoc(s *S3Conf, bucket string, statements ...bucketStatement)
 // bucketStatement is one S3 bucket-policy statement, built as a typed value
 // rather than a formatted JSON string so a test typo is a compile error.
 // It mirrors accessStatement (iam_access_control.go) for identity policies;
-// the difference is Principal, which bucket policies require and identity
-// policies forbid.
+// the difference is Principal or NotPrincipal, one of which bucket policies
+// require and identity policies forbid. An element left nil is omitted from
+// the document, while an empty value ("", []string{}) is written.
 //
 // Under the standalone IAM service — the only backend these groups run
 // against — Principal names an AWS-style ARN, the way real S3 does
@@ -245,12 +246,15 @@ func putBucketPolicyDoc(s *S3Conf, bucket string, statements ...bucketStatement)
 // The gateway's other IAM backends have no ARNs at all and keep naming
 // principals by access key id; those are the Access_Control tests, not these.
 type bucketStatement struct {
-	Sid       string          `json:"Sid,omitempty"`
-	Effect    string          `json:"Effect"`
-	Principal any             `json:"Principal"`
-	Action    any             `json:"Action"`
-	Resource  any             `json:"Resource"`
-	Condition json.RawMessage `json:"Condition,omitempty"`
+	Sid          string          `json:"Sid,omitempty"`
+	Effect       string          `json:"Effect,omitempty"`
+	Principal    any             `json:"Principal,omitempty"`
+	NotPrincipal any             `json:"NotPrincipal,omitempty"`
+	Action       any             `json:"Action,omitempty"`
+	NotAction    any             `json:"NotAction,omitempty"`
+	Resource     any             `json:"Resource,omitempty"`
+	NotResource  any             `json:"NotResource,omitempty"`
+	Condition    json.RawMessage `json:"Condition,omitempty"`
 }
 
 // bucketPolicyDoc marshals statements into a complete bucket-policy
@@ -1085,4 +1089,18 @@ func getRoleAs(principal *s3IAMPrincipal, roleName string) error {
 	defer cancel()
 	_, err := iam.NewFromConfig(cfg).GetRole(ctx, &iam.GetRoleInput{RoleName: &roleName})
 	return err
+}
+
+// asCaller makes p the caller of a policyScenario.
+func (p *s3IAMPrincipal) asCaller() accessCaller {
+	return accessCaller{
+		name:   p.arn,
+		client: p.client,
+		implicitDeny: func(action, resourceArn string) s3err.S3Error {
+			return wantImplicitDeny(p.arn, action, resourceArn)
+		},
+		explicitDeny: func(action, resourceArn string) s3err.S3Error {
+			return wantExplicitResourceDeny(p.arn, action, resourceArn)
+		},
+	}
 }

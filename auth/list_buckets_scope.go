@@ -163,8 +163,8 @@ func (bp *BucketPolicy) visibilityFor(acc Account, bucket string, condCtx map[st
 	var isAllowed bool
 	for _, statement := range bp.Statement {
 		if !statement.matchesPrincipal(acc) ||
-			!statement.Actions.FindMatch(ListBucketAction) ||
-			!statement.Resources.FindMatch(bucket, nil) {
+			!statement.matchesAction(ListBucketAction) ||
+			!statement.matchesResource(bucket, nil) {
 			continue
 		}
 
