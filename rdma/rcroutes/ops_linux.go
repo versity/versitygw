@@ -122,6 +122,7 @@ func (e *opsEmitter) synthesize() (fiber.Ctx, func()) {
 	// into bucket/key, so the synthesized path must be the object
 	// path in canonical form.
 	ctx.Path("/" + e.bucket + "/" + e.key)
+	utils.ContextKeyPathDecoded.Set(ctx, true)
 	utils.ContextKeyAccount.Set(ctx, e.acct)
 	utils.ContextKeyRegion.Set(ctx, e.region)
 	utils.ContextKeyStartTime.Set(ctx, e.start)

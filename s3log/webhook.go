@@ -64,7 +64,7 @@ func (wl *WebhookLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMeta
 	lf := LogFields{}
 
 	access := "-"
-	reqURI := ctx.OriginalURL()
+	reqURI := requestLine(ctx)
 	path := strings.Split(ctx.Path(), "/")
 	var bucket, object string
 	if len(path) > 1 {
@@ -88,7 +88,7 @@ func (wl *WebhookLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMeta
 			errorCode = serr.BaseError().Code
 			httpStatus = serr.StatusCode()
 		} else {
-			errorCode = err.Error()
+			errorCode = s3err.GetAPIError(s3err.ErrInternalError).Code
 			httpStatus = 500
 		}
 	}
