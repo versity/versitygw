@@ -139,6 +139,8 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	gate := d.coord.bucketLock(bucket)
 	gate.RLock()
 	defer gate.RUnlock()
+	var done retiree // removed once the namespace lock is released
+	defer func() { done.remove(d.fs) }()
 	stripe := d.coord.ns.stripeFor(bucket, key)
 	stripe.Lock()
 	defer stripe.Unlock()
@@ -164,5 +166,6 @@ func (d *Daos) deleteFile(bucket, key string) error {
 		d.removeRecord(bucket, opID)
 		return mapKeyErr(merr)
 	}
+	done = d.retire(retiree{rp, recordPath(bucket, opID)})
 	return nil
 }

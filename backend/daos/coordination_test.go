@@ -397,6 +397,7 @@ func (b *beforeRetireFS) Move(src, dst string) error {
 func TestObjectReplacedBeforeItIsRetired(t *testing.T) {
 	for name, change := range map[string]func(*testing.T, *Daos){
 		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
+		"delete":    func(t *testing.T, d *Daos) { deleteKey(t, d, "obj") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			d, fs := newTest(t)
@@ -417,6 +418,7 @@ func TestObjectReplacedBeforeItIsRetired(t *testing.T) {
 func TestLastReaderRemovesTheRecord(t *testing.T) {
 	for name, change := range map[string]func(*testing.T, *Daos){
 		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
+		"delete":    func(t *testing.T, d *Daos) { deleteKey(t, d, "obj") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			d, fs := newTest(t)
@@ -587,6 +589,7 @@ func (h hideRetiredFS) Open(p string, flags int) (Object, error) {
 func TestUnidentifiedFileStays(t *testing.T) {
 	for name, change := range map[string]func(*testing.T, *Daos){
 		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
+		"delete":    func(t *testing.T, d *Daos) { deleteKey(t, d, "obj") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			d, fs := newTest(t)
@@ -718,5 +721,142 @@ func TestBucketDeletionDuringAnOpen(t *testing.T) {
 	wantNotEmpty(t, <-deleted)
 	if body, err := io.ReadAll(out.Body); err != nil || string(body) != "bytes" {
 		t.Fatalf("open body = %q, %v", body, err)
+	}
+}
+
+// A DELETE moves the object aside for its readers. With none, nothing stays.
+func TestDeleteLeavesNoTemporaryFile(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	deleteKey(t, d, "obj")
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+	// The bucket can also be deleted after a restart.
+	if err := NewWithFS(fs).DeleteBucket(context.Background(), "bucket"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// removeHookFS calls hook for every retired file that is removed.
+type removeHookFS struct {
+	FS
+	hook func()
+}
+
+func (r removeHookFS) Remove(p string, force bool) error {
+	if strings.Contains(p, "/retire-") {
+		r.hook()
+	}
+	return r.FS.Remove(p, force)
+}
+
+// DeleteBucket would stumble over files that go away while it lists them.
+func TestDeleteRemovesUnderTheLock(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	gate := d.coord.bucketLock("bucket")
+	removed := 0
+	d.fs = removeHookFS{FS: fs, hook: func() {
+		removed++
+		if gate.TryLock() {
+			gate.Unlock()
+			t.Error("the bucket is not locked")
+		}
+	}}
+	deleteKey(t, d, "obj")
+	if removed != 1 {
+		t.Fatalf("%d files removed", removed)
+	}
+}
+
+// The deletion of a bucket and of its last object can come together. The
+// object goes first, and a reader keeps the bucket.
+func TestBucketDeletionDuringADelete(t *testing.T) {
+	d, _ := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	bodySurvives(t, d, "obj", "bytes", func() {
+		result := deleteBucketMidway(d)
+		deleteKey(t, d, "obj")
+		wantNotEmpty(t, result())
+	})
+	putBody(t, d, "obj", []byte("again"))
+	result := deleteBucketMidway(d)
+	deleteKey(t, d, "obj")
+	if err := result(); err != nil {
+		t.Fatalf("deletion of the empty bucket = %v", err)
+	}
+}
+
+// DELETE sees the readers under another name too.
+func TestDeleteSeesReadersUnderEveryName(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "data/obj", []byte("old"))
+	linkDirectory(fs, "current", "data")
+	bodySurvives(t, d, "current/obj", "old", func() { deleteKey(t, d, "data/obj") })
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+}
+
+// An object can leave its name and come back, by renames on the filesystem.
+func TestReaderOfARenamedObject(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	bodySurvives(t, d, "obj", "old", func() {
+		if err := fs.Move("bucket/obj", "bucket/saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := plantFile(fs, "bucket/obj"); err != nil {
+			t.Fatal(err)
+		}
+		deleteKey(t, d, "obj")
+		if err := fs.Move("bucket/saved", "bucket/obj"); err != nil {
+			t.Fatal(err)
+		}
+		deleteKey(t, d, "obj")
+		wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+	})
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+}
+
+// A GET through a link to another bucket does not wait for a DELETE there. It
+// still gets the bytes of the object it found.
+func TestDeleteDuringAnOpenThroughAnotherBucket(t *testing.T) {
+	d, fs := newTest(t)
+	if err := fs.Mkdir("linked"); err != nil {
+		t.Fatal(err)
+	}
+	putBody(t, d, "dir/obj", []byte("bytes"))
+	fs.root.kids["linked"].kids["dir"] = fs.root.kids["bucket"].kids["dir"]
+	deleted := make(chan error, 1)
+	d.fs = &slowOpenFS{FS: fs, hook: func() {
+		go func() {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket: backend.GetPtrFromString("bucket"),
+				Key:    backend.GetPtrFromString("dir/obj"),
+			})
+			deleted <- err
+		}()
+		awaitWriter(t, d)
+	}}
+	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("linked"),
+		Key:    backend.GetPtrFromString("dir/obj"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	if body, err := io.ReadAll(out.Body); err != nil || string(body) != "bytes" {
+		t.Fatalf("open body = %q, %v", body, err)
+	}
+	out.Body.Close()
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
 	}
 }
