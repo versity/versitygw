@@ -198,6 +198,16 @@ func (c *websiteController) serve(ctx fiber.Ctx, readObject websiteObjectReader)
 		return sendError(ctx, result.Err)
 	}
 
+	if indexKey := folderIndexKey(req.key, req.config); indexKey != "" && result.StatusCode == http.StatusNotFound {
+		index := c.headObject(ctx, req.bucket, indexKey)
+		if index.Err == nil {
+			return redirectToFolder(ctx, req.key)
+		}
+		if index.StatusCode >= http.StatusInternalServerError {
+			return sendError(ctx, index.Err)
+		}
+	}
+
 	if rule := req.config.MatchPostErrorRoutingRule(req.key, result.StatusCode); rule != nil {
 		return applyRedirect(ctx, rule.Redirect, rule.Condition, req.key)
 	}
@@ -344,6 +354,23 @@ func resolveIndexKey(key string, config *s3response.WebsiteConfiguration) string
 	return key
 }
 
+// folderIndexKey returns the index document key of the folder that a key
+// without a trailing slash may name, e.g. "docs/index.html" for "docs". It
+// returns an empty string if there is no index document to look for, or if the
+// key has a leading slash, as a redirect to "//docs/" names another host.
+func folderIndexKey(key string, config *s3response.WebsiteConfiguration) string {
+	if key == "" || strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") {
+		return ""
+	}
+
+	folder := key + "/"
+	if indexKey := resolveIndexKey(folder, config); indexKey != folder {
+		return indexKey
+	}
+
+	return ""
+}
+
 func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) websiteResult {
 	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key); err != nil {
 		return websiteResult{
@@ -459,6 +486,17 @@ func applyRedirect(ctx fiber.Ctx, redirect *s3response.Redirect, condition *s3re
 	location := websiteLocation(protocol, host, key,
 		string(ctx.Request().URI().QueryString()))
 	return sendRedirect(ctx, httpCode, location)
+}
+
+// redirectToFolder sends a 302 redirect to the key with a trailing slash, so
+// that the relative links of the index document resolve inside the folder. The
+// location has no scheme or host, as it stays on the site the client is using.
+func redirectToFolder(ctx fiber.Ctx, key string) error {
+	location := url.URL{
+		Path:     "/" + key + "/",
+		RawQuery: string(ctx.Request().URI().QueryString()),
+	}
+	return sendRedirect(ctx, http.StatusFound, location.String())
 }
 
 // websiteLocation builds a redirect target url. The object key is

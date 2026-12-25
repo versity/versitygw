@@ -518,6 +518,53 @@ func WebsiteHosting_index_document(s *S3Conf) error {
 	})
 }
 
+// WebsiteHosting_folder_without_trailing_slash tests that a request for a
+// folder without the trailing slash is redirected to the folder when it has an
+// index document, and gets a 404 when it has none.
+func WebsiteHosting_folder_without_trailing_slash(s *S3Conf) error {
+	testName := "WebsiteHosting_folder_without_trailing_slash"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		err := putBucketWebsiteConfig(s3client, bucket, &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{
+				Suffix: getPtr("index.html"),
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := grantPublicBucketPolicy(s3client, bucket, policyTypeObject); err != nil {
+			return err
+		}
+
+		if _, err := putObjects(s3client, []string{"docs/index.html", "images/logo.png"}, bucket); err != nil {
+			return err
+		}
+
+		for _, request := range []func(*S3Conf, string, string, map[string]string) (*http.Response, error){
+			websiteGet,
+			websiteHead,
+		} {
+			resp, err := request(s, bucket, "docs?lang=en", nil)
+			if err != nil {
+				return err
+			}
+			if got := resp.Header.Get("Location"); got != "/docs/?lang=en" {
+				resp.Body.Close()
+				return fmt.Errorf("expected Location %q, got %q", "/docs/?lang=en", got)
+			}
+			if err := checkWebsiteResponse(resp, http.StatusFound, nil); err != nil {
+				return err
+			}
+		}
+
+		resp, err := websiteGet(s, bucket, "images", nil)
+		if err != nil {
+			return err
+		}
+		return checkWebsiteErrorResponse(resp, s3err.GetAPIError(s3err.ErrNoSuchKey))
+	})
+}
+
 // WebsiteHosting_index_error_document_and_routing_rules covers a combined
 // website configuration with index, error document, pre-rule, and post-rule.
 func WebsiteHosting_index_error_document_and_routing_rules(s *S3Conf) error {
