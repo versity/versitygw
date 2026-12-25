@@ -18,11 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -313,6 +316,219 @@ func TestWebsiteHandlerObjectRedirectLocation(t *testing.T) {
 	}
 	if got := readBody(t, resp); got != "" {
 		t.Fatalf("body = %q, want empty body", got)
+	}
+}
+
+const conditionalTestETag = "etag-page"
+
+var conditionalTestModTime = time.Date(2026, time.December, 1, 10, 0, 0, 0, time.UTC)
+
+// conditionalTestBackend applies the range and the preconditions to the objects
+// of websiteTestBackend, as the real backends do.
+type conditionalTestBackend struct {
+	*websiteTestBackend
+}
+
+func (b conditionalTestBackend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	res, err := b.websiteTestBackend.GetObject(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+
+	etag := `"` + conditionalTestETag + `"`
+	err = backend.EvaluatePreconditions(etag, conditionalTestModTime, backend.PreConditions{
+		IfMatch:       input.IfMatch,
+		IfNoneMatch:   input.IfNoneMatch,
+		IfModSince:    input.IfModifiedSince,
+		IfUnmodeSince: input.IfUnmodifiedSince,
+	})
+	if errors.Is(err, s3err.GetAPIError(s3err.ErrNotModified)) {
+		return &s3.GetObjectOutput{
+			ETag:                    &etag,
+			LastModified:            &conditionalTestModTime,
+			WebsiteRedirectLocation: res.WebsiteRedirectLocation,
+		}, err
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	size := *res.ContentLength
+	start, length, isValid, err := backend.ParseObjectRange(size, backend.GetStringFromPtr(input.Range))
+	if err != nil {
+		return nil, err
+	}
+	if isValid {
+		contentRange := fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size)
+		res.ContentRange = &contentRange
+	}
+	res.ETag = &etag
+	res.LastModified = &conditionalTestModTime
+	res.ContentLength = &length
+	res.Body = io.NopCloser(strings.NewReader(b.objects[*input.Key][start : start+length]))
+	return res, nil
+}
+
+func (b conditionalTestBackend) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
+	res, err := b.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:            input.Bucket,
+		Key:               input.Key,
+		Range:             input.Range,
+		IfMatch:           input.IfMatch,
+		IfNoneMatch:       input.IfNoneMatch,
+		IfModifiedSince:   input.IfModifiedSince,
+		IfUnmodifiedSince: input.IfUnmodifiedSince,
+	})
+	if res == nil {
+		return nil, err
+	}
+	return &s3.HeadObjectOutput{
+		ETag:                    res.ETag,
+		LastModified:            res.LastModified,
+		ContentLength:           res.ContentLength,
+		ContentRange:            res.ContentRange,
+		ContentType:             res.ContentType,
+		WebsiteRedirectLocation: res.WebsiteRedirectLocation,
+	}, err
+}
+
+func TestWebsiteHandlerRangeAndConditionalHeaders(t *testing.T) {
+	const (
+		page         = "0123456789"
+		errorPage    = "error page"
+		etag         = `"` + conditionalTestETag + `"`
+		lastModified = "Tue, 01 Dec 2026 10:00:00 GMT"
+		dayBefore    = "Mon, 30 Nov 2026 10:00:00 GMT"
+	)
+
+	for _, tt := range []struct {
+		name      string
+		path      string
+		headers   map[string]string
+		status    int
+		body      string
+		bodyRange string
+		location  string
+	}{
+		{name: "no headers", path: "/page", status: 200, body: page},
+		{name: "range", path: "/page", headers: map[string]string{"Range": "bytes=2-4"}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
+		{name: "open range", path: "/page", headers: map[string]string{"Range": "bytes=7-"}, status: 206, body: "789", bodyRange: "bytes 7-9/10"},
+		{name: "malformed range", path: "/page", headers: map[string]string{"Range": "bytes=a-b"}, status: 200, body: page},
+		{name: "range past the end", path: "/page", headers: map[string]string{"Range": "bytes=10-"}, status: 416, body: errorPage},
+		{name: "range of a missing object", path: "/missing", headers: map[string]string{"Range": "bytes=2-4"}, status: 404, body: errorPage},
+		{name: "If-None-Match, same ETag", path: "/page", headers: map[string]string{"If-None-Match": etag}, status: 304},
+		{name: "If-None-Match, other ETag", path: "/page", headers: map[string]string{"If-None-Match": `"other"`}, status: 200, body: page},
+		{name: "If-None-Match, missing object", path: "/missing", headers: map[string]string{"If-None-Match": "*"}, status: 404, body: errorPage},
+		{name: "If-Modified-Since, not modified", path: "/page", headers: map[string]string{"If-Modified-Since": lastModified}, status: 304},
+		{name: "If-Modified-Since, modified", path: "/page", headers: map[string]string{"If-Modified-Since": dayBefore}, status: 200, body: page},
+		{name: "If-Match, other ETag", path: "/page", headers: map[string]string{"If-Match": `"other"`}, status: 412, body: errorPage},
+		{name: "If-Unmodified-Since, modified", path: "/page", headers: map[string]string{"If-Unmodified-Since": dayBefore}, status: 412, body: errorPage},
+		{name: "If-Range, same ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": etag}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
+		{name: "If-Range, other ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": `"other"`}, status: 200, body: page},
+		{name: "If-Range, other ETag and range past the end", path: "/page", headers: map[string]string{"Range": "bytes=10-", "If-Range": `"other"`}, status: 200, body: page},
+		{name: "If-Range, not modified", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": lastModified}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
+		{name: "If-Range, modified", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": dayBefore}, status: 200, body: page},
+		{name: "If-Range, weak ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": "W/" + etag}, status: 200, body: page},
+		{name: "If-Range and If-Match", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": `"other"`, "If-Match": etag}, status: 200, body: page},
+		{name: "If-Range without a range", path: "/page", headers: map[string]string{"If-Range": `"other"`}, status: 200, body: page},
+		{name: "redirect, range of an empty object", path: "/moved", headers: map[string]string{"Range": "bytes=0-"}, status: 301, location: "/page"},
+		{name: "redirect, If-Match", path: "/moved", headers: map[string]string{"If-Match": `"other"`}, status: 301, location: "/page"},
+		{name: "redirect, If-None-Match", path: "/moved", headers: map[string]string{"If-None-Match": etag}, status: 301, location: "/page"},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(method+" "+tt.name, func(t *testing.T) {
+				be := newWebsiteTestBackend(t, s3response.WebsiteConfiguration{
+					IndexDocument: &s3response.IndexDocument{Suffix: "index.html"},
+					ErrorDocument: &s3response.ErrorDocument{Key: "error.html"},
+				}, map[string]string{"page": page, "error.html": errorPage, "moved": ""}, true)
+				be.objectRedirects["moved"] = "/page"
+
+				resp := websiteRequestWithHeaders(t, conditionalTestBackend{be}, method, tt.path, tt.headers)
+				defer resp.Body.Close()
+
+				if resp.StatusCode != tt.status {
+					t.Fatalf("status = %d, want %d", resp.StatusCode, tt.status)
+				}
+				wantBody := tt.body
+				if method == http.MethodHead {
+					wantBody = ""
+				}
+				if got := readBody(t, resp); got != wantBody {
+					t.Fatalf("body = %q, want %q", got, wantBody)
+				}
+				if got := resp.Header.Get("Content-Range"); got != tt.bodyRange {
+					t.Fatalf("Content-Range = %q, want %q", got, tt.bodyRange)
+				}
+				if got := resp.Header.Get("Location"); got != tt.location {
+					t.Fatalf("Location = %q, want %q", got, tt.location)
+				}
+				if tt.status == http.StatusNotModified {
+					if got := resp.Header.Get("ETag"); got != etag {
+						t.Fatalf("ETag = %q, want %q", got, etag)
+					}
+					if got := resp.Header.Get("Content-Type"); got != "" {
+						t.Fatalf("Content-Type = %q, want none", got)
+					}
+				}
+			})
+		}
+	}
+}
+
+// noMetadataTestBackend reports a 304 with no output, as the s3 backend does.
+type noMetadataTestBackend struct {
+	conditionalTestBackend
+}
+
+func (b noMetadataTestBackend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	res, err := b.conditionalTestBackend.GetObject(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (b noMetadataTestBackend) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
+	res, err := b.conditionalTestBackend.HeadObject(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func TestWebsiteHandlerNotModifiedWithoutMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		path     string
+		status   int
+		location string
+	}{
+		{name: "page", path: "/page", status: http.StatusNotModified},
+		{name: "redirect", path: "/moved", status: http.StatusMovedPermanently, location: "/page"},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(method+" "+tt.name, func(t *testing.T) {
+				be := newWebsiteTestBackend(t, s3response.WebsiteConfiguration{
+					ErrorDocument: &s3response.ErrorDocument{Key: "error.html"},
+					RoutingRules:  []s3response.RoutingRule{{Redirect: &s3response.Redirect{ReplaceKeyWith: "other"}}},
+				}, map[string]string{"page": "page", "error.html": "error page", "moved": ""}, true)
+				be.objectRedirects["moved"] = "/page"
+
+				resp := websiteRequestWithHeaders(t, noMetadataTestBackend{conditionalTestBackend{be}}, method, tt.path,
+					map[string]string{"If-None-Match": `"` + conditionalTestETag + `"`})
+				defer resp.Body.Close()
+
+				if resp.StatusCode != tt.status {
+					t.Fatalf("status = %d, want %d", resp.StatusCode, tt.status)
+				}
+				if got := resp.Header.Get("Location"); got != tt.location {
+					t.Fatalf("Location = %q, want %q", got, tt.location)
+				}
+				if got := readBody(t, resp); got != "" {
+					t.Fatalf("body = %q, want empty body", got)
+				}
+			})
+		}
 	}
 }
 

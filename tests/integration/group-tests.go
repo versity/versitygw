@@ -944,6 +944,7 @@ func TestWebsiteHosting(ts *TestState) {
 	ts.Run(WebsiteHosting_options_preflight_access_forbidden)
 	ts.Run(WebsiteHosting_options_preflight_missing_origin)
 	ts.Run(WebsiteHosting_url_encoded_object_key)
+	ts.Run(WebsiteHosting_range_and_conditional_headers)
 }
 
 func TestPreflightOPTIONSEndpoint(ts *TestState) {
@@ -4061,6 +4062,7 @@ func GetIntTests() IntTests {
 		"WebsiteHosting_options_preflight_access_forbidden":                                WebsiteHosting_options_preflight_access_forbidden,
 		"WebsiteHosting_options_preflight_missing_origin":                                  WebsiteHosting_options_preflight_missing_origin,
 		"WebsiteHosting_url_encoded_object_key":                                            WebsiteHosting_url_encoded_object_key,
+		"WebsiteHosting_range_and_conditional_headers":                                     WebsiteHosting_range_and_conditional_headers,
 		"PreflightOPTIONS_non_existing_bucket":                                             PreflightOPTIONS_non_existing_bucket,
 		"PreflightOPTIONS_missing_origin":                                                  PreflightOPTIONS_missing_origin,
 		"PreflightOPTIONS_invalid_request_method":                                          PreflightOPTIONS_invalid_request_method,

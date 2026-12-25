@@ -914,3 +914,87 @@ func WebsiteHosting_url_encoded_object_key(s *S3Conf) error {
 		return nil
 	})
 }
+
+// WebsiteHosting_range_and_conditional_headers tests that the website endpoint
+// applies the Range and the conditional headers to the requested object, and
+// never to the error document.
+func WebsiteHosting_range_and_conditional_headers(s *S3Conf) error {
+	testName := "WebsiteHosting_range_and_conditional_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		err := putBucketWebsiteConfig(s3client, bucket, &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{
+				Suffix: getPtr("index.html"),
+			},
+			ErrorDocument: &types.ErrorDocument{
+				Key: getPtr("error.html"),
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := grantPublicBucketPolicy(s3client, bucket, policyTypeObject); err != nil {
+			return err
+		}
+
+		page, errorPage := "0123456789", "error page"
+		var etag string
+		for _, obj := range []struct{ key, body, redirect string }{
+			{key: "error.html", body: errorPage},
+			{key: "moved.html", redirect: "/page.html"},
+			{key: "page.html", body: page},
+		} {
+			input := &s3.PutObjectInput{
+				Bucket:      &bucket,
+				Key:         &obj.key,
+				Body:        strings.NewReader(obj.body),
+				ContentType: getPtr("text/html"),
+			}
+			if obj.redirect != "" {
+				input.WebsiteRedirectLocation = &obj.redirect
+			}
+			out, err := putObjectWithData(int64(len(obj.body)), input, s3client)
+			if err != nil {
+				return err
+			}
+			etag = getString(out.res.ETag)
+		}
+
+		for _, test := range []struct {
+			path         string
+			headers      map[string]string
+			status       int
+			body         string
+			contentRange string
+		}{
+			{"page.html", map[string]string{"Range": "bytes=2-4"}, http.StatusPartialContent, "234", "bytes 2-4/10"},
+			{"page.html", map[string]string{"Range": "bytes=10-"}, http.StatusRequestedRangeNotSatisfiable, errorPage, ""},
+			{"missing.html", map[string]string{"Range": "bytes=2-4"}, http.StatusNotFound, errorPage, ""},
+			{"page.html", map[string]string{"If-None-Match": etag}, http.StatusNotModified, "", ""},
+			{"page.html", map[string]string{"If-None-Match": `"other"`}, http.StatusOK, page, ""},
+			{"page.html", map[string]string{"If-Match": `"other"`}, http.StatusPreconditionFailed, errorPage, ""},
+			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": etag}, http.StatusPartialContent, "234", "bytes 2-4/10"},
+			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": `"other"`}, http.StatusOK, page, ""},
+			{"moved.html", map[string]string{"Range": "bytes=0-"}, http.StatusMovedPermanently, "", ""},
+		} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				resp, err := websiteRequest(s, method, bucket, test.path, test.headers)
+				if err != nil {
+					return err
+				}
+
+				body := []byte(test.body)
+				if method == http.MethodHead {
+					body = nil
+				}
+				if err := checkWebsiteResponse(resp, test.status, body); err != nil {
+					return fmt.Errorf("%s %s %v: %w", method, test.path, test.headers, err)
+				}
+				if got := resp.Header.Get("Content-Range"); got != test.contentRange {
+					return fmt.Errorf("%s %s %v: expected Content-Range %q, got %q", method, test.path, test.headers, test.contentRange, got)
+				}
+			}
+		}
+
+		return nil
+	})
+}
