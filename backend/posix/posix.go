@@ -5507,14 +5507,6 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		srcSize = 0
 	}
 
-	startOffset, length, err := backend.ParseCopySourceRange(srcSize, *upi.CopySourceRange)
-	if err != nil {
-		return s3response.CopyPartResult{}, err
-	}
-	if length > p.copyObjectThreshold {
-		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
-	}
-
 	srcf, err := os.Open(objPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -5540,6 +5532,14 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	})
 	if err != nil {
 		return s3response.CopyPartResult{}, err
+	}
+
+	startOffset, length, err := backend.ParseCopySourceRange(srcSize, *upi.CopySourceRange)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
+	if length > p.copyObjectThreshold {
+		return s3response.CopyPartResult{}, s3err.GetCopySourceObjectTooLargeErr(p.copyObjectThreshold)
 	}
 
 	f, err := p.openTmpFile(p.ObjectPath(*upi.Bucket, MetaTmpDir),

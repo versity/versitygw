@@ -265,12 +265,13 @@ func ParseCopySourceRange(size int64, acceptRange string) (int64, int64, error) 
 		return 0, 0, errInvalidCopySourceRange
 	}
 
-	if startOffset >= size {
-		return 0, 0, s3err.GetInvalidArgExceedingRange(size)
-	}
-
+	// S3 checks the syntax of the range before the size of the source
 	if endOffset < startOffset {
 		return 0, 0, errInvalidCopySourceRange
+	}
+
+	if startOffset >= size {
+		return 0, 0, s3err.GetInvalidArgExceedingRange(size)
 	}
 
 	if endOffset >= size {

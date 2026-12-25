@@ -26,10 +26,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3err"
@@ -312,6 +315,8 @@ func TestUploadPartCopyRequest(t *testing.T) {
 		{name: "range", data: data, copyRange: "bytes=10-19", wantRange: "bytes=10-19"},
 		{name: "range within the size limit", data: data, threshold: 10, copyRange: "bytes=10-19", wantRange: "bytes=10-19"},
 		{name: "range exceeding source", data: data, copyRange: "bytes=0-100", wantErr: s3err.GetInvalidArgExceedingRange(100)},
+		{name: "inverted range past the source", data: data, copyRange: "bytes=200-150",
+			wantErr: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=200-150")},
 		{name: "over the size limit", data: data, threshold: 99, wantErr: s3err.GetCopySourceObjectTooLargeErr(99)},
 		{name: "empty source", wantZero: "1"},
 		{name: "version id", data: data, copySource: testCopySource + "?versionId=abc",
@@ -405,29 +410,89 @@ func TestUploadPartCopySourceChanged(t *testing.T) {
 	}
 }
 
-// As in CopyObject, a source URL that can't be signed must not fail the copy:
-// the range is downloaded and staged by the gateway.
-func TestUploadPartCopyUnsignableSourceFallsBack(t *testing.T) {
+// As in CopyObject, a source URL that can't be signed, or that Azure can't read,
+// must not fail the copy: the range is downloaded and staged by the gateway.
+func TestUploadPartCopyFallsBackToDownload(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
+		refused   bool
 		overwrite bool
 		want      string
 	}{
-		{name: "unchanged source", want: "cde"},
-		{name: "source overwritten while it is read", overwrite: true, want: "CDE"},
+		{name: "unsignable source", want: "cde"},
+		{name: "unsignable source overwritten while it is read", overwrite: true, want: "CDE"},
+		{name: "source refused by Azure", refused: true, want: "cde"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &partCopyServer{data: "abcdefghij", overwriteOnRead: tc.overwrite}
-			if err := testPartCopy(t, srv, testCopyThreshold, true, testCopySource, "bytes=2-4"); err != nil {
+			wantFromURL := 0
+			if tc.refused {
+				wantFromURL = 1
+				srv.stageFromURL = func(w http.ResponseWriter) {
+					azTestError(w, http.StatusForbidden, "CannotVerifyCopySource")
+				}
+			}
+			if err := testPartCopy(t, srv, testCopyThreshold, !tc.refused, testCopySource, "bytes=2-4"); err != nil {
 				t.Fatalf("UploadPartCopy: %v", err)
 			}
-			if len(srv.fromURL) != 0 {
-				t.Error("expected no Put Block From URL")
+			if len(srv.fromURL) != wantFromURL {
+				t.Errorf("expected %v Put Block From URL, got %v", wantFromURL, len(srv.fromURL))
 			}
 			if len(srv.staged) != 1 || srv.staged[0] != tc.want {
 				t.Errorf("expected %q to be staged, got %q", tc.want, srv.staged)
 			}
 		})
+	}
+}
+
+// valueCountContext counts the calls to Value.
+type valueCountContext struct {
+	context.Context
+	calls atomic.Int32
+}
+
+func (c *valueCountContext) Value(key any) any {
+	c.calls.Add(1)
+	return c.Context.Value(key)
+}
+
+// When Azure answers before it has read the whole block, net/http can read the
+// body once more after the call has returned. fasthttp may be reusing the
+// request context by then, so its Value must not be called.
+func TestStagePartDownloadLateRead(t *testing.T) {
+	ts := httptest.NewServer(&partCopyServer{data: "0123456789"})
+	defer ts.Close()
+
+	az, err := newAzure("acct", base64.StdEncoding.EncodeToString([]byte("key")),
+		ts.URL+"/acct", "", testCopyThreshold, "")
+	if err != nil {
+		t.Fatalf("newAzure: %v", err)
+	}
+	srcClient, err := az.getBlobClient("src-bucket", "src-object")
+	if err != nil {
+		t.Fatalf("getBlobClient: %v", err)
+	}
+	dstClient, err := az.getBlockBlobClient("dst-bucket", "dst-object")
+	if err != nil {
+		t.Fatalf("getBlockBlobClient: %v", err)
+	}
+
+	etag := azcore.ETag(`"v0"`)
+	src := &blobRangeReader{client: srcClient, rng: blob.HTTPRange{Count: 10}, etag: &etag}
+	ctx := &valueCountContext{Context: context.Background()}
+	if err := stagePartDownload(ctx, dstClient, blockIDInt32ToBase64(1), src); err != nil {
+		t.Fatalf("stagePartDownload: %v", err)
+	}
+
+	calls := ctx.calls.Load()
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	if _, err := src.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the late read to be canceled, got %v", err)
+	}
+	if got := ctx.calls.Load() - calls; got != 0 {
+		t.Errorf("the late read called Value of the request context %v times", got)
 	}
 }
 

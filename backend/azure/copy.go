@@ -35,6 +35,7 @@ import (
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/internal/novaluesclient"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 )
@@ -148,6 +149,19 @@ func (az *Azure) stagePartCopy(ctx context.Context, input *s3.UploadPartCopyInpu
 		return azureErrToS3Err(err)
 	}
 
+	if props.ETag != nil && props.LastModified != nil {
+		err = backend.EvaluateCopySourcePreconditions(convertAzureEtag(props.ETag), *props.LastModified,
+			backend.PreConditions{
+				IfMatch:       input.CopySourceIfMatch,
+				IfNoneMatch:   input.CopySourceIfNoneMatch,
+				IfModSince:    input.CopySourceIfModifiedSince,
+				IfUnmodeSince: input.CopySourceIfUnmodifiedSince,
+			})
+		if err != nil {
+			return err
+		}
+	}
+
 	var size int64
 	if props.ContentLength != nil {
 		size = *props.ContentLength
@@ -160,19 +174,6 @@ func (az *Azure) stagePartCopy(ctx context.Context, input *s3.UploadPartCopyInpu
 	limit := min(az.copyObjectThreshold, blockblob.MaxStageBlockBytes)
 	if length > limit {
 		return s3err.GetCopySourceObjectTooLargeErr(limit)
-	}
-
-	if props.ETag != nil && props.LastModified != nil {
-		err = backend.EvaluateCopySourcePreconditions(convertAzureEtag(props.ETag), *props.LastModified,
-			backend.PreConditions{
-				IfMatch:       input.CopySourceIfMatch,
-				IfNoneMatch:   input.CopySourceIfNoneMatch,
-				IfModSince:    input.CopySourceIfModifiedSince,
-				IfUnmodeSince: input.CopySourceIfUnmodifiedSince,
-			})
-		if err != nil {
-			return err
-		}
 	}
 
 	// as in UploadPart, an empty part is tracked instead of staged
@@ -189,26 +190,30 @@ func (az *Azure) stagePartCopy(ctx context.Context, input *s3.UploadPartCopyInpu
 
 	// Azure reads the source on its own, so it needs a signed URL of it
 	srcURL, err := az.copySourceURL(ctx, srcBucket, srcObj)
-	if err != nil {
-		debuglogger.Logf("falling back to download+reupload of part %v (%q/%q -> %q/%q): %v",
-			*input.PartNumber, srcBucket, srcObj, *input.Bucket, *input.Key, err)
-		return stagePartDownload(ctx, dstClient, blockID, &blobRangeReader{
-			client: srcClient,
-			rng:    srcRange,
-			etag:   props.ETag,
+	if err == nil {
+		_, err = dstClient.StageBlockFromURL(ctx, blockID, srcURL, &blockblob.StageBlockFromURLOptions{
+			Range: srcRange,
+			SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{
+				SourceIfMatch: props.ETag,
+			},
 		})
+		if isCopySourceChanged(err) {
+			return errCopySourceChanged
+		}
+		if !bloberror.HasCode(err, bloberror.CannotVerifyCopySource) {
+			return parseMpError(err)
+		}
 	}
 
-	_, err = dstClient.StageBlockFromURL(ctx, blockID, srcURL, &blockblob.StageBlockFromURLOptions{
-		Range: srcRange,
-		SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{
-			SourceIfMatch: props.ETag,
-		},
+	// As in CopyObject, the gateway copies a source that can't be signed, or
+	// that Azure can't read, such as one behind a storage firewall
+	debuglogger.Logf("falling back to download+reupload of part %v (%q/%q -> %q/%q): %v",
+		*input.PartNumber, srcBucket, srcObj, *input.Bucket, *input.Key, err)
+	return stagePartDownload(ctx, dstClient, blockID, &blobRangeReader{
+		client: srcClient,
+		rng:    srcRange,
+		etag:   props.ETag,
 	})
-	if isCopySourceChanged(err) {
-		return errCopySourceChanged
-	}
-	return parseMpError(err)
 }
 
 // isCopySourceChanged reports whether Put Block From URL failed because the
@@ -224,10 +229,12 @@ func isCopySourceChanged(err error) bool {
 }
 
 // stagePartDownload stages a block with the source range read through the
-// gateway, for a source that Azure can't be given a signed URL of.
+// gateway, for a source that Azure can't be given a signed URL of or can't read.
 func stagePartDownload(ctx context.Context, dstClient *blockblob.Client, blockID string, src *blobRangeReader) error {
-	// also ends a download that a late read of the request body has opened
-	ctx, cancel := context.WithCancel(ctx)
+	// net/http may read the request body after StageBlock has returned, which
+	// opens a new download: it must not call Value on the request context, and
+	// it ends with cancel
+	ctx, cancel := context.WithCancel(novaluesclient.WithoutValues(ctx))
 	defer cancel()
 	src.ctx = ctx
 

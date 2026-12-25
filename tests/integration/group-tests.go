@@ -600,6 +600,7 @@ func TestUploadPartCopy(ts *TestState) {
 	}
 	ts.Run(UploadPartCopy_conditional_reads)
 	ts.Run(UploadPartCopy_conditional_reads_date_formats)
+	ts.Run(UploadPartCopy_conditional_reads_before_range)
 	ts.Run(UploadPartCopy_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_incorrect_source_bucket_expected_owner)
 	ts.Run(UploadPartCopy_non_empty_body)
@@ -3779,6 +3780,7 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_conditional_reads":                                                 UploadPartCopy_conditional_reads,
 		"UploadPartCopy_source_bucket_expected_owner":                                      UploadPartCopy_source_bucket_expected_owner,
 		"UploadPartCopy_conditional_reads_date_formats":                                    UploadPartCopy_conditional_reads_date_formats,
+		"UploadPartCopy_conditional_reads_before_range":                                    UploadPartCopy_conditional_reads_before_range,
 		"UploadPartCopy_incorrect_source_bucket_expected_owner":                            UploadPartCopy_incorrect_source_bucket_expected_owner,
 		"UploadPartCopy_non_empty_body":                                                    UploadPartCopy_non_empty_body,
 		"UploadPartCopy_should_copy_the_checksum":                                          UploadPartCopy_should_copy_the_checksum,
