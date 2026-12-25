@@ -421,3 +421,41 @@ func TestCompleteWaitsForPartWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCompleteChecksObjectSize(t *testing.T) {
+	d, _ := newTest(t)
+	created := startUpload(t, d, "obj")
+	e1 := uploadPart(t, d, "obj", created.UploadId, 1, strings.Repeat("a", backend.MinPartSize))
+	e2 := uploadPart(t, d, "obj", created.UploadId, 2, "tail")
+	complete := func(size int64) error {
+		_, _, err := d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+			Bucket:        backend.GetPtrFromString("bucket"),
+			Key:           backend.GetPtrFromString("obj"),
+			UploadId:      &created.UploadId,
+			MpuObjectSize: &size,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{
+				{PartNumber: int32ptr(1), ETag: &e1},
+				{PartNumber: int32ptr(2), ETag: &e2},
+			}},
+		})
+		return err
+	}
+	size := int64(backend.MinPartSize + len("tail"))
+	if err := complete(size + 1); !errors.Is(err, s3err.GetIncorrectMpObjectSizeErr(size, size+1)) {
+		t.Fatalf("wrong size = %v", err)
+	}
+	// The upload is still there, and can be completed with the right size.
+	if err := complete(size); err != nil {
+		t.Fatal(err)
+	}
+	head, err := d.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("obj"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *head.ContentLength != size {
+		t.Fatalf("size = %d, want %d", *head.ContentLength, size)
+	}
+}

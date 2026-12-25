@@ -272,7 +272,7 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	// hashing under the claim means the bytes assembled are the bytes
 	// validated, even if a part was replaced while the upload was
 	// still addressable.
-	if uerr := d.verifyParts(claim, uploadID, parts); uerr != nil {
+	if uerr := d.verifyParts(claim, uploadID, parts, input.MpuObjectSize); uerr != nil {
 		// A rejection after claiming must not strand the upload
 		// under a name UploadPart cannot reach: restore the upload
 		// directory when the claim is still ours to move back.
@@ -606,7 +606,10 @@ func (d *Daos) copyParts(dst Object, dir string, parts []types.CompletedPart) er
 	return nil
 }
 
-func (d *Daos) verifyParts(dir, uploadID string, parts []types.CompletedPart) error {
+// verifyParts checks the listed parts against the stored ones. objectSize, if
+// set, is the size the client expects the parts to add up to.
+func (d *Daos) verifyParts(dir, uploadID string, parts []types.CompletedPart, objectSize *int64) error {
+	var total int64
 	for i, part := range parts {
 		pp := path.Join(dir, strconv.FormatInt(int64(*part.PartNumber), 10))
 		got, err := d.xattr(pp, attrETag)
@@ -619,15 +622,21 @@ func (d *Daos) verifyParts(dir, uploadID string, parts []types.CompletedPart) er
 		if !backend.AreEtagsSame(string(got), awsString(part.ETag)) {
 			return s3err.GetInvalidPartErr(uploadID, *part.PartNumber, awsString(part.ETag))
 		}
-		if i < len(parts)-1 {
-			info, err := d.fs.Stat(pp)
-			if err != nil {
-				return mapFS(err)
-			}
-			if info.Size < backend.MinPartSize {
-				return s3err.GetEntityTooSmallErr(info.Size, backend.MinPartSize)
-			}
+		last := i == len(parts)-1
+		if last && objectSize == nil {
+			break
 		}
+		info, err := d.fs.Stat(pp)
+		if err != nil {
+			return mapFS(err)
+		}
+		if !last && info.Size < backend.MinPartSize {
+			return s3err.GetEntityTooSmallErr(info.Size, backend.MinPartSize)
+		}
+		total += info.Size
+	}
+	if objectSize != nil && total != *objectSize {
+		return s3err.GetIncorrectMpObjectSizeErr(total, *objectSize)
 	}
 	return nil
 }
@@ -844,9 +853,6 @@ func lockDateSet(t *time.Time) bool {
 }
 
 func unsupportedComplete(in *s3.CompleteMultipartUploadInput) bool {
-	if in.MpuObjectSize != nil {
-		return true
-	}
 	if backend.HasSSEC(in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
 		return true
 	}
