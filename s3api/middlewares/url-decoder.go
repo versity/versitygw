@@ -50,5 +50,6 @@ func DecodeURL(ctx fiber.Ctx) error {
 		return s3err.GetAPIError(s3err.ErrInvalidURI)
 	}
 	ctx.Path(unescp)
+	httpctx.ContextKeyPathDecoded.Set(ctx, true)
 	return nil
 }

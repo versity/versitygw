@@ -23,6 +23,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/s3api/utils"
+	"github.com/versity/versitygw/s3err"
 )
 
 // FileLogger is a local file audit log
@@ -56,7 +57,7 @@ func (f *AdminFileLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMet
 	lf := AdminLogFields{}
 
 	access := "-"
-	reqURI := ctx.OriginalURL()
+	reqURI := requestLine(ctx)
 	errorCode := ""
 	startTime, ok := utils.ContextKeyStartTime.Get(ctx).(time.Time)
 	if !ok {
@@ -69,7 +70,12 @@ func (f *AdminFileLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMet
 	}
 
 	if err != nil {
-		errorCode = err.Error()
+		serr, ok := err.(s3err.S3Error)
+		if ok {
+			errorCode = serr.BaseError().Code
+		} else {
+			errorCode = s3err.GetAPIError(s3err.ErrInternalError).Code
+		}
 	}
 
 	switch utils.ContextKeyAccount.Get(ctx).(type) {
@@ -127,7 +133,7 @@ func (f *AdminFileLogger) writeLog(lf AdminLogFields) {
 		lf.TLSVersion = "-"
 	}
 
-	log := fmt.Sprintf("%v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v\n",
+	log := fmt.Sprintf("%v %v %v %v %v \"%v\" %v %v %v %v %v \"%v\" \"%v\" %v %v %v %v %v\n",
 		fmt.Sprintf("[%v]", lf.Time.Format(timeFormat)),
 		lf.RemoteIP,
 		lf.Requester,

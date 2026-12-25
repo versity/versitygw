@@ -17,9 +17,11 @@ package s3log
 import (
 	"crypto/tls"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/s3api/utils"
 )
 
 type AuditLogger interface {
@@ -131,6 +133,21 @@ func InitLogger(cfg *LogConfig) (*Loggers, error) {
 	}
 
 	return loggers, nil
+}
+
+// requestLine returns the request line, such as "GET /bucket/key HTTP/1.1".
+func requestLine(ctx fiber.Ctx) string {
+	return fmt.Sprintf("%v %v %v", ctx.Method(), ctx.OriginalURL(), ctx.Protocol())
+}
+
+// escapedPath returns the URL-encoded request path, so that a space or a line
+// break in the object key doesn't split the log line. The path of a request
+// refused before the DecodeURL middleware decodes it is still encoded.
+func escapedPath(ctx fiber.Ctx) string {
+	if !utils.ContextKeyPathDecoded.IsSet(ctx) {
+		return ctx.Path()
+	}
+	return (&url.URL{Path: ctx.Path()}).EscapedPath()
 }
 
 func getTLSVersionName(version uint16) string {

@@ -17,6 +17,7 @@ package s3log
 import (
 	"crypto/tls"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -30,7 +31,7 @@ import (
 
 const (
 	logFileMode = 0644
-	timeFormat  = "02/January/2006:15:04:05 -0700"
+	timeFormat  = "02/Jan/2006:15:04:05 -0700"
 )
 
 // FileLogger is a local file audit log
@@ -80,8 +81,8 @@ func (f *FileLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMeta) {
 	lf := LogFields{}
 
 	access := "-"
-	reqURI := ctx.OriginalURL()
-	path := strings.Split(ctx.Path(), "/")
+	reqURI := requestLine(ctx)
+	path := strings.Split(escapedPath(ctx), "/")
 	var bucket, object string
 	if len(path) > 1 {
 		bucket, object = path[1], strings.Join(path[2:], "/")
@@ -104,7 +105,7 @@ func (f *FileLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMeta) {
 			errorCode = serr.BaseError().Code
 			httpStatus = serr.BaseError().HTTPStatusCode
 		} else {
-			errorCode = err.Error()
+			errorCode = s3err.GetAPIError(s3err.ErrInternalError).Code
 			httpStatus = 500
 		}
 	}
@@ -135,7 +136,7 @@ func (f *FileLogger) Log(ctx fiber.Ctx, err error, body []byte, meta LogMeta) {
 	lf.TurnAroundTime = time.Since(startTime).Milliseconds()
 	lf.Referer = ctx.Get("Referer")
 	lf.UserAgent = ctx.Get("User-Agent")
-	lf.VersionID = ctx.Query("versionId")
+	lf.VersionID = url.PathEscape(ctx.Query("versionId"))
 	lf.SignatureVersion = "SigV4"
 	lf.AuthenticationType = "AuthHeader"
 	lf.AccessPointARN = fmt.Sprintf("arn:aws:s3:::%v", strings.Join(path, "/"))
@@ -194,7 +195,7 @@ func (f *FileLogger) writeLog(lf LogFields) {
 		lf.TLSVersion = "-"
 	}
 
-	log := fmt.Sprintf("%v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v %v\n",
+	log := fmt.Sprintf("%v %v %v %v %v %v %v %v \"%v\" %v %v %v %v %v %v \"%v\" \"%v\" %v %v %v %v %v %v %v %v %v\n",
 		lf.BucketOwner,
 		lf.Bucket,
 		fmt.Sprintf("[%v]", lf.Time.Format(timeFormat)),
