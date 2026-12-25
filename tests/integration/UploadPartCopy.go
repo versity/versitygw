@@ -287,6 +287,29 @@ func UploadPartCopy_copy_source_encoded_version_id_separator(s *S3Conf) error {
 			return err
 		}
 
+		if s.azureTests {
+			// the part ETag is the block id in azure, so the copied object is
+			// told by its size
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			res, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:   &bucket,
+				Key:      &dstObj,
+				UploadId: mp.UploadId,
+			})
+			cancel()
+			if err != nil {
+				return err
+			}
+			if len(res.Parts) != 1 {
+				return fmt.Errorf("expected 1 part, instead got %v", len(res.Parts))
+			}
+			if res.Parts[0].Size == nil || *res.Parts[0].Size != 200 {
+				return fmt.Errorf("expected the part size to be 200, the size of %q, instead got %v",
+					literalObj, res.Parts[0].Size)
+			}
+			return nil
+		}
+
 		if getString(out.CopyPartResult.ETag) != getString(r.res.ETag) {
 			return fmt.Errorf("expected the part ETag to be %q, the ETag of %q, instead got %q",
 				getString(r.res.ETag), literalObj, getString(out.CopyPartResult.ETag))
@@ -661,6 +684,10 @@ func UploadPartCopy_by_range_invalid_ranges(s *S3Conf) error {
 			"bytes=aa-12",
 			"bytes=12-aa",
 			"bytes=bb-",
+			"bytes=0-",
+			"bytes=90-",
+			// the syntax is checked before the size of the source
+			"bytes=6000000-100",
 		} {
 			err := uploadPartCopy(rg, int32(i+1))
 			if err != nil {
@@ -884,6 +911,40 @@ func UploadPartCopy_conditional_reads_date_formats(s *S3Conf) error {
 
 		return testCopySourceDateFormats(s, s3client, bucket,
 			fmt.Sprintf("%s/%s?partNumber=1&uploadId=%s", bucket, mpKey, *mp.UploadId))
+	})
+}
+
+// The copy source conditions are checked before the range is compared with the
+// size of the source: a source that was replaced by a shorter one fails If-Match.
+func UploadPartCopy_conditional_reads_before_range(s *S3Conf) error {
+	testName := "UploadPartCopy_conditional_reads_before_range"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj, srcObj := "my-obj", "src-obj"
+		_, err := putObjectWithData(100, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &srcObj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		mp, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:            &bucket,
+			Key:               &obj,
+			UploadId:          mp.UploadId,
+			PartNumber:        getPtr(int32(1)),
+			CopySource:        getPtr(bucket + "/" + srcObj),
+			CopySourceRange:   getPtr("bytes=100-199"),
+			CopySourceIfMatch: getPtr("invalid_etag"),
+		})
+		cancel()
+		return checkApiErr(err, s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch))
 	})
 }
 

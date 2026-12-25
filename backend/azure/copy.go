@@ -19,18 +19,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"sync"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/internal/novaluesclient"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
 )
 
 const copyPollInterval = 500 * time.Millisecond
+
+// copySourceAttempts is how many times UploadPartCopy checks and copies a
+// source that other requests keep changing
+const copySourceAttempts = 3
+
+// errCopySourceChanged signals that the copy source was overwritten or deleted
+// after its properties were checked
+var errCopySourceChanged = errors.New("copy source changed")
 
 // errServerSideCopyFallback signals that server-side copy could not be started
 // and the caller should fall back to download+reupload. Failures before the
@@ -92,6 +110,234 @@ func (az *Azure) copySourceURL(ctx context.Context, srcBucket, srcObj string) (s
 	}
 
 	return "", errors.New("no credentials available")
+}
+
+// checkCopySource checks the version id and the expected bucket owner of a copy
+// source. Azure buckets have no versions, so only the "null" version exists.
+func (az *Azure) checkCopySource(ctx context.Context, srcBucket, srcVersionId string, expectedOwner *string) error {
+	if getString(expectedOwner) != "" {
+		aclData, err := az.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: &srcBucket})
+		if err != nil {
+			return err
+		}
+		srcAcl, err := auth.ParseACL(aclData)
+		if err != nil {
+			return err
+		}
+		if srcAcl.Owner != *expectedOwner {
+			return s3err.GetAPIError(s3err.ErrAccessDenied)
+		}
+	}
+
+	if srcVersionId != "" && srcVersionId != "null" {
+		return s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, srcVersionId)
+	}
+
+	return nil
+}
+
+// stagePartCopy checks the copy source and stages the requested range of it as
+// a block. The copy is conditional on the ETag of the checked blob, and returns
+// errCopySourceChanged when that blob is no longer the current one.
+func (az *Azure) stagePartCopy(ctx context.Context, input *s3.UploadPartCopyInput, srcBucket, srcObj string) error {
+	srcClient, err := az.getBlobClient(srcBucket, srcObj)
+	if err != nil {
+		return err
+	}
+	props, err := srcClient.GetProperties(ctx, nil)
+	if err != nil {
+		return azureErrToS3Err(err)
+	}
+
+	if props.ETag != nil && props.LastModified != nil {
+		err = backend.EvaluateCopySourcePreconditions(convertAzureEtag(props.ETag), *props.LastModified,
+			backend.PreConditions{
+				IfMatch:       input.CopySourceIfMatch,
+				IfNoneMatch:   input.CopySourceIfNoneMatch,
+				IfModSince:    input.CopySourceIfModifiedSince,
+				IfUnmodeSince: input.CopySourceIfUnmodifiedSince,
+			})
+		if err != nil {
+			return err
+		}
+	}
+
+	var size int64
+	if props.ContentLength != nil {
+		size = *props.ContentLength
+	}
+	start, length, err := backend.ParseCopySourceRange(size, getString(input.CopySourceRange))
+	if err != nil {
+		return err
+	}
+	// a part is a single block, which Azure limits below the S3 part size
+	limit := min(az.copyObjectThreshold, blockblob.MaxStageBlockBytes)
+	if length > limit {
+		return s3err.GetCopySourceObjectTooLargeErr(limit)
+	}
+
+	// as in UploadPart, an empty part is tracked instead of staged
+	if length == 0 {
+		return az.trackZeroBytePart(ctx, *input.Bucket, *input.Key, *input.UploadId, *input.PartNumber)
+	}
+
+	dstClient, err := az.getBlockBlobClient(*input.Bucket, *input.Key)
+	if err != nil {
+		return err
+	}
+	blockID := blockIDInt32ToBase64(*input.PartNumber)
+	srcRange := blob.HTTPRange{Offset: start, Count: length}
+
+	// Azure reads the source on its own, so it needs a signed URL of it
+	srcURL, err := az.copySourceURL(ctx, srcBucket, srcObj)
+	if err == nil {
+		_, err = dstClient.StageBlockFromURL(ctx, blockID, srcURL, &blockblob.StageBlockFromURLOptions{
+			Range: srcRange,
+			SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{
+				SourceIfMatch: props.ETag,
+			},
+		})
+		if isCopySourceChanged(err) {
+			return errCopySourceChanged
+		}
+		if !bloberror.HasCode(err, bloberror.CannotVerifyCopySource) {
+			return parseMpError(err)
+		}
+	}
+
+	// As in CopyObject, the gateway copies a source that can't be signed, or
+	// that Azure can't read, such as one behind a storage firewall
+	debuglogger.Logf("falling back to download+reupload of part %v (%q/%q -> %q/%q): %v",
+		*input.PartNumber, srcBucket, srcObj, *input.Bucket, *input.Key, err)
+	return stagePartDownload(ctx, dstClient, blockID, &blobRangeReader{
+		client: srcClient,
+		rng:    srcRange,
+		etag:   props.ETag,
+	})
+}
+
+// isCopySourceChanged reports whether Put Block From URL failed because the
+// source is not the checked blob anymore: it was overwritten, or it is gone.
+func isCopySourceChanged(err error) bool {
+	if bloberror.HasCode(err, bloberror.SourceConditionNotMet) {
+		return true
+	}
+	var azErr *azcore.ResponseError
+	return errors.As(err, &azErr) &&
+		azErr.ErrorCode == string(bloberror.CannotVerifyCopySource) &&
+		azErr.StatusCode == http.StatusNotFound
+}
+
+// stagePartDownload stages a block with the source range read through the
+// gateway, for a source that Azure can't be given a signed URL of or can't read.
+func stagePartDownload(ctx context.Context, dstClient *blockblob.Client, blockID string, src *blobRangeReader) error {
+	// net/http may read the request body after StageBlock has returned, which
+	// opens a new download: it must not call Value on the request context, and
+	// it ends with cancel
+	ctx, cancel := context.WithCancel(novaluesclient.WithoutValues(ctx))
+	defer cancel()
+	src.ctx = ctx
+
+	// Open the download first, for its errors to be those of the source
+	err := src.open()
+	if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+		return errCopySourceChanged
+	}
+	if err != nil {
+		return azureErrToS3Err(err)
+	}
+	defer src.Close()
+
+	_, err = dstClient.StageBlock(ctx, blockID, src, nil)
+	if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+		// the download was resumed after the source was overwritten
+		return errCopySourceChanged
+	}
+	return parseMpError(err)
+}
+
+// blobRangeReader reads a range of a blob as the io.ReadSeekCloser that
+// StageBlock takes, without holding the range in memory. StageBlock seeks to
+// find the length of the body and to send it again on a retry: a read at
+// another offset than the one of the open download starts a new download.
+type blobRangeReader struct {
+	ctx    context.Context
+	client *blob.Client
+	rng    blob.HTTPRange
+	etag   *azcore.ETag
+
+	// the HTTP transport may still read the body of a failed request
+	mu         sync.Mutex
+	offset     int64
+	body       io.ReadCloser
+	bodyOffset int64
+}
+
+func (r *blobRangeReader) open() error {
+	if r.body != nil {
+		r.body.Close()
+		r.body = nil
+	}
+
+	resp, err := r.client.DownloadStream(r.ctx, &blob.DownloadStreamOptions{
+		Range: blob.HTTPRange{Offset: r.rng.Offset + r.offset, Count: r.rng.Count - r.offset},
+		AccessConditions: &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: r.etag},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	r.body = resp.NewRetryReader(r.ctx, nil)
+	r.bodyOffset = r.offset
+	return nil
+}
+
+func (r *blobRangeReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.offset >= r.rng.Count {
+		return 0, io.EOF
+	}
+	if r.body == nil || r.bodyOffset != r.offset {
+		if err := r.open(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := r.body.Read(p)
+	r.offset += int64(n)
+	r.bodyOffset = r.offset
+	return n, err
+}
+
+func (r *blobRangeReader) Seek(offset int64, whence int) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	switch whence {
+	case io.SeekCurrent:
+		offset += r.offset
+	case io.SeekEnd:
+		offset += r.rng.Count
+	}
+	if offset < 0 {
+		return 0, errors.New("seek before the start of the blob range")
+	}
+	r.offset = offset
+	return offset, nil
+}
+
+func (r *blobRangeReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.body == nil {
+		return nil
+	}
+	err := r.body.Close()
+	r.body = nil
+	return err
 }
 
 func (az *Azure) serverSideCopyObject(
