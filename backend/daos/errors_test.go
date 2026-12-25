@@ -63,6 +63,14 @@ func TestErrnoInvalidStaysDistinct(t *testing.T) {
 	}
 }
 
+// dfs_getxattr reports a buffer that is too small as E2BIG. GetXattr retries
+// with a larger one on errRange only.
+func TestErrnoTooBigIsRange(t *testing.T) {
+	if !errors.Is(errnoSentinel(int(syscall.E2BIG)), errRange) {
+		t.Fatal("E2BIG does not ask for a larger buffer")
+	}
+}
+
 func TestPathErrMapsInvalidLongComponent(t *testing.T) {
 	long := strings.Repeat("a", maxComponent+1)
 	err := pathErr(long, errInvalid)

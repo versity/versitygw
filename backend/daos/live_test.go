@@ -453,3 +453,29 @@ func TestLiveRepeatedConnectionsOpenAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveHeadReadsLongMetadata(t *testing.T) {
+	bucket, be := openLive(t)
+	ctx := context.Background()
+	for _, n := range []int{100, 256, 2000} {
+		note := strings.Repeat("n", n)
+		if _, err := be.PutObject(ctx, s3response.PutObjectInput{
+			Bucket:   backend.GetPtrFromString(bucket),
+			Key:      backend.GetPtrFromString("noted"),
+			Body:     bytes.NewReader([]byte("x")),
+			Metadata: map[string]string{"note": note},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		head, err := be.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: backend.GetPtrFromString(bucket),
+			Key:    backend.GetPtrFromString("noted"),
+		})
+		if err != nil {
+			t.Fatalf("%d bytes of metadata: %v", n, err)
+		}
+		if head.Metadata["note"] != note {
+			t.Fatalf("%d bytes of metadata came back as %d", n, len(head.Metadata["note"]))
+		}
+	}
+}

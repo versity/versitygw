@@ -95,7 +95,7 @@ func errnoSentinel(rc int) error {
 		return errNameLong
 	case syscall.EINVAL:
 		return errInvalid
-	case syscall.ERANGE:
+	case syscall.ERANGE, syscall.E2BIG:
 		return errRange
 	default:
 		return fmt.Errorf("dfs errno %d", rc)
