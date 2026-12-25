@@ -5166,6 +5166,81 @@ func Versioning_DeleteObjects_conditional(s *S3Conf) error {
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
 
+// Versioning_DeleteObjects_invalid_versionId checks that empty and malformed
+// version ids in DeleteObjects return NoSuchVersion without creating a delete
+// marker.
+func Versioning_DeleteObjects_invalid_versionId(s *S3Conf) error {
+	testName := "Versioning_DeleteObjects_invalid_versionId"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		objs := []string{"empty-ver", "invalid-ver"}
+		for _, obj := range objs {
+			if _, err := createObjVersions(s3client, bucket, obj, 1); err != nil {
+				return err
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{
+				Objects: []types.ObjectIdentifier{
+					{Key: getPtr("empty-ver"), VersionId: getPtr("")},
+					{Key: getPtr("invalid-ver"), VersionId: getPtr("invalid_version_id")},
+				},
+			},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(out.Deleted) != 0 {
+			return fmt.Errorf("expected no deleted objects, instead got %+v", out.Deleted)
+		}
+
+		wantErr := s3err.GetAPIError(s3err.ErrNoSuchVersion)
+		seen := map[string]bool{}
+		if len(out.Errors) != len(objs) {
+			return fmt.Errorf("expected %v errors, instead got %v", len(objs), out.Errors)
+		}
+		for _, e := range out.Errors {
+			key := getString(e.Key)
+			if key != "empty-ver" && key != "invalid-ver" {
+				return fmt.Errorf("unexpected error for %v: %v", key, getString(e.Code))
+			}
+			if err := checkDeleteObjectsErr(e, key, wantErr); err != nil {
+				return err
+			}
+			if key == "invalid-ver" && getString(e.VersionId) != "invalid_version_id" {
+				return fmt.Errorf("expected invalid-ver error to name version invalid_version_id, instead got %v",
+					getString(e.VersionId))
+			}
+			seen[key] = true
+		}
+		if len(seen) != len(objs) {
+			return fmt.Errorf("expected errors for %v, instead got %v", objs, seen)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket: &bucket,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		if len(res.DeleteMarkers) != 0 {
+			return fmt.Errorf("expected no delete markers, instead got %+v", res.DeleteMarkers)
+		}
+		if len(res.Versions) != len(objs) {
+			return fmt.Errorf("expected %v versions, instead got %v", len(objs), len(res.Versions))
+		}
+
+		return nil
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
 func Versioning_Multipart_Upload_success(s *S3Conf) error {
 	testName := "Versioning_Multipart_Upload_success"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

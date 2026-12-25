@@ -146,13 +146,14 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 	emptyVersionIdBody, err := xml.Marshal(s3response.DeleteObjects{
 		Objects: []types.ObjectIdentifier{
 			{Key: utils.GetStringPtr("empty-ver"), VersionId: &emptyVersionId},
+			{Key: utils.GetStringPtr("empty-ver-empty-etag"), VersionId: &emptyVersionId, ETag: &emptyETag},
+			{Key: utils.GetStringPtr("empty-ver-etag"), VersionId: &emptyVersionId, ETag: utils.GetStringPtr("*")},
 			{Key: utils.GetStringPtr("invalid-ver"), VersionId: utils.GetStringPtr("invalid-id")},
 			{Key: utils.GetStringPtr("ok")},
 		},
 	})
 	assert.NoError(t, err)
-	emptyVersionIdCode, emptyVersionIdMessage := "InvalidArgument", "Version id cannot be the empty string"
-	invalidVersionIdCode, invalidVersionIdMessage := "InvalidArgument", "Invalid version id specified"
+	noSuchVersionCode, noSuchVersionMessage := "NoSuchVersion", "The specified version does not exist."
 
 	legalHoldOn, legalHoldOff := true, false
 	lockedObjectCode := "AccessDenied"
@@ -582,14 +583,16 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 							{Key: utils.GetStringPtr("ok")},
 						},
 						Error: []types.Error{
-							{Key: utils.GetStringPtr("empty-ver"), VersionId: &emptyVersionId, Code: &emptyVersionIdCode, Message: &emptyVersionIdMessage},
-							{Key: utils.GetStringPtr("invalid-ver"), VersionId: utils.GetStringPtr("invalid-id"), Code: &invalidVersionIdCode, Message: &invalidVersionIdMessage},
+							{Key: utils.GetStringPtr("empty-ver"), VersionId: &emptyVersionId, Code: &noSuchVersionCode, Message: &noSuchVersionMessage},
+							{Key: utils.GetStringPtr("empty-ver-empty-etag"), VersionId: &emptyVersionId, Code: &emptyETagCode, Message: &emptyETagMessage},
+							{Key: utils.GetStringPtr("empty-ver-etag"), VersionId: &emptyVersionId, Code: &versionedETagCode, Message: &versionedETagMessage},
+							{Key: utils.GetStringPtr("invalid-ver"), VersionId: utils.GetStringPtr("invalid-id"), Code: &noSuchVersionCode, Message: &noSuchVersionMessage},
 						},
 					},
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
 						EventName:   s3event.EventObjectRemovedDeleteObjects,
-						ObjectCount: 3,
+						ObjectCount: 5,
 					},
 				},
 			},
@@ -607,10 +610,10 @@ func TestS3ApiController_DeleteObjects(t *testing.T) {
 					return []byte("{}"), nil
 				}
 				be.GetObjectLegalHoldFunc = func(contextMoqParam context.Context, bucket, object, versionId string) (*bool, error) {
-					if object == "empty-ver" {
-						return &legalHoldOn, nil
+					if object == "ok" {
+						return &legalHoldOff, nil
 					}
-					return &legalHoldOff, nil
+					return &legalHoldOn, nil
 				}
 				be.DeleteObjectsFunc = func(contextMoqParam context.Context, deleteObjectsInput *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
 					assert.Len(t, deleteObjectsInput.Delete.Objects, 1)

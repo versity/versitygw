@@ -435,6 +435,7 @@ func TestDeleteObjects(ts *TestState) {
 	ts.Run(DeleteObjects_invalid_last_modified_time)
 	ts.Run(DeleteObjects_key_limit)
 	ts.Run(DeleteObjects_invalid_object_keys)
+	ts.Run(DeleteObjects_empty_version_id)
 	ts.Run(DeleteObjects_body_size_limit)
 }
 
@@ -2444,6 +2445,7 @@ func TestVersioning(ts *TestState) {
 	ts.Run(Versioning_DeleteObjects_delete_deleteMarkers)
 	ts.Run(Versioning_DeleteObjects_never_versioned_bucket)
 	ts.Run(Versioning_DeleteObjects_conditional)
+	ts.Run(Versioning_DeleteObjects_invalid_versionId)
 	// ListObjectVersions
 	ts.Run(ListObjectVersions_non_existing_bucket)
 	ts.Run(ListObjectVersions_negative_max_keys)
@@ -3664,6 +3666,7 @@ func GetIntTests() IntTests {
 		"DeleteObjects_invalid_last_modified_time":                                         DeleteObjects_invalid_last_modified_time,
 		"DeleteObjects_key_limit":                                                          DeleteObjects_key_limit,
 		"DeleteObjects_invalid_object_keys":                                                DeleteObjects_invalid_object_keys,
+		"DeleteObjects_empty_version_id":                                                   DeleteObjects_empty_version_id,
 		"DeleteObjects_body_size_limit":                                                    DeleteObjects_body_size_limit,
 		"DeleteObjects_iam_mixed_denials_and_success":                                      DeleteObjects_iam_mixed_denials_and_success,
 		"DeleteObjects_iam_all_access_denied":                                              DeleteObjects_iam_all_access_denied,
@@ -4409,6 +4412,7 @@ func GetIntTests() IntTests {
 		"Versioning_DeleteObjects_already_deleted_version":                                 Versioning_DeleteObjects_already_deleted_version,
 		"Versioning_DeleteObjects_never_versioned_bucket":                                  Versioning_DeleteObjects_never_versioned_bucket,
 		"Versioning_DeleteObjects_conditional":                                             Versioning_DeleteObjects_conditional,
+		"Versioning_DeleteObjects_invalid_versionId":                                       Versioning_DeleteObjects_invalid_versionId,
 		"ListObjectVersions_non_existing_bucket":                                           ListObjectVersions_non_existing_bucket,
 		"ListObjectVersions_negative_max_keys":                                             ListObjectVersions_negative_max_keys,
 		"ListObjectVersions_max_keys_0":                                                    ListObjectVersions_max_keys_0,

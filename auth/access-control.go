@@ -234,12 +234,28 @@ func VerifyObjectsAccess(ctx fiber.Ctx, be backend.Backend, opts AccessOptions, 
 				continue
 			}
 			if err := lockState.checkObject(rctx, be, opts.Iam, opts.Acc, opts.Bucket, obj, bypass, opts.IsPublicRequest, condCtx); err != nil {
+				// On Object Lock buckets the malformed versionId error comes
+				// from GetObjectRetention before DeleteObjects runs. Match
+				// DeleteObjects' S3 error code while leaving single-object
+				// APIs returning InvalidArgument.
+				if isInvalidVersionIdErr(err) {
+					err = s3err.GetAPIError(s3err.ErrNoSuchVersion)
+				}
 				errs[i] = err
 			}
 		}
 	}
 
 	return errs, nil
+}
+
+func isInvalidVersionIdErr(err error) bool {
+	var invErr s3err.InvalidArgumentError
+	if !errors.As(err, &invErr) {
+		return false
+	}
+	want := s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, "")
+	return invErr.ArgumentName == want.ArgumentName && invErr.Description == want.Description
 }
 
 // authorizeObjectSubset runs objectsAccessErrors for the objects at idx (a
