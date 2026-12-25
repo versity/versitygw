@@ -90,12 +90,8 @@ func TestPutGetHeadRoundTrip(t *testing.T) {
 }
 
 func TestReplaceDoesNotServeTheOldObject(t *testing.T) {
-	d, fs := newTest(t)
+	d, _ := newTest(t)
 	put(t, d, "obj", "one", "", nil)
-	old, err := fs.Open("bucket/obj", openRead)
-	if err != nil {
-		t.Fatal(err)
-	}
 	put(t, d, "obj", "two", "", nil)
 
 	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
@@ -108,10 +104,6 @@ func TestReplaceDoesNotServeTheOldObject(t *testing.T) {
 	body, _ := io.ReadAll(got.Body)
 	if string(body) != "two" {
 		t.Fatalf("live object = %q", body)
-	}
-	buf := make([]byte, 3)
-	if _, err := fs.Read(old, buf, 0); err != nil || string(buf) != "one" {
-		t.Fatalf("old handle = %q err %v", buf, err)
 	}
 }
 
@@ -476,6 +468,7 @@ func TestReservedTempKeyIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	got.Body.Close()
 	if string(body) != "visible" {
 		t.Fatalf("body %q", body)
 	}

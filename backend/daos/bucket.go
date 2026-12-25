@@ -183,26 +183,31 @@ func (d *Daos) clearTemporary(bucket string) error {
 	if err != nil {
 		return mapFS(err)
 	}
+	var left []string
 	for _, ent := range ents {
-		if ent.Name == "multipart" || ent.IsDir {
+		if !ent.IsDir && (strings.HasPrefix(ent.Name, "put-") || strings.HasPrefix(ent.Name, "retire-") || strings.HasPrefix(ent.Name, "op-")) {
+			left = append(left, path.Join(tmp, ent.Name))
+		}
+	}
+	// Files of an operation that did not finish, or of an object that a GET
+	// still reads, keep the bucket.
+	if len(left) > 0 && d.coord.bucketHeld(bucket) {
+		return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+	}
+	for _, p := range left {
+		if !strings.HasPrefix(path.Base(p), "retire-") {
 			continue
 		}
-		// An operation that is still running has a record here.
-		if !strings.HasPrefix(ent.Name, "put-") && !strings.HasPrefix(ent.Name, "retire-") && !strings.HasPrefix(ent.Name, "op-") {
-			continue
+		id, err := d.objectID(p)
+		if err != nil && !errors.Is(err, errNotExist) {
+			return mapFS(err)
 		}
-		if strings.HasPrefix(ent.Name, "op-") && d.coord != nil && d.coord.recordProtected(bucket) {
-			continue
-		}
-		// Files of an operation that did not finish, or of an object that a GET
-		// still reads, keep the bucket.
-		if strings.HasPrefix(ent.Name, "retire-") && d.coord != nil && d.coord.retireePinned(bucket, path.Join(tmp, ent.Name)) {
+		if err == nil && d.coord.hasReaders(id) {
 			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 		}
-		if d.coord != nil && d.coord.held(bucket, "") && d.coord.bucketHeld(bucket) {
-			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
-		}
-		if err := d.removeEmpty(bucket, path.Join(tmp, ent.Name)); err != nil {
+	}
+	for _, p := range left {
+		if err := d.removeEmpty(bucket, p); err != nil {
 			return err
 		}
 	}

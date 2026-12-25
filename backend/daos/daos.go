@@ -557,32 +557,11 @@ func (d *Daos) putFileConds(bucket, key string, body io.Reader, po s3response.Pu
 		}
 		fillPutChecksum(&out, ch)
 	}
-	st, err := d.publish(bucket, key, tmp, ifMatch, ifNoneMatch, recKindPut, opID)
-	if err != nil {
+	if err := d.publish(bucket, key, tmp, ifMatch, ifNoneMatch, recKindPut, opID); err != nil {
 		return s3response.PutObjectOutput{}, err
-	}
-	if st.dropRecord {
-		// The name is unlocked by now, so nobody waits for this.
-		d.removeRecord(bucket, opID)
 	}
 	moved = true
 	return out, nil
-}
-
-// reclaimIfIdle removes a just-committed retiree that never had a
-// reader. Reader-pinned retirees wait for their last lease. It
-// reports whether the retiree (and with it the operation record) is
-// fully disposed of.
-func (d *Daos) reclaimIfIdle(bucket, key string) bool {
-	rp := d.coord.idleRetire(bucket, key)
-	if rp == "" {
-		return false
-	}
-	if err := d.fs.Remove(rp, false); err != nil && !errors.Is(err, errNotExist) {
-		// The staged file has the id of the record.
-		return false
-	}
-	return true
 }
 
 func (d *Daos) putDirectory(bucket, key string, po s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
@@ -788,8 +767,15 @@ var attrNames = []string{
 // openLive opens the object of a key and counts a reader of it. The caller
 // releases the lease and the object once the data is read.
 func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLease, error) {
+	// The gateway keeps its own files there. Further down in the bucket the
+	// name is like any other.
+	if dir, _, _ := strings.Cut(clean(key), "/"); strings.EqualFold(dir, tmpDirName) {
+		return Info{}, nil, nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
+	}
 	d.coord.ns.stripeFor(bucket, key).Lock()
 	defer d.coord.ns.stripeFor(bucket, key).Unlock()
+	d.coord.opens.RLock()
+	defer d.coord.opens.RUnlock()
 	p := objectPath(bucket, key)
 	obj, info, err := lookupStat(d.fs, p, flags)
 	if err != nil {
@@ -807,7 +793,7 @@ func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLea
 	}
 	var lease *readerLease
 	if !info.IsDir {
-		lease = d.coord.acquire(bucket, key)
+		lease = d.coord.acquire(info.ID)
 	}
 	return info, obj, lease, nil
 }

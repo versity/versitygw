@@ -169,7 +169,8 @@ func (f *Fake) Read(obj Object, buf []byte, off int64) (int, error) {
 	if n.dir {
 		return 0, errIsDir
 	}
-	if off >= int64(len(n.data)) {
+	// Removing an object takes its bytes from open handles too.
+	if n.deleted || off >= int64(len(n.data)) {
 		return 0, nil
 	}
 	nread := copy(buf, n.data[off:])
@@ -515,8 +516,10 @@ func (f *Fake) ReadDirObj(obj Object) ([]Info, error) {
 
 func (f *Fake) kidsOf(n *node) []Info {
 	out := make([]Info, 0, len(n.kids))
-	for _, kid := range n.kids {
-		out = append(out, infoOf(kid))
+	for name, kid := range n.kids {
+		info := infoOf(kid)
+		info.Name = name // a linked node has several
+		out = append(out, info)
 	}
 	return out
 }
@@ -534,7 +537,9 @@ func (f *Fake) StatObj(obj Object) (Info, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.statCalls++
-	return infoOf(obj.(fakeObj).n), nil
+	info := infoOf(obj.(fakeObj).n)
+	info.ID = obj.(fakeObj).n
+	return info, nil
 }
 
 func (f *Fake) SetOclass(obj Object, oclass string) error {

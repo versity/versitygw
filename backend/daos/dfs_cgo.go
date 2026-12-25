@@ -198,7 +198,9 @@ func (f *dfsFS) OpenStat(p string, flags int) (Object, Info, error) {
 	if err := pathErr(p, dfsErrno(rc)); err != nil {
 		return nil, Info{}, err
 	}
-	return &dfsObj{fs: f, obj: obj}, statFromC(&st), nil
+	info := statFromC(&st)
+	info.ID = handleID(obj)
+	return &dfsObj{fs: f, obj: obj}, info, nil
 }
 
 // OpenRelStat is OpenStat for a name in an open directory.
@@ -214,7 +216,17 @@ func (f *dfsFS) OpenRelStat(parent Object, name string, flags int) (Object, Info
 	if err := pathErr(name, dfsErrno(rc)); err != nil {
 		return nil, Info{}, err
 	}
-	return &dfsObj{fs: f, obj: obj}, statFromC(&st), nil
+	info := statFromC(&st)
+	info.ID = handleID(obj)
+	return &dfsObj{fs: f, obj: obj}, info, nil
+}
+
+// handleID reads the object id out of an open handle, without a server round
+// trip. It fails only for a nil handle.
+func handleID(obj *C.dfs_obj_t) any {
+	var oid C.daos_obj_id_t
+	C.dfs_obj2id(obj, &oid)
+	return [2]uint64{uint64(oid.hi), uint64(oid.lo)}
 }
 
 // statFromC converts the C stat the lookup calls fill into an Info.
@@ -583,6 +595,7 @@ func (f *dfsFS) statObjLocked(obj Object) (Info, error) {
 		return Info{}, err
 	}
 	return Info{
+		ID:    handleID(o.obj),
 		Size:  int64(C.versitygw_size(&st)),
 		IsDir: C.versitygw_isdir(&st) != 0,
 		Mtime: int64(C.versitygw_mtime(&st)),
@@ -650,6 +663,9 @@ func openMode(flags int) C.int {
 	}
 	if flags&openExcl != 0 {
 		mode |= C.O_EXCL
+	}
+	if flags&openNoFollow != 0 {
+		mode |= C.O_NOFOLLOW
 	}
 	return mode
 }

@@ -23,16 +23,6 @@ import (
 // PUT, CopyObject and the completion of an upload write a staged file and then
 // give it the name of the object with publish.
 
-// pubState carries what publish needs to know about the destination.
-type pubState struct {
-	// retires is the new name of the old object, if there was one.
-	retires string
-	// prevGen is the old object.
-	prevGen *generation
-	// dropRecord tells the caller to remove the record once the name is unlocked.
-	dropRecord bool
-}
-
 // publish gives a staged file the name of the key. With the lock of the name it
 // checks the conditions, moves the current object aside and the new one in. If
 // that fails, it puts the old one back, or holds the bucket if it cannot. The
@@ -40,19 +30,22 @@ type pubState struct {
 //
 // ifMatch and ifNoneMatch can be nil. If-Match without an object fails with
 // ErrNoSuchKey, as in the other backends.
-func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string, kind, opID string) (pubState, error) {
-	var st pubState
+func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string, kind, opID string) error {
 	dst := objectPath(bucket, key)
 
 	// The record has to be complete before the first name changes.
 	rec := opRecord{ID: opID, Kind: kind, Bucket: bucket, Key: key, Staging: staging}
 	if err := d.writeRecord(rec); err != nil {
-		return st, err
+		return err
 	}
 
 	gate := d.coord.bucketLock(bucket)
 	gate.RLock()
 	defer gate.RUnlock()
+	// What nobody needs any more is removed once the namespace lock is
+	// released, so that unrelated publishers do not wait for it.
+	var done retiree
+	defer func() { done.remove(d.fs) }()
 	stripe := d.coord.ns.stripeFor(bucket, key)
 	stripe.Lock()
 	defer stripe.Unlock()
@@ -60,55 +53,69 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	if ifMatch != nil || ifNoneMatch != nil {
 		if err := d.checkDestPreconditions(bucket, key, ifMatch, ifNoneMatch); err != nil {
 			d.removeRecord(bucket, rec.ID)
-			return st, err
+			return err
 		}
 	}
 
+	old := retiree{record: recordPath(bucket, rec.ID)}
 	info, err := d.fs.Stat(dst)
 	switch {
 	case err == nil && !info.IsDir:
 		// The file keeps its object id, so its readers do not notice.
-		st.retires = retirePathFor(bucket, key)
-		if merr := d.fs.Move(dst, st.retires); merr != nil {
+		old.path = retirePathFor(bucket, key)
+		if merr := d.fs.Move(dst, old.path); merr != nil {
 			d.removeRecord(bucket, rec.ID)
-			if aerr := d.ambiguousAfter(merr, dst, st.retires, rec); aerr != nil {
-				return st, aerr
+			if aerr := d.ambiguousAfter(merr, dst, old.path, rec); aerr != nil {
+				return aerr
 			}
-			return st, mapKeyErr(merr)
+			return mapKeyErr(merr)
 		}
-		d.coord.trackRetire(bucket, key, st.retires, rec.ID)
 	case err == nil:
 		// A directory is not moved aside. The move below fails on it.
 	case !errors.Is(err, errNotExist):
 		d.removeRecord(bucket, rec.ID)
-		return st, mapKeyErr(err)
+		return mapKeyErr(err)
 	}
 
-	if err := d.mkdirParents(dst); err != nil {
-		if st.retires != "" {
-			_ = d.fs.Move(st.retires, dst)
-		}
-		d.removeRecord(bucket, rec.ID)
-		return st, mapKeyErr(err)
+	err = d.mkdirParents(dst)
+	if err == nil {
+		err = d.fs.Move(staging, dst)
 	}
-	if err := d.fs.Move(staging, dst); err != nil {
-		if st.retires != "" {
-			if rerr := d.fs.Move(st.retires, dst); rerr != nil {
-				return st, d.coord.holdKey(bucket, key, rec.ID, kind, []string{st.retires, staging, dst})
+	if err != nil {
+		if old.path != "" {
+			if rerr := d.fs.Move(old.path, dst); rerr != nil {
+				return d.coord.holdKey(bucket, key, rec.ID, kind, []string{old.path, staging, dst})
 			}
 		}
-		d.coord.commitRetireRollback(bucket, key, st.retires)
 		d.removeRecord(bucket, rec.ID)
-		return st, mapKeyErr(err)
+		return mapKeyErr(err)
 	}
-	// The record stays as long as the old object has readers.
-	d.coord.commitRetire(bucket, key, st.retires, rec.ID)
-	if st.retires == "" {
-		st.dropRecord = true
-	} else if d.reclaimIfIdle(bucket, key) {
-		st.dropRecord = true
+	done = d.retire(old)
+	return nil
+}
+
+// retire is the last step of an operation that has committed. It returns
+// r if it can be removed right away. Otherwise the last reader removes it.
+// A file that cannot be identified stays until its bucket is deleted.
+func (d *Daos) retire(r retiree) retiree {
+	if r.path == "" {
+		return r
 	}
-	return st, nil
+	id, err := d.objectID(r.path)
+	if err != nil || d.coord.retire(id, r) {
+		return retiree{}
+	}
+	return r
+}
+
+// objectID identifies the object or the link at p, to find its readers.
+func (d *Daos) objectID(p string) (any, error) {
+	obj, info, err := lookupStat(d.fs, p, openRead|openNoFollow)
+	if err != nil {
+		return nil, err
+	}
+	d.fs.Release(obj)
+	return info.ID, nil
 }
 
 // ambiguousAfter holds the key if a move failed and may have left both names.
@@ -156,10 +163,6 @@ func (d *Daos) deleteFile(bucket, key string) error {
 		}
 		d.removeRecord(bucket, opID)
 		return mapKeyErr(merr)
-	}
-	d.coord.commitRetire(bucket, key, rp, opID)
-	if d.reclaimIfIdle(bucket, key) {
-		d.removeRecord(bucket, opID)
 	}
 	return nil
 }

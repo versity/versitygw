@@ -91,29 +91,6 @@ func TestDeleteKeepsTheReader(t *testing.T) {
 	out.Body.Close()
 }
 
-// The last reader of an object that was replaced removes it.
-func TestLastReaderRemovesTheObject(t *testing.T) {
-	d, fs := newTest(t)
-	putBody(t, d, "obj", []byte("v1"))
-	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: backend.GetPtrFromString("bucket"),
-		Key:    backend.GetPtrFromString("obj"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	putBody(t, d, "obj", []byte("v2"))
-	out.Body.Close()
-	ents, err := fs.ReadDir("bucket/.sgwtmp")
-	if err == nil {
-		for _, ent := range ents {
-			if strings.HasPrefix(ent.Name, "retire-") {
-				t.Fatalf("%s is still there", ent.Name)
-			}
-		}
-	}
-}
-
 func TestCopyIfMatchMissingDestIsRejected(t *testing.T) {
 	d, _ := newTest(t)
 	putBody(t, d, "src", []byte("data"))
@@ -313,4 +290,433 @@ func (l *listHookFS) ReadDir(p string) ([]Info, error) {
 		hook()
 	}
 	return l.FS.ReadDir(p)
+}
+
+// temporaryNames lists what an operation left under the bucket's temporary
+// root.
+func temporaryNames(t *testing.T, fs FS) (names []string) {
+	t.Helper()
+	ents, err := fs.ReadDir("bucket/" + tmpDirName)
+	if errors.Is(err, errNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		names = append(names, ent.Name)
+	}
+	return names
+}
+
+func deleteKey(t *testing.T, d *Daos, key string) {
+	t.Helper()
+	if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString(key),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantNotEmpty(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "bucket")) {
+		t.Fatalf("bucket deletion = %v", err)
+	}
+}
+
+// bodySurvives checks that a body opened before change still reads as want
+// after it.
+func bodySurvives(t *testing.T, d *Daos, key, want string, change func()) {
+	t.Helper()
+	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString(key),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Body.Close()
+	change()
+	if body, err := io.ReadAll(out.Body); err != nil || string(body) != want {
+		t.Fatalf("open body = %q, %v, want %q", body, err, want)
+	}
+}
+
+// linkDirectory makes name lead to the directory target, as a link made on the
+// filesystem does.
+func linkDirectory(fs *Fake, name, target string) {
+	bucket := fs.root.kids["bucket"]
+	bucket.kids[name] = bucket.kids[target]
+}
+
+// Without readers, nothing of the old object stays.
+func TestOverwriteLeavesNoTemporaryFile(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	putBody(t, d, "obj", []byte("new"))
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+}
+
+// An object can have readers under several names.
+func TestOverwriteSeesReadersUnderEveryName(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "data/obj", []byte("one"))
+	linkDirectory(fs, "current", "data")
+	bodySurvives(t, d, "current/obj", "one", func() {
+		putBody(t, d, "data/obj", []byte("two"))
+	})
+	bodySurvives(t, d, "data/obj", "two", func() {
+		bodySurvives(t, d, "current/obj", "two", func() {
+			putBody(t, d, "data/obj", []byte("three"))
+		})
+	})
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+}
+
+// beforeRetireFS calls hook once, right before a file is moved aside.
+type beforeRetireFS struct {
+	FS
+	hook func()
+}
+
+func (b *beforeRetireFS) Move(src, dst string) error {
+	if hook := b.hook; hook != nil && strings.Contains(dst, "/retire-") {
+		b.hook = nil
+		hook()
+	}
+	return b.FS.Move(src, dst)
+}
+
+// The object that is moved aside counts, not the one that had the name before.
+func TestObjectReplacedBeforeItIsRetired(t *testing.T) {
+	for name, change := range map[string]func(*testing.T, *Daos){
+		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, fs := newTest(t)
+			putBody(t, d, "obj", []byte("first"))
+			putBody(t, d, "other", []byte("second"))
+			d.fs = &beforeRetireFS{FS: fs, hook: func() {
+				if err := fs.Move("bucket/other", "bucket/obj"); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			bodySurvives(t, d, "other", "second", func() { change(t, d) })
+		})
+	}
+}
+
+// The record of an operation explains the file it moved aside. Both go when
+// the last reader closes.
+func TestLastReaderRemovesTheRecord(t *testing.T) {
+	for name, change := range map[string]func(*testing.T, *Daos){
+		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, fs := newTest(t)
+			putBody(t, d, "obj", []byte("old"))
+			bodySurvives(t, d, "obj", "old", func() {
+				change(t, d)
+				wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+				if left := temporaryNames(t, fs); len(left) != 2 {
+					t.Fatalf("with a reader: %q, want the retired file and its record", left)
+				}
+			})
+			if left := temporaryNames(t, fs); len(left) != 0 {
+				t.Fatalf("left behind: %q", left)
+			}
+		})
+	}
+}
+
+// keepRetiredFS refuses to remove retired files.
+type keepRetiredFS struct{ FS }
+
+func (k keepRetiredFS) Remove(p string, force bool) error {
+	if strings.Contains(p, "/retire-") {
+		return errInvalid
+	}
+	return k.FS.Remove(p, force)
+}
+
+// A retired file that cannot be removed keeps its record.
+func TestRecordStaysWithItsFile(t *testing.T) {
+	d, fs := newTest(t)
+	d.fs = keepRetiredFS{fs}
+	putBody(t, d, "obj", []byte("one"))
+	bodySurvives(t, d, "obj", "one", func() { putBody(t, d, "obj", []byte("two")) })
+	putBody(t, d, "obj", []byte("three"))
+	if left := temporaryNames(t, fs); len(left) != 4 {
+		t.Fatalf("left %q, want two retired files and their records", left)
+	}
+}
+
+// A copy onto itself holds a lease on the object it replaces.
+func TestCopyOntoItselfLeavesNothing(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	if _, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+		Bucket:            backend.GetPtrFromString("bucket"),
+		Key:               backend.GetPtrFromString("obj"),
+		CopySource:        backend.GetPtrFromString("bucket/obj"),
+		MetadataDirective: types.MetadataDirectiveReplace,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+}
+
+// A reader in one bucket does not keep another from being deleted.
+func TestReadersDoNotProtectOtherBuckets(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	bodySurvives(t, d, "obj", "old", func() {
+		putBody(t, d, "obj", []byte("new"))
+		if err := fs.Mkdir("other"); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.writeRecord(opRecord{ID: newOpID(), Kind: recKindDelete, Bucket: "other", Key: "gone"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.DeleteBucket(context.Background(), "other"); err != nil {
+			t.Fatalf("bucket with a leftover record: %v", err)
+		}
+	})
+}
+
+// failRootFS fails one open of the container root once it is armed. Making the
+// parent directories of a key begins with one.
+type failRootFS struct {
+	FS
+	armed bool
+}
+
+func (f *failRootFS) Open(p string, flags int) (Object, error) {
+	if p == "" && f.armed {
+		f.armed = false
+		return nil, errInvalid
+	}
+	return f.FS.Open(p, flags)
+}
+
+// failOverwrite lets an overwrite of obj fail after the old object was moved
+// aside, on top of fs.
+func failOverwrite(t *testing.T, d *Daos, fs FS) {
+	t.Helper()
+	root := &failRootFS{FS: fs}
+	d.fs = &retireHookFS{FS: root, hook: func() { root.armed = true }}
+	if _, err := d.PutObject(context.Background(), s3response.PutObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("obj"),
+		Body:   strings.NewReader("lost"),
+	}); err == nil {
+		t.Fatal("the overwrite did not fail")
+	}
+}
+
+// An overwrite that fails puts the object back, and its readers stay with it.
+func TestFailedOverwriteKeepsReaders(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	bodySurvives(t, d, "obj", "old", func() {
+		failOverwrite(t, d, fs)
+		putBody(t, d, "obj", []byte("new"))
+	})
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Fatalf("left behind: %q", left)
+	}
+}
+
+// halfRestoreFS puts a retired file back under its name, leaves the other name
+// in place and reports an error.
+type halfRestoreFS struct {
+	FS
+	fake *Fake
+}
+
+func (h halfRestoreFS) Move(src, dst string) error {
+	if !strings.Contains(src, "/retire-") {
+		return h.FS.Move(src, dst)
+	}
+	n, err := h.fake.walk(src, false)
+	if err != nil {
+		return err
+	}
+	parent, base, err := h.fake.parent(dst, false)
+	if err != nil {
+		return err
+	}
+	parent.kids[base] = n
+	return errInvalid
+}
+
+// A restore can stop half way and leave the object two names. Its readers
+// count under both, and without readers the bucket still waits for someone to
+// look at it.
+func TestHalfRestoredObject(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	bodySurvives(t, d, "obj", "old", func() {
+		failOverwrite(t, d, halfRestoreFS{fs, fs})
+		deleteKey(t, d, "obj")
+		wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+	})
+	wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+}
+
+// hideRetiredFS cannot open retired files.
+type hideRetiredFS struct{ FS }
+
+func (h hideRetiredFS) Open(p string, flags int) (Object, error) {
+	if strings.Contains(p, "/retire-") {
+		return nil, errInvalid
+	}
+	return h.FS.Open(p, flags)
+}
+
+// The readers of a retired file that cannot be identified are unknown. It
+// stays until the bucket is deleted.
+func TestUnidentifiedFileStays(t *testing.T) {
+	for name, change := range map[string]func(*testing.T, *Daos){
+		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, fs := newTest(t)
+			d.fs = hideRetiredFS{fs}
+			putBody(t, d, "obj", []byte("old"))
+			bodySurvives(t, d, "obj", "old", func() { change(t, d) })
+			if left := temporaryNames(t, fs); len(left) != 2 {
+				t.Fatalf("left %q, want the retired file and its record", left)
+			}
+			d.fs = fs
+			deleteKey(t, d, "obj")
+			if err := d.DeleteBucket(context.Background(), "bucket"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Retired files are not objects. A client cannot open one by its name.
+func TestTemporaryFilesCannotBeRead(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	bodySurvives(t, d, "obj", "old", func() {
+		putBody(t, d, "obj", []byte("new"))
+		for _, name := range temporaryNames(t, fs) {
+			_, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+				Bucket: backend.GetPtrFromString("bucket"),
+				Key:    backend.GetPtrFromString(tmpDirName + "/" + name),
+			})
+			if !errors.Is(err, s3err.GetAPIError(s3err.ErrInvalidRequest)) {
+				t.Errorf("get of %s = %v", name, err)
+			}
+		}
+	})
+	// Only the directory at the top of the bucket is the gateway's.
+	for _, dir := range []string{"bucket/archive", "bucket/archive/" + tmpDirName} {
+		if err := fs.Mkdir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.Move("bucket/obj", "bucket/archive/"+tmpDirName+"/obj"); err != nil {
+		t.Fatal(err)
+	}
+	bodySurvives(t, d, "archive/"+tmpDirName+"/obj", "new", func() {})
+}
+
+// Only objects with a reader are registered.
+func TestReadersAreForgotten(t *testing.T) {
+	d, _ := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	bodySurvives(t, d, "obj", "bytes", func() {
+		if n := len(d.coord.readers); n != 1 {
+			t.Fatalf("%d objects registered under a reader", n)
+		}
+	})
+	if n := len(d.coord.readers); n != 0 {
+		t.Fatalf("%d objects registered without a reader", n)
+	}
+}
+
+// slowOpenFS calls hook once, between finding an object and returning it.
+type slowOpenFS struct {
+	FS
+	hook func()
+}
+
+func (s *slowOpenFS) StatObj(obj Object) (Info, error) {
+	info, err := s.FS.StatObj(obj)
+	if hook := s.hook; hook != nil && !info.IsDir {
+		s.hook = nil
+		hook()
+	}
+	return info, err
+}
+
+// A reader counts from the moment it found the object. retire waits for the
+// opens that are under way, in whatever bucket.
+func TestOpensAreUnderTheLock(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	d.fs = &slowOpenFS{FS: fs, hook: func() {
+		if d.coord.opens.TryLock() {
+			d.coord.opens.Unlock()
+			t.Error("an open does not hold the lock")
+		}
+	}}
+	bodySurvives(t, d, "obj", "bytes", func() {})
+}
+
+// awaitWriter returns once somebody waits for the lock that the opens share. It
+// is called with an open under way.
+func awaitWriter(t *testing.T, d *Daos) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); d.coord.opens.TryRLock(); time.Sleep(time.Millisecond) {
+		d.coord.opens.RUnlock()
+		if time.Now().After(end) {
+			t.Error("nobody waits for the open")
+			return
+		}
+	}
+}
+
+// A GET through a link can be about to count as a reader when the object and
+// then its bucket are deleted.
+func TestBucketDeletionDuringAnOpen(t *testing.T) {
+	d, fs := newTest(t)
+	if err := fs.Mkdir("linked"); err != nil {
+		t.Fatal(err)
+	}
+	putBody(t, d, "obj", []byte("bytes"))
+	fs.root.kids["linked"].kids["latest"] = fs.root.kids["bucket"].kids["obj"]
+	deleted := make(chan error, 1)
+	d.fs = &slowOpenFS{FS: fs, hook: func() {
+		// The DELETE cannot identify the file and leaves it.
+		d.fs = hideRetiredFS{fs}
+		deleteKey(t, d, "obj")
+		d.fs = fs
+		go func() { deleted <- d.DeleteBucket(context.Background(), "bucket") }()
+		awaitWriter(t, d)
+	}}
+	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString("linked"),
+		Key:    backend.GetPtrFromString("latest"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Body.Close()
+	wantNotEmpty(t, <-deleted)
+	if body, err := io.ReadAll(out.Body); err != nil || string(body) != "bytes" {
+		t.Fatalf("open body = %q, %v", body, err)
+	}
 }

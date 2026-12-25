@@ -32,7 +32,7 @@ import (
 // locks, and it moves a file that is replaced or deleted aside until the last
 // reader is done. This works within one gateway process.
 //
-// Locks are taken in this order: upload, bucket, name. coord.mu is
+// Locks are taken in this order: upload, bucket, name, opens. coord.mu is
 // never held while waiting for another lock or for DFS.
 
 // namespace keeps two requests from changing the same name at once. A lock is
@@ -86,41 +86,27 @@ func (u *uploadLocks) lockShared(uploadID string) func() {
 	return s.RUnlock
 }
 
-// generation is one version of an object: the one that has the name, or an older
-// one that still has readers.
-type genState int
-
-const (
-	// genLive: the object at dst is this generation. Never reclaimed.
-	genLive genState = iota
-	// genRetiredCommitted: replaced or deleted; reclaim when refc
-	// drains.
-	genRetiredCommitted
-	// genRetiredPending: a publication is in flight; never reclaimed
-	// until it commits (back to live replacement) or rolls back.
-	genRetiredPending
-	// genRecovery: a move failed, and may have left both names.
-	genRecovery
-)
-
-// keyRec has the versions of the object of one key.
-type keyRec struct {
-	keyStr  string
-	live    *generation
-	retired map[string]*generation // by retire path
+// openObject is an object that has readers.
+type openObject struct {
+	readers int
+	retired []retiree // removed by the last reader
 }
 
-// generation is one version of an object: the one that has the name, or an older
-// one that still has readers.
-type generation struct {
-	id      string // operation UUID that created this generation
-	retired string // retire path; empty while live
-	state   genState
-	refc    int
-	// reclaimNow marks a committed retiree with no reader that the
-	// publisher must remove right after commit.
-	reclaimNow bool
-	owner      *keyRec
+// retiree is a file that was moved aside by an overwrite or a DELETE, and
+// the record of that operation.
+type retiree struct{ path, record string }
+
+// remove removes the file and then the record, which stays if the file
+// does.
+func (r retiree) remove(fs FS) {
+	if r.path != "" {
+		if err := fs.Remove(r.path, false); err != nil && !errors.Is(err, errNotExist) {
+			return
+		}
+	}
+	if r.record != "" {
+		_ = fs.Remove(r.record, false)
+	}
 }
 
 type recoveryRec struct {
@@ -138,15 +124,16 @@ type coord struct {
 	ns       namespace
 	uploads  uploadLocks
 	buckets  [64]sync.RWMutex
-	mu       sync.Mutex // guards all below
-	keys     map[string]*keyRec
+	opens    sync.RWMutex            // shared from finding an object to its lease
+	mu       sync.Mutex              // guards all below
+	readers  map[any]*openObject     // by Info.ID
 	recovery map[string]*recoveryRec // operations that did not finish, by id
 	hold     map[string]bool         // buckets with other leftovers, and the names of those
 }
 
 func newCoord() *coord {
 	return &coord{
-		keys:     map[string]*keyRec{},
+		readers:  map[any]*openObject{},
 		recovery: map[string]*recoveryRec{},
 		hold:     map[string]bool{},
 	}
@@ -171,58 +158,72 @@ func canonicalKey(bucket, key string) string {
 // readerLease keeps the bytes of an object while they stream.
 type readerLease struct {
 	c    *coord
-	gen  *generation
+	id   any
 	once sync.Once
 }
 
-// acquire counts a reader of the object that the key has now. The caller holds
-// the lock of the name.
-func (c *coord) acquire(bucket, key string) *readerLease {
-	ck := canonicalKey(bucket, key)
+// acquire counts a reader of an object. Objects are told apart by their
+// DFS id: a name can come to mean another object, and links give one
+// object several names.
+func (c *coord) acquire(id any) *readerLease {
 	c.mu.Lock()
-	rec := c.keys[ck]
-	if rec == nil {
-		rec = &keyRec{keyStr: ck, retired: map[string]*generation{}}
-		c.keys[ck] = rec
+	defer c.mu.Unlock()
+	o := c.readers[id]
+	if o == nil {
+		o = &openObject{}
+		c.readers[id] = o
 	}
-	if rec.live == nil {
-		rec.live = &generation{id: "", owner: rec}
-	}
-	gen := rec.live
-	gen.refc++
-	c.mu.Unlock()
-	return &readerLease{c: c, gen: gen}
+	o.readers++
+	return &readerLease{c: c, id: id}
 }
 
-// release drops one lease. Idempotent. The last one removes the object if it was
-// replaced or deleted meanwhile.
+// release drops one lease. Idempotent. The last one removes what was
+// retired in the meantime.
 func (l *readerLease) release(fs FS) {
 	if l == nil {
 		return
 	}
 	l.once.Do(func() {
-		c := l.c
-		g := l.gen
-		c.mu.Lock()
-		if g.refc > 0 {
-			g.refc--
+		l.c.mu.Lock()
+		o := l.c.readers[l.id]
+		o.readers--
+		var retired []retiree
+		if o.readers == 0 {
+			delete(l.c.readers, l.id)
+			retired = o.retired
 		}
-		reclaim := g.state == genRetiredCommitted && g.refc == 0
-		if reclaim {
-			g.state = genLive // terminal marker; record pruned below
-		}
-		rec := g.owner
-		if reclaim && rec != nil {
-			delete(rec.retired, g.retired)
-			if len(rec.retired) == 0 && rec.live == nil {
-				delete(c.keys, rec.keyStr)
-			}
-		}
-		c.mu.Unlock()
-		if reclaim && fs != nil && g.retired != "" {
-			_ = fs.Remove(g.retired, false)
+		l.c.mu.Unlock()
+		for _, r := range retired {
+			r.remove(fs)
 		}
 	})
+}
+
+// retire leaves the removal of a retired file to the last reader of its
+// object. It reports false if there is none, and the caller removes the
+// file.
+func (c *coord) retire(id any, r retiree) bool {
+	// An open that found the object before it was moved has its lease by
+	// the time this lock is granted.
+	c.opens.Lock()
+	defer c.opens.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o := c.readers[id]
+	if o == nil {
+		return false
+	}
+	o.retired = append(o.retired, r)
+	return true
+}
+
+// hasReaders also counts the opens under way, like retire.
+func (c *coord) hasReaders(id any) bool {
+	c.opens.Lock()
+	defer c.opens.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readers[id] != nil
 }
 
 // holdKey keeps a key from being changed after an operation on it failed half way
@@ -247,92 +248,6 @@ func (c *coord) holdUpload(bucket, key, uploadID string, artifacts []string) err
 	return c.holdKey(bucket, key, uploadID, recKindUploadSession, artifacts)
 }
 
-// trackRetire notes that the object of a key was moved aside by an operation that
-// is not complete yet.
-func (c *coord) trackRetire(bucket, key, retirePath, opID string) {
-	ck := canonicalKey(bucket, key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	rec := c.keys[ck]
-	if rec == nil {
-		rec = &keyRec{keyStr: ck, retired: map[string]*generation{}}
-		c.keys[ck] = rec
-	}
-	g := rec.live
-	if g == nil {
-		g = &generation{owner: rec}
-	}
-	g.id = opID
-	g.retired = retirePath
-	g.state = genRetiredPending
-	rec.retired[retirePath] = g
-	rec.live = nil
-}
-
-// commitRetire notes that the operation is complete. The old object goes with its
-// last reader.
-func (c *coord) commitRetire(bucket, key, retirePath, opID string) {
-	ck := canonicalKey(bucket, key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	rec := c.keys[ck]
-	if rec == nil {
-		rec = &keyRec{keyStr: ck, retired: map[string]*generation{}}
-		c.keys[ck] = rec
-	}
-	rec.live = &generation{id: opID, owner: rec}
-	if retirePath != "" {
-		if g, ok := rec.retired[retirePath]; ok {
-			if g.refc > 0 {
-				g.state = genRetiredCommitted
-			} else {
-				// No reader ever opened it: reclaim is the
-				// caller's job right after commit.
-				g.state = genRetiredCommitted
-				g.reclaimNow = true
-			}
-		}
-	}
-}
-
-// commitRetireRollback notes that the operation failed, and that the old object
-// has its name back.
-func (c *coord) commitRetireRollback(bucket, key, retirePath string) {
-	if retirePath == "" {
-		return
-	}
-	ck := canonicalKey(bucket, key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if rec := c.keys[ck]; rec != nil {
-		if g, ok := rec.retired[retirePath]; ok {
-			delete(rec.retired, retirePath)
-			if rec.live == nil {
-				g.id = ""
-				g.retired = ""
-				g.state = genLive
-				g.reclaimNow = false
-				rec.live = g
-			}
-		}
-		if rec.live == nil && len(rec.retired) == 0 {
-			delete(c.keys, ck)
-		}
-	}
-}
-
-// retireePinned reports whether a retire path still has readers.
-func (c *coord) retireePinned(bucket, retirePath string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, rec := range c.keys {
-		if g, ok := rec.retired[retirePath]; ok && g.refc > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // bucketHeld reports whether the bucket has files of an operation that did not
 // finish.
 func (c *coord) bucketHeld(bucket string) bool {
@@ -349,71 +264,6 @@ func (c *coord) bucketHeld(bucket string) bool {
 	return false
 }
 
-// recordProtected reports whether the records in the bucket are still needed.
-func (c *coord) recordProtected(bucket string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.hold[bucket] {
-		return true
-	}
-	for _, r := range c.recovery {
-		if r.bucket == bucket {
-			return true
-		}
-	}
-	for _, rec := range c.keys {
-		for _, g := range rec.retired {
-			if g.state == genRetiredPending || g.state == genRecovery {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// idleRetire returns the retire path of a committed retiree that has
-// no reader and clears its bookkeeping; empty when the newest retiree
-// still has readers or is pending.
-func (c *coord) idleRetire(bucket, key string) string {
-	ck := canonicalKey(bucket, key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	rec := c.keys[ck]
-	if rec == nil {
-		return ""
-	}
-	for p, g := range rec.retired {
-		if g.reclaimNow {
-			delete(rec.retired, p)
-			if rec.live == nil && len(rec.retired) == 0 {
-				delete(c.keys, ck)
-			}
-			return p
-		}
-	}
-	return ""
-}
-
-// held reports whether the key or its bucket is blocked.
-func (c *coord) held(bucket, key string) bool {
-	ck := canonicalKey(bucket, key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.hold[bucket] {
-		return true
-	}
-	if _, ok := c.recovery[ck]; ok {
-		return true
-	}
-	// There are few of them.
-	for _, r := range c.recovery {
-		if r.bucket == bucket && (r.key == ck || r.kind == "upload-session" && r.key == ck) {
-			return true
-		}
-	}
-	return false
-}
-
 // uploadHeld reports whether an upload was left half way.
 func (c *coord) uploadHeld(uploadID string) bool {
 	c.mu.Lock()
@@ -424,23 +274,6 @@ func (c *coord) uploadHeld(uploadID string) bool {
 		}
 	}
 	return false
-}
-
-// sweepIdle prunes records with no leases, no active work, and no
-// recovery entries. The live record stays while the object exists.
-func (c *coord) sweepIdle() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, rec := range c.keys {
-		for p, g := range rec.retired {
-			if g.state == genRetiredCommitted && g.refc == 0 && g.retired == "" {
-				delete(rec.retired, p)
-			}
-		}
-		if rec.live == nil && len(rec.retired) == 0 {
-			delete(c.keys, k)
-		}
-	}
 }
 
 // findLeftovers looks for what an earlier gateway left in the temporary

@@ -27,6 +27,7 @@ const (
 	openWrite
 	openCreate
 	openExcl
+	openNoFollow // open a link itself
 )
 
 const (
@@ -113,6 +114,9 @@ type Info struct {
 	Size  int64
 	IsDir bool
 	Mtime int64
+	// ID is comparable and tells objects apart whatever name they were
+	// reached by. It is set when the stat comes from an open handle.
+	ID any
 }
 
 // FS has the calls to DFS. dfsFS makes them with libdfs, and is built only with

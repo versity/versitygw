@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -476,6 +477,114 @@ func TestLiveHeadReadsLongMetadata(t *testing.T) {
 		}
 		if head.Metadata["note"] != note {
 			t.Fatalf("%d bytes of metadata came back as %d", n, len(head.Metadata["note"]))
+		}
+	}
+}
+
+// A name can go through a link that was made on the filesystem. A GET under
+// one name has to survive what happens to its object under another.
+func TestLiveReadersUnderALink(t *testing.T) {
+	mount := os.Getenv("DAOS_DFUSE")
+	if mount == "" {
+		t.Skip("DAOS_DFUSE is required")
+	}
+	bucket, be := openLive(t)
+	ctx := context.Background()
+	put := func(t *testing.T, body []byte) {
+		t.Helper()
+		if _, err := be.PutObject(ctx, s3response.PutObjectInput{
+			Bucket: backend.GetPtrFromString(bucket),
+			Key:    backend.GetPtrFromString("data/obj"),
+			Body:   bytes.NewReader(body),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := bytes.Repeat([]byte("old bytes "), 1<<20)
+	put(t, old)
+	if err := os.Symlink("data", filepath.Join(mount, bucket, "current")); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*testing.T){
+		"overwrite": func(t *testing.T) { put(t, []byte("new")) },
+		"delete": func(t *testing.T) {
+			if _, err := be.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: backend.GetPtrFromString(bucket),
+				Key:    backend.GetPtrFromString("data/obj"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			put(t, old)
+			out, err := be.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: backend.GetPtrFromString(bucket),
+				Key:    backend.GetPtrFromString("current/obj"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out.Body.Close()
+			change(t)
+			body, err := io.ReadAll(out.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(body, old) {
+				t.Fatalf("%d bytes, not the ones of the opened object", len(body))
+			}
+		})
+	}
+}
+
+// A key can be a link itself. Replacing it moves the link, and the object
+// behind it keeps its readers.
+func TestLiveOverwriteOfALink(t *testing.T) {
+	mount := os.Getenv("DAOS_DFUSE")
+	if mount == "" {
+		t.Skip("DAOS_DFUSE is required")
+	}
+	bucket, be := openLive(t)
+	ctx := context.Background()
+	put := func(key string, body []byte) {
+		t.Helper()
+		if _, err := be.PutObject(ctx, s3response.PutObjectInput{
+			Bucket: backend.GetPtrFromString(bucket),
+			Key:    backend.GetPtrFromString(key),
+			Body:   bytes.NewReader(body),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := bytes.Repeat([]byte("old bytes "), 1<<20)
+	put("real", old)
+	for link, target := range map[string]string{"link": "real", "loop": "loop"} {
+		if err := os.Symlink(target, filepath.Join(mount, bucket, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := be.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: backend.GetPtrFromString(bucket),
+		Key:    backend.GetPtrFromString("real"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put("link", []byte("new"))
+	put("loop", []byte("new"))
+	put("real", []byte("new"))
+	if body, err := io.ReadAll(out.Body); err != nil || !bytes.Equal(body, old) {
+		t.Fatalf("%d bytes, %v", len(body), err)
+	}
+	out.Body.Close()
+	ents, err := be.fs.ReadDir(bucket + "/" + tmpDirName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if !ent.IsDir {
+			t.Errorf("left behind: %s", ent.Name)
 		}
 	}
 }
