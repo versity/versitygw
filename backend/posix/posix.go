@@ -2146,6 +2146,57 @@ func (p *Posix) checkCopySourceDeleteMarker(bucket, object, versionId string) er
 	return s3err.GetAPIError(s3err.ErrNoSuchKey)
 }
 
+// reopenMovedVersion is for a copy source that named a version and was
+// resolved to the live object by reading its version id by path. A PUT can
+// replace the live object after that lookup, so the id of the opened file f
+// is checked. If it is not the requested version, that version was moved to
+// the versioning directory and is opened from there, as GetObject does. The
+// new file and its bucket and object are returned, or a nil file when f is
+// the requested version. f is left to the caller to close.
+func (p *Posix) reopenMovedVersion(f *os.File, bucket, object, key, versionId string) (*os.File, string, string, error) {
+	vId, err := p.meta.RetrieveAttribute(f, bucket, object, versionIdKey)
+	if errors.Is(err, meta.ErrNoSuchKey) {
+		vId, err = []byte(nullVersionId), nil
+	}
+	if IsEntryGone(err) {
+		return nil, "", "", s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("get src object version id: %w", err)
+	}
+	if string(vId) == versionId {
+		return nil, "", "", nil
+	}
+
+	vBucket := filepath.Join(p.versioningDir, bucket)
+	vObject := filepath.Join(genObjVersionKey(object), versionId)
+	nf, err := os.Open(p.ObjectPath(vBucket, vObject))
+	if IsEntryGone(err) {
+		return nil, "", "", s3err.GetNoSuchVersionErr(key, versionId)
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("open object version: %w", err)
+	}
+	return nf, vBucket, vObject, nil
+}
+
+// copySourceIsDeleteMarker reports whether the opened copy source f is a
+// delete marker. It reads the attribute of f itself, so the answer is about
+// the file that is copied. A directory object is read by path.
+func (p *Posix) copySourceIsDeleteMarker(f *os.File, bucket, object string) (bool, error) {
+	_, err := p.meta.RetrieveAttribute(f, bucket, object, deleteMarkerKey)
+	if err == nil {
+		return true, nil
+	}
+	if IsEntryGone(err) {
+		return false, s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if errors.Is(err, meta.ErrNoSuchKey) {
+		return false, nil
+	}
+	return false, fmt.Errorf("get object delete-marker: %w", err)
+}
+
 // Converts the file to object version. Finds all the object versions,
 // delete markers from the versioning directory and returns
 func (p *Posix) fileToObjVersions(bucket string) backend.GetVersionsFunc {
@@ -5456,12 +5507,15 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 	vEnabled := p.isBucketVersioningEnabled(vStatus)
 
+	// liveByPath is set when a named version resolved to the live object
+	// by its version id read by path
+	liveByPath := false
 	if srcVersionId != "" {
 		if !p.versioningEnabled() || !vEnabled {
 			return s3response.CopyPartResult{}, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, srcVersionId)
 		}
 		vId, err := p.meta.RetrieveAttribute(nil, srcBucket, srcObject, versionIdKey)
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
 		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
@@ -5471,12 +5525,15 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		if string(vId) != srcVersionId {
 			srcBucket = filepath.Join(p.versioningDir, srcBucket)
 			srcObject = filepath.Join(genObjVersionKey(srcObject), srcVersionId)
+		} else {
+			liveByPath = true
 		}
 	}
 
-	objPath := p.ObjectPath(srcBucket, srcObject)
-	fi, err := os.Stat(objPath)
-	if errors.Is(err, fs.ErrNotExist) {
+	// Open the source first and run every check on the opened file, so
+	// they all describe the file that is copied.
+	srcf, err := os.Open(p.ObjectPath(srcBucket, srcObject))
+	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 		if p.versioningEnabled() && vEnabled {
 			return s3response.CopyPartResult{}, s3err.GetNoSuchVersionErr(srcKey, srcVersionId)
 		}
@@ -5486,13 +5543,27 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		return s3response.CopyPartResult{}, s3err.GetKeyTooLongErr(int64(len(srcKey)), 1024)
 	}
 	if err != nil {
+		return s3response.CopyPartResult{}, fmt.Errorf("open object: %w", err)
+	}
+	defer func() { srcf.Close() }()
+
+	if liveByPath {
+		nf, nBucket, nObject, err := p.reopenMovedVersion(srcf, srcBucket, srcObject, srcKey, srcVersionId)
+		if err != nil {
+			return s3response.CopyPartResult{}, err
+		}
+		if nf != nil {
+			srcf.Close()
+			srcf, srcBucket, srcObject = nf, nBucket, nObject
+		}
+	}
+
+	fi, err := srcf.Stat()
+	if err != nil {
 		return s3response.CopyPartResult{}, fmt.Errorf("stat object: %w", err)
 	}
 	if strings.HasSuffix(srcObject, "/") != fi.IsDir() {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
-	}
-	if err := p.checkCopySourceDeleteMarker(srcBucket, srcObject, srcVersionId); err != nil {
-		return s3response.CopyPartResult{}, err
 	}
 	// a directory object holds no data
 	srcSize := fi.Size()
@@ -5506,25 +5577,15 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		}
 		srcSize = 0
 	}
-
-	srcf, err := os.Open(objPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
-	}
+	isDel, err := p.copySourceIsDeleteMarker(srcf, srcBucket, srcObject)
 	if err != nil {
-		return s3response.CopyPartResult{}, fmt.Errorf("open object: %w", err)
+		return s3response.CopyPartResult{}, err
 	}
-	defer srcf.Close()
-
-	// use the size and etag of the opened file, which may differ from the
-	// earlier stat if the source was replaced in between
-	if !fi.IsDir() {
-		sfi, err := srcf.Stat()
-		if err != nil {
-			return s3response.CopyPartResult{}, fmt.Errorf("stat opened object: %w", err)
+	if isDel {
+		if srcVersionId != "" {
+			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrCopySourceDeleteMarker)
 		}
-		fi = sfi
-		srcSize = sfi.Size()
+		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 
 	startOffset, length, err := backend.ParseCopySourceRange(srcSize, *upi.CopySourceRange)
@@ -9009,6 +9070,9 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 
 	origSrcObject := srcObject
 	srcObject = p.encodeKey(srcObject)
+	// liveByPath is set when a named version resolved to the live object
+	// by its version id read by path
+	liveByPath := false
 	if srcVersionId != "" {
 		if !p.versioningEnabled() || !vEnabled {
 			return s3response.CopyObjectOutput{}, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, srcVersionId)
@@ -9024,6 +9088,8 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		if string(vId) != srcVersionId {
 			srcBucket = joinPathWithTrailer(p.versioningDir, srcBucket)
 			srcObject = joinPathWithTrailer(genObjVersionKey(srcObject), srcVersionId)
+		} else {
+			liveByPath = true
 		}
 	}
 
@@ -9041,7 +9107,20 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	if err != nil {
 		return s3response.CopyObjectOutput{}, fmt.Errorf("open object: %w", err)
 	}
-	defer f.Close()
+	defer func() { f.Close() }()
+
+	if liveByPath {
+		nf, nBucket, nObject, err := p.reopenMovedVersion(f, srcBucket, srcObject, origSrcObject, srcVersionId)
+		if err != nil {
+			return s3response.CopyObjectOutput{}, err
+		}
+		if nf != nil {
+			// the requested version was moved to the versioning directory
+			f.Close()
+			f, srcBucket, srcObject = nf, nBucket, nObject
+			objPath = joinPathWithTrailer(p.BucketPath(srcBucket), srcObject)
+		}
+	}
 
 	fi, err := f.Stat()
 	if err != nil {

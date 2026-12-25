@@ -1348,6 +1348,114 @@ func GetObject_etag_race_with_put(s *S3Conf) error {
 	})
 }
 
+// UploadPartCopy_race_with_put copies one source with UploadPartCopy while
+// other requests overwrite it with bodies of two different sizes. A part is
+// one complete version of the source: the ETag returned for it and the size
+// ListParts reports for it must belong to the same body. The ETag of a part
+// of each body is recorded first by uploading that body as a part.
+func UploadPartCopy_race_with_put(s *S3Conf) error {
+	testName := "UploadPartCopy_race_with_put"
+	const writers, copiers, iterations = 4, 4, 500
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		src := "race/src"
+		small := bytes.Repeat([]byte("s"), 1024)
+		big := bytes.Repeat([]byte("B"), 3*1024)
+		bodies := [][]byte{small, big}
+
+		put := func(body []byte) error {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: &bucket,
+				Key:    &src,
+				Body:   bytes.NewReader(body),
+			})
+			if err != nil {
+				return fmt.Errorf("put %v: %w", src, err)
+			}
+			return nil
+		}
+
+		// the part ETag of each body, by its size
+		partEtags := map[int64]string{}
+		refKey := "race/ref"
+		ref, err := createMp(s3client, bucket, refKey)
+		if err != nil {
+			return err
+		}
+		for _, body := range bodies {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:     &bucket,
+				Key:        &refKey,
+				UploadId:   ref.UploadId,
+				PartNumber: getPtr(int32(1)),
+				Body:       bytes.NewReader(body),
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("upload reference part: %w", err)
+			}
+			partEtags[int64(len(body))] = aws.ToString(out.ETag)
+		}
+
+		if err := put(small); err != nil {
+			return err
+		}
+
+		// each copier has its own upload, and overwrites its part 1
+		uploads := make([]*s3.CreateMultipartUploadOutput, copiers)
+		keys := make([]string, copiers)
+		for c := range copiers {
+			keys[c] = fmt.Sprintf("race/dst-%d", c)
+			uploads[c], err = createMp(s3client, bucket, keys[c])
+			if err != nil {
+				return err
+			}
+		}
+
+		return raceWorkers(writers+copiers, iterations, func(w, i int) error {
+			if w < writers {
+				return put(bodies[(w+i)%2])
+			}
+
+			c := w - writers
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			res, err := s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:     &bucket,
+				Key:        &keys[c],
+				UploadId:   uploads[c].UploadId,
+				PartNumber: getPtr(int32(1)),
+				CopySource: getPtr(bucket + "/" + src),
+			})
+			if err != nil {
+				return fmt.Errorf("upload part copy %v: %w", src, err)
+			}
+			list, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:   &bucket,
+				Key:      &keys[c],
+				UploadId: uploads[c].UploadId,
+			})
+			if err != nil {
+				return fmt.Errorf("list parts of %v: %w", keys[c], err)
+			}
+			if len(list.Parts) != 1 {
+				return fmt.Errorf("list parts of %v: got %v parts, want 1", keys[c], len(list.Parts))
+			}
+			size := aws.ToInt64(list.Parts[0].Size)
+			want, ok := partEtags[size]
+			if !ok {
+				return fmt.Errorf("part of %v has size %v, which is no version of the source", keys[c], size)
+			}
+			if got := aws.ToString(res.CopyPartResult.ETag); got != want {
+				return fmt.Errorf("part of %v: etag %v does not belong to the %v bytes stored, want %v", keys[c], got, size, want)
+			}
+			return nil
+		})
+	})
+}
+
 // DeleteObject_race_with_delete deletes each object through several
 // requests at once. Deleting an absent key succeeds, so every request must
 // succeed, whether it removes the object or finds it removed by another,

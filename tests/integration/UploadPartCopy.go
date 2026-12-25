@@ -661,6 +661,8 @@ func UploadPartCopy_by_range_invalid_ranges(s *S3Conf) error {
 			"bytes=aa-12",
 			"bytes=12-aa",
 			"bytes=bb-",
+			"bytes=0-",
+			"bytes=90-",
 		} {
 			err := uploadPartCopy(rg, int32(i+1))
 			if err != nil {
