@@ -22,7 +22,6 @@ import (
 	"path"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -109,32 +108,23 @@ func (r retiree) remove(fs FS) {
 	}
 }
 
-type recoveryRec struct {
-	id        string
-	bucket    string
-	key       string
-	kind      string
-	artifacts []string
-	createdAt time.Time
-}
-
 // coord has the locks of the gateway, and what it knows about open objects and
 // operations that did not finish.
 type coord struct {
 	ns       namespace
 	uploads  uploadLocks
 	buckets  [64]sync.RWMutex
-	opens    sync.RWMutex            // shared from finding an object to its lease
-	mu       sync.Mutex              // guards all below
-	readers  map[any]*openObject     // by Info.ID
-	recovery map[string]*recoveryRec // operations that did not finish, by id
-	hold     map[string]bool         // buckets with other leftovers, and the names of those
+	opens    sync.RWMutex         // shared from finding an object to its lease
+	mu       sync.Mutex           // guards all below
+	readers  map[any]*openObject  // by Info.ID
+	recovery map[string]*opRecord // operations that did not finish, by id
+	hold     map[string]bool      // buckets with other leftovers, and the names of those
 }
 
 func newCoord() *coord {
 	return &coord{
 		readers:  map[any]*openObject{},
-		recovery: map[string]*recoveryRec{},
+		recovery: map[string]*opRecord{},
 		hold:     map[string]bool{},
 	}
 }
@@ -235,10 +225,7 @@ func (c *coord) holdKey(bucket, key, opID, kind string, artifacts []string) erro
 	if id == "" {
 		id = uuid.NewString()
 	}
-	c.recovery[id] = &recoveryRec{
-		id: id, bucket: bucket, key: canonicalKey(bucket, key),
-		kind: kind, artifacts: artifacts, createdAt: time.Now(),
-	}
+	c.recovery[id] = &opRecord{ID: id, Kind: kind, Bucket: bucket, Key: key, Artifacts: artifacts}
 	return fmt.Errorf("daos: operation %s on %s/%s failed half way and could not be undone", id, bucket, key)
 }
 
@@ -257,7 +244,7 @@ func (c *coord) bucketHeld(bucket string) bool {
 		return true
 	}
 	for _, r := range c.recovery {
-		if r.bucket == bucket {
+		if r.Bucket == bucket {
 			return true
 		}
 	}
@@ -269,7 +256,7 @@ func (c *coord) uploadHeld(uploadID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range c.recovery {
-		if r.id == uploadID || r.kind == "upload-session" && r.id == uploadID {
+		if r.ID == uploadID || r.Kind == "upload-session" && r.ID == uploadID {
 			return true
 		}
 	}
@@ -296,9 +283,12 @@ func (c *coord) findLeftovers(fs FS) {
 		for _, ent := range ents {
 			switch {
 			case strings.HasPrefix(ent.Name, "op-"):
-				if r, ok := parseRecord(fs, path.Join(tmp, ent.Name)); ok {
+				if r, ok := parseRecord(fs, path.Join(tmp, ent.Name)); ok && r.Bucket == b.Name {
+					if r.Kind == recKindUploadSession {
+						continue
+					}
 					c.mu.Lock()
-					c.recovery[r.id] = r
+					c.recovery[r.ID] = r
 					c.mu.Unlock()
 					continue
 				}
@@ -319,44 +309,27 @@ func (c *coord) findLeftovers(fs FS) {
 
 // parseRecord reads the record of an operation. It reports false if that is
 // not a complete record.
-func parseRecord(fs FS, p string) (*recoveryRec, bool) {
-	obj, err := fs.Open(p, openRead)
+func parseRecord(fs FS, p string) (*opRecord, bool) {
+	obj, info, err := lookupStat(fs, p, openRead)
 	if err != nil {
 		return nil, false
 	}
 	defer fs.Release(obj)
-	raw, err := readFullAll(fs, obj)
-	if err != nil || len(raw) == 0 || len(raw) > maxRecordBytes {
+	if info.Size > maxRecordBytes {
 		return nil, false
 	}
-	var r recoveryRec
+	raw := make([]byte, info.Size)
+	if _, err := readFull(fs, obj, raw, 0); err != nil {
+		return nil, false
+	}
+	var r opRecord
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return nil, false
 	}
-	if r.bucket == "" || r.kind == "" || r.id == "" {
+	if r.Bucket == "" || r.Kind == "" || r.ID == "" {
 		return nil, false
 	}
 	return &r, true
-}
-
-// readFullAll reads a whole file.
-func readFullAll(fs FS, obj Object) ([]byte, error) {
-	var out []byte
-	off := int64(0)
-	buf := make([]byte, 4096)
-	for {
-		n, err := fs.Read(obj, buf, off)
-		if n > 0 {
-			out = append(out, buf[:n]...)
-			off += int64(n)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
-			return out, nil
-		}
-	}
 }
 
 var errBucketHeld = errors.New("daos: the bucket has files of an operation that did not finish")

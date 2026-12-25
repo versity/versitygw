@@ -860,3 +860,78 @@ func TestDeleteDuringAnOpenThroughAnotherBucket(t *testing.T) {
 		t.Fatalf("left behind: %q", left)
 	}
 }
+
+// After a restart, the record of an operation that did not finish keeps the
+// bucket.
+func TestRestartReadsARecord(t *testing.T) {
+	d, fs := newTest(t)
+	id := newOpID()
+	if err := d.writeRecord(opRecord{ID: id, Kind: recKindPut, Bucket: "bucket", Key: "dir/obj"}); err != nil {
+		t.Fatal(err)
+	}
+	c := newCoord()
+	c.findLeftovers(fs)
+	if !c.bucketHeld("bucket") {
+		t.Fatal("the bucket can be deleted")
+	}
+	if r := c.recovery[id]; r == nil || r.Bucket != "bucket" || r.Key != "dir/obj" {
+		t.Fatalf("read as %+v", r)
+	}
+}
+
+// A bucket can be renamed on the filesystem. Its records then name another
+// bucket, and hold the one they are in.
+func TestRestartAfterABucketWasRenamed(t *testing.T) {
+	d, fs := newTest(t)
+	if err := d.writeRecord(opRecord{ID: newOpID(), Kind: recKindDelete, Bucket: "bucket", Key: "obj"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Move("bucket", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	c := newCoord()
+	c.findLeftovers(fs)
+	if !c.bucketHeld("renamed") || c.bucketHeld("bucket") {
+		t.Fatalf("held: %v, registered: %d", c.hold, len(c.recovery))
+	}
+}
+
+// An upload that is open at a restart can be completed or aborted, and does not
+// keep the bucket from being deleted afterwards.
+func TestOpenUploadSurvivesARestart(t *testing.T) {
+	for _, finish := range []string{"complete", "abort"} {
+		t.Run(finish, func(t *testing.T) {
+			d, fs := newTest(t)
+			id := startUpload(t, d, "obj").UploadId
+			etag := uploadPart(t, d, "obj", id, 1, "part")
+			d = NewWithFS(fs)
+			if d.coord.bucketHeld("bucket") {
+				t.Fatal("the upload holds the bucket")
+			}
+			var err error
+			if finish == "complete" {
+				_, _, err = d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+					Bucket:          backend.GetPtrFromString("bucket"),
+					Key:             backend.GetPtrFromString("obj"),
+					UploadId:        &id,
+					MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: int32ptr(1), ETag: &etag}}},
+				})
+			} else {
+				err = d.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+					Bucket:   backend.GetPtrFromString("bucket"),
+					Key:      backend.GetPtrFromString("obj"),
+					UploadId: &id,
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if finish == "complete" {
+				deleteKey(t, d, "obj")
+			}
+			if err := d.DeleteBucket(context.Background(), "bucket"); err != nil {
+				t.Fatalf("bucket with nothing left in it: %v", err)
+			}
+		})
+	}
+}
