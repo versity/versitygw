@@ -219,14 +219,18 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 	} else {
 		body = &dfsBodyReader{fs: d.fs, obj: obj, lease: lease, rem: length, off: start}
 	}
-	ch, err := d.loadChecksums(obj)
-	if err != nil {
-		if info.IsDir {
-			release()
-		} else {
-			body.Close()
+	// The stored checksums cover the whole object, so they go only with a
+	// response that carries all of it, and only when the client asks.
+	var ch s3response.Checksum
+	if input.ChecksumMode == types.ChecksumModeEnabled && length == info.Size {
+		if ch, err = d.loadChecksums(obj); err != nil {
+			if info.IsDir {
+				release()
+			} else {
+				body.Close()
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	if info.IsDir {
 		release()
@@ -399,9 +403,11 @@ func (d *Daos) HeadObject(_ context.Context, input *s3.HeadObjectInput) (*s3.Hea
 		Metadata:                meta,
 		WebsiteRedirectLocation: backend.GetPtrFromString(headers.redirect),
 	}
-	if ch, err := d.loadChecksums(obj); err != nil {
-		return nil, err
-	} else {
+	if input.ChecksumMode == types.ChecksumModeEnabled {
+		ch, err := d.loadChecksums(obj)
+		if err != nil {
+			return nil, err
+		}
 		fillHeadChecksum(out, ch)
 	}
 	return out, nil

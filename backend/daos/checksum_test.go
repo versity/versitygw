@@ -80,8 +80,9 @@ func TestPutChecksumRoundTrip(t *testing.T) {
 		t.Fatalf("stored = %+v", stored)
 	}
 	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: backend.GetPtrFromString("bucket"),
-		Key:    backend.GetPtrFromString("obj"),
+		Bucket:       backend.GetPtrFromString("bucket"),
+		Key:          backend.GetPtrFromString("obj"),
+		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,8 +91,9 @@ func TestPutChecksumRoundTrip(t *testing.T) {
 		t.Fatalf("get checksum %q type %q", awsString(got.ChecksumCRC32), got.ChecksumType)
 	}
 	head, err := d.HeadObject(context.Background(), &s3.HeadObjectInput{
-		Bucket: backend.GetPtrFromString("bucket"),
-		Key:    backend.GetPtrFromString("obj"),
+		Bucket:       backend.GetPtrFromString("bucket"),
+		Key:          backend.GetPtrFromString("obj"),
+		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -188,8 +190,9 @@ func TestMultipartChecksumComposite(t *testing.T) {
 		t.Fatalf("complete %q want %q type %v", awsString(done.ChecksumCRC32), want, done.ChecksumType)
 	}
 	got, err := d.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: backend.GetPtrFromString("bucket"),
-		Key:    backend.GetPtrFromString("mp"),
+		Bucket:       backend.GetPtrFromString("bucket"),
+		Key:          backend.GetPtrFromString("mp"),
+		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -387,5 +390,64 @@ func TestRejectedCompleteLeavesUploadActive(t *testing.T) {
 	}
 	if len(listed.Uploads) != 1 || listed.Uploads[0].Key != "mp" || listed.Uploads[0].UploadID != created.UploadId {
 		t.Fatalf("uploads = %+v", listed.Uploads)
+	}
+}
+
+// A stored checksum covers the whole object. Sent with a part of it, it makes
+// a client that verifies it fail the download.
+func TestGetReturnsChecksumsOnlyWhenTheyApply(t *testing.T) {
+	d, _ := newTest(t)
+	want, err := hashBytes(types.ChecksumAlgorithmCrc32, []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PutObject(context.Background(), s3response.PutObjectInput{
+		Bucket:            backend.GetPtrFromString("bucket"),
+		Key:               backend.GetPtrFromString("obj"),
+		Body:              bytes.NewReader([]byte("hello")),
+		ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
+		ChecksumCRC32:     &want,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, rng string
+		mode      types.ChecksumMode
+		sum       string
+	}{
+		{name: "whole object, mode on", mode: types.ChecksumModeEnabled, sum: want},
+		{name: "whole object, mode off"},
+		{name: "part of the object, mode on", rng: "bytes=0-1", mode: types.ChecksumModeEnabled},
+		{name: "part of the object, mode off", rng: "bytes=0-1"},
+		{name: "a range over the whole object, mode on", rng: "bytes=0-4", mode: types.ChecksumModeEnabled, sum: want},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &s3.GetObjectInput{
+				Bucket:       backend.GetPtrFromString("bucket"),
+				Key:          backend.GetPtrFromString("obj"),
+				ChecksumMode: tc.mode,
+			}
+			if tc.rng != "" {
+				in.Range = &tc.rng
+			}
+			got, err := d.GetObject(context.Background(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got.Body.Close()
+			if awsString(got.ChecksumCRC32) != tc.sum || (got.ChecksumType != "") != (tc.sum != "") {
+				t.Fatalf("checksum %q type %q, want %q", awsString(got.ChecksumCRC32), got.ChecksumType, tc.sum)
+			}
+		})
+	}
+	head, err := d.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    backend.GetPtrFromString("obj"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ChecksumCRC32 != nil || head.ChecksumType != "" {
+		t.Fatalf("head with mode off: checksum %q type %q", awsString(head.ChecksumCRC32), head.ChecksumType)
 	}
 }
