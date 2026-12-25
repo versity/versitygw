@@ -284,6 +284,97 @@ func TestUploadPartAfterAbortDoesNotResurrect(t *testing.T) {
 	}
 }
 
+// TestUploadPartAfterCompleteDoesNotResurrect completes the upload with part 1
+// while the body of part 2 is being read.
+func TestUploadPartAfterCompleteDoesNotResurrect(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name    string
+		sidecar bool
+	}{
+		{name: "sidecar", sidecar: true},
+		{name: "xattr", sidecar: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			sidecarDir := ""
+			if tc.sidecar {
+				sidecarDir = t.TempDir()
+			}
+			p := newMultipartPosix(t, rootDir, sidecarDir, nil, PosixOpts{})
+			bucket := "mpubucket"
+			createTestBucket(t, p, bucket)
+
+			key := "mpu/completed"
+			initRes, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			require.NoError(t, err)
+			uploadID := initRes.UploadId
+
+			part1Body := []byte("completed-part-one-body")
+			p1 := int32(1)
+			cl1 := int64(len(part1Body))
+			up1, err := p.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:        &bucket,
+				Key:           &key,
+				UploadId:      &uploadID,
+				PartNumber:    &p1,
+				ContentLength: &cl1,
+				Body:          bytes.NewReader(part1Body),
+			})
+			require.NoError(t, err)
+
+			part2Body := []byte("part-uploaded-while-complete-runs")
+			completeErr := errors.New("the body of part 2 was not read")
+			body := &triggerOnRead{
+				r: bytes.NewReader(part2Body),
+				trigger: func() {
+					_, _, completeErr = p.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+						Bucket:   &bucket,
+						Key:      &key,
+						UploadId: &uploadID,
+						MultipartUpload: &types.CompletedMultipartUpload{
+							Parts: []types.CompletedPart{{
+								PartNumber: &p1,
+								ETag:       up1.ETag,
+							}},
+						},
+					})
+				},
+			}
+
+			p2 := int32(2)
+			cl2 := int64(len(part2Body))
+			_, upErr := p.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:        &bucket,
+				Key:           &key,
+				UploadId:      &uploadID,
+				PartNumber:    &p2,
+				ContentLength: &cl2,
+				Body:          body,
+			})
+			require.NoError(t, completeErr)
+			assert.Equal(t, s3err.GetNoSuchUploadErr(uploadID), upErr)
+
+			got, err := p.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: &bucket,
+				Key:    &key,
+			})
+			require.NoError(t, err)
+			gotBytes, err := io.ReadAll(got.Body)
+			got.Body.Close()
+			require.NoError(t, err)
+			assert.Equal(t, part1Body, gotBytes)
+
+			assertUploadAbsent(t, p, bucket, key, uploadID)
+			assert.Empty(t, allMultipartLeftovers(t, rootDir, sidecarDir, bucket))
+		})
+	}
+}
+
 func TestUploadPartAbortBeforeLink(t *testing.T) {
 	ctx := context.Background()
 

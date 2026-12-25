@@ -22,6 +22,8 @@ prefix="$PREFIX"
 max_buckets="$MAX_BUCKETS"
 # shellcheck disable=SC2153
 continuation_token="$CONTINUATION_TOKEN"
+# shellcheck disable=SC2153
+max_time="$MAX_TIME"
 
 current_date_time=$(date -u +"%Y%m%dT%H%M%SZ")
 
@@ -47,6 +49,9 @@ fi
 create_canonical_hash_sts_and_signature
 
 curl_command+=(curl -ksS -w "\"%{http_code}\"")
+if [ "$max_time" != "" ]; then
+  curl_command+=(--max-time "$max_time")
+fi
 url="'$AWS_ENDPOINT_URL"
 if [ "$queries" != "" ]; then
   url+="?$queries"

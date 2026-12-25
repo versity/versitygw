@@ -33,6 +33,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 	"github.com/versity/versitygw/internal/sigv4auth"
 )
 
@@ -45,7 +46,7 @@ func TestVerifyIAMAuthAcceptsSignedGet(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 	req := signedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret)
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -61,7 +62,7 @@ func TestVerifyIAMAuthAcceptsSignedPost(t *testing.T) {
 	req := signedIAMRequest(t, http.MethodPost, "http://example.com/", body, testRoot.Secret)
 	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -80,7 +81,7 @@ func TestVerifyIAMAuthAcceptsUnsignedNonHostHeaders(t *testing.T) {
 	req.Header.Set("X-Amz-Tagging", "key=value")
 	req.Header.Set("X-Custom-Header", "value")
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -100,7 +101,7 @@ func TestVerifyIAMAuthRejectsUnsignedHost(t *testing.T) {
 	}
 	req.Header.Set("Authorization", withoutHost)
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -113,7 +114,7 @@ func TestVerifyIAMAuthAcceptsQuerySignedGet(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 	req := querySignedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret, iammiddleware.SigningRegion, time.Now().UTC())
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -164,7 +165,7 @@ func TestVerifyIAMAuthRejectsMissingQueryParameters(t *testing.T) {
 			query.Del(testCase.parameter)
 			req.URL.RawQuery = query.Encode()
 
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -184,7 +185,7 @@ func TestVerifyIAMAuthRejectsUnsupportedQueryAlgorithm(t *testing.T) {
 			query.Set(sigv4auth.QueryAlgorithm, algorithm)
 			req.URL.RawQuery = query.Encode()
 
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -203,7 +204,7 @@ func TestVerifyIAMAuthRejectsInvalidQueryDate(t *testing.T) {
 	query.Set(sigv4auth.QueryDate, invalidDate)
 	req.URL.RawQuery = query.Encode()
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -221,7 +222,7 @@ func TestVerifyIAMAuthRejectsQueryCredentialDateMismatch(t *testing.T) {
 	query.Set(sigv4auth.QueryCredential, strings.Join(credential, "/"))
 	req.URL.RawQuery = query.Encode()
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -266,7 +267,7 @@ func TestVerifyIAMAuthQueryCredentialParsingMatchesHeaderAuth(t *testing.T) {
 			query.Set(sigv4auth.QueryCredential, testCase.credential)
 			req.URL.RawQuery = query.Encode()
 
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -281,7 +282,7 @@ func TestVerifyIAMAuthRejectsQuerySignatureMismatch(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 	req := querySignedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret+"-wrong", iammiddleware.SigningRegion, time.Now().UTC())
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -296,7 +297,7 @@ func TestVerifyIAMAuthRejectsUnsignedQueryParameter(t *testing.T) {
 	query.Set("ExtraParam", "value")
 	req.URL.RawQuery = query.Encode()
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -317,7 +318,7 @@ func TestVerifyIAMAuthRejectsRootQueryAuthWithSecurityToken(t *testing.T) {
 	query.Set(sigv4auth.QuerySecurityToken, "bogus-token")
 	req.URL.RawQuery = query.Encode()
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -328,7 +329,7 @@ func TestVerifyIAMAuthRejectsQueryWrongCredentialRegion(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 	req := querySignedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret, "us-west-2", time.Now().UTC())
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -349,7 +350,7 @@ func TestVerifyIAMAuthRejectsExpiredQueryRequest(t *testing.T) {
 	req := querySignedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08",
 		nil, testRoot.Secret, iammiddleware.SigningRegion, signedTwoHoursAgo)
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -385,7 +386,7 @@ func TestVerifyIAMAuthQueryIgnoresXAmzExpires(t *testing.T) {
 			}
 			req := querySignedIAMRequest(t, http.MethodGet, target, nil, testRoot.Secret, iammiddleware.SigningRegion, time.Now().UTC())
 
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -432,7 +433,7 @@ func TestVerifyIAMAuthRejectsSessionTokenHeaderNotSigned(t *testing.T) {
 	req.Header.Set("X-Amz-Date", result.AmzDate)
 	req.Header.Set("Authorization", result.AuthorizationHeader)
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -443,7 +444,7 @@ func TestVerifyIAMAuthRejectsSessionTokenHeaderNotSigned(t *testing.T) {
 func TestVerifyIAMAuthRejectsMissingAuthorization(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 
-	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/?Action=ListUsers&Version=2010-05-08", nil))
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/?Action=ListUsers&Version=2010-05-08", nil), iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -476,7 +477,7 @@ func TestVerifyIAMAuthRejectsUnrecognizedAuthorizationHeaders(t *testing.T) {
 			req := signedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret)
 			req.Header.Set("Authorization", testCase.authorization)
 
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -493,7 +494,7 @@ func TestVerifyIAMAuthRejectsMalformedAuthorizationComponent(t *testing.T) {
 	const component = "SignedHeaders-Content-Length"
 	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKID/20260701/us-east-1/iam/aws4_request,"+component+",Signature=signature")
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -508,7 +509,7 @@ func TestVerifyIAMAuthRejectsMissingDate(t *testing.T) {
 	authorization := req.Header.Get("Authorization")
 	req.Header.Del("X-Amz-Date")
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -523,7 +524,7 @@ func TestVerifyIAMAuthRejectsInvalidDate(t *testing.T) {
 	const invalidDate = "03032006"
 	req.Header.Set("X-Amz-Date", invalidDate)
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -536,7 +537,7 @@ func TestVerifyIAMAuthRejectsSignatureMismatch(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 	req := signedIAMRequest(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret+"-wrong")
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -548,7 +549,7 @@ func TestVerifyIAMAuthRejectsWrongCredentialRegion(t *testing.T) {
 	app := newIAMAuthTestApp(t)
 	req := signedIAMRequestWithRegion(t, http.MethodGet, "http://example.com/?Action=ListUsers&Version=2010-05-08", nil, testRoot.Secret, "us-west-2")
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -563,7 +564,7 @@ func TestVerifyIAMAuthRejectsCredentialDateMismatch(t *testing.T) {
 	regExp := regexp.MustCompile("Credential=[^,]+,")
 	req.Header.Set("Authorization", regExp.ReplaceAllString(authorization, "Credential=access/20000101/us-east-1/iam/aws4_request,"))
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -580,7 +581,7 @@ func TestVerifyIAMAuthRejectsMalformedCredential(t *testing.T) {
 	regExp := regexp.MustCompile("Credential=[^,]+,")
 	req.Header.Set("Authorization", regExp.ReplaceAllString(authHdr, "Credential="+credential+","))
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -595,7 +596,7 @@ func TestVerifyIAMAuthRejectsInvalidCredentialTerminal(t *testing.T) {
 	regExp := regexp.MustCompile("Credential=[^,]+,")
 	req.Header.Set("Authorization", regExp.ReplaceAllString(authHdr, "Credential=access/32234/us-east-1/iam/aws_request,"))
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}

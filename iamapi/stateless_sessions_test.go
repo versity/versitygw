@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/storage"
 	iamtypes "github.com/versity/versitygw/iamapi/types"
@@ -258,7 +259,7 @@ func TestStatelessAssumeRole(t *testing.T) {
 	t.Run("authenticates to STS with a presigned request", func(t *testing.T) {
 		req := querySignedSTSRequest(t, session.access, session.secret, session.token,
 			"http://example.com/?Action=GetCallerIdentity&Version="+stsAPIVersion)
-		resp, err := server.app.Test(req)
+		resp, err := server.app.Test(req, iamtest.AppConfig)
 		if err != nil {
 			t.Fatal(err)
 		}

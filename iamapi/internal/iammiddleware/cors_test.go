@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 )
 
 const testOrigin = "https://webui.example.com"
@@ -127,7 +128,7 @@ func corsRequest(t *testing.T, method string, headers map[string]string) *http.R
 		req.Header.Set(key, val)
 	}
 
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}

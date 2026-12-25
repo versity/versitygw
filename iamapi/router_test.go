@@ -24,6 +24,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 )
 
 func TestIAMApiRouter_InitRegistersGetAndPostActionRoutesForAnyPath(t *testing.T) {
@@ -59,7 +60,7 @@ func TestIAMApiRouter_RouteActionDetectsQueryAction(t *testing.T) {
 	}
 	app.Get("/", ProcessHandlers(router.routeAction))
 
-	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/?Action=GetUser&Version="+iamAPIVersion, nil))
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/?Action=GetUser&Version="+iamAPIVersion, nil), iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -81,7 +82,7 @@ func TestIAMApiRouter_RouteActionDetectsFormAction(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("Action=CreateUser&Version="+iamAPIVersion))
 	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -119,7 +120,7 @@ func TestIAMApiRouter_RouteActionValidatesVersionBeforeAction(t *testing.T) {
 			router := &IAMApiRouter{actions: map[string]ActionHandler{}}
 			app.Get("/", ProcessHandlers(router.routeAction))
 
-			resp, err := app.Test(httptest.NewRequest(http.MethodGet, tt.target, nil))
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, tt.target, nil), iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -133,7 +134,7 @@ func TestIAMApiRouter_ActionRoutesMatchAnyPath(t *testing.T) {
 	router := &IAMApiRouter{app: app, rootCreds: &testRoot}
 	router.Init()
 
-	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/any/nested/path?Action=ListUsers&Version="+iamAPIVersion, nil))
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/any/nested/path?Action=ListUsers&Version="+iamAPIVersion, nil), iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("GET app.Test: %v", err)
 	}
@@ -141,7 +142,7 @@ func TestIAMApiRouter_ActionRoutesMatchAnyPath(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/another/path", bytes.NewBufferString("Action=ListUsers&Version="+iamAPIVersion))
 	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
-	resp, err = app.Test(req)
+	resp, err = app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("POST app.Test: %v", err)
 	}
@@ -153,7 +154,7 @@ func TestIAMApiRouter_RootWithoutActionRedirects(t *testing.T) {
 	router := &IAMApiRouter{app: app}
 	router.Init()
 
-	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil), iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -183,7 +184,7 @@ func TestIAMApiRouter_UnmatchedRouteReturnsUnknownOperation(t *testing.T) {
 	router := &IAMApiRouter{app: app}
 	router.Init()
 
-	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/not-an-action-route", nil))
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/not-an-action-route", nil), iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}

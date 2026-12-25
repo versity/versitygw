@@ -40,6 +40,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/storage"
 	iamtypes "github.com/versity/versitygw/iamapi/types"
@@ -4129,7 +4130,7 @@ func doIAMAction(t *testing.T, server *IAMApiServer, params url.Values) *http.Re
 	}
 
 	req := querySignedIAMRequest(t, http.MethodGet, "http://example.com/?"+params.Encode(), nil, testRoot.Secret, iammiddleware.SigningRegion, time.Now().UTC())
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -4148,7 +4149,7 @@ func doIAMActionPost(t *testing.T, server *IAMApiServer, params url.Values) *htt
 	req := signedIAMRequest(t, http.MethodPost, "http://example.com/", []byte(params.Encode()), testRoot.Secret)
 	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -4227,7 +4228,7 @@ func doSTSAction(t *testing.T, server *IAMApiServer, params url.Values) *http.Re
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/", bytes.NewReader(body))
 	req.Header.Set("Content-Type", fiber.MIMEApplicationForm)
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -4262,7 +4263,7 @@ func signedSTSRequest(t *testing.T, access, secret, sessionToken string, params 
 func doSignedSTSAction(t *testing.T, server *IAMApiServer, access, secret, sessionToken string, params url.Values) *http.Response {
 	t.Helper()
 	req := signedSTSRequest(t, access, secret, sessionToken, params)
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -4621,7 +4622,7 @@ func TestIAMApiControllerAssumeRoleWithWebIdentityRejectsPolicyArnsInQueryString
 		"PolicyArns.member.1.arn": {"arn:aws:iam::000000000000:policy/some-policy"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/?"+params.Encode(), nil)
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -5205,7 +5206,7 @@ func TestIAMApiControllerGetCallerIdentityIncorrectServiceScope(t *testing.T) {
 	authHdr = strings.Replace(authHdr, "/sts/aws4_request", "/iam/aws4_request", 1)
 	req.Header.Set("Authorization", authHdr)
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -5259,7 +5260,7 @@ func TestIAMApiControllerGetCallerIdentityQueryAuthWithSessionToken(t *testing.T
 	req := querySignedSTSRequest(t, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
 		"http://example.com/?Action=GetCallerIdentity&Version="+stsAPIVersion)
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -5300,7 +5301,7 @@ func TestIAMApiControllerGetCallerIdentityQueryAuthWithMismatchedSessionToken(t 
 	req := querySignedSTSRequest(t, session.AccessKeyId, session.SecretAccessKey, "wrong-token",
 		"http://example.com/?Action=GetCallerIdentity&Version="+stsAPIVersion)
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
@@ -5322,7 +5323,7 @@ func TestIAMApiControllerGetCallerIdentityQueryAuthLongTermCredentialWithTokenRe
 	q.Set(sigv4auth.QuerySecurityToken, "bogus-token")
 	req.URL.RawQuery = q.Encode()
 
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}

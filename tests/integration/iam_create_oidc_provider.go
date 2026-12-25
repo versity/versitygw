@@ -436,9 +436,9 @@ func IAMCreateOpenIDConnectProvider_trailing_slash_distinct_identity(s *S3Conf) 
 
 // newIAMOIDCProviderURL returns a fresh https:// URL for a throwaway OIDC
 // provider. Provider identity is the URL itself (there is no separate
-// name), so genRandString's collision-free counter is what keeps
-// concurrent/repeated test runs from colliding with each other or with any
-// provider left over from a prior run.
+// name), so genRandString's randomness is what keeps concurrent/repeated
+// test runs from colliding with each other or with any provider left over
+// from a prior run.
 func newIAMOIDCProviderURL() string {
 	return "https://oidc-test-" + genRandString(16) + ".example.com"
 }

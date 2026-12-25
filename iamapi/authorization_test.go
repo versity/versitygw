@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 	"github.com/versity/versitygw/iamapi/storage"
 	iamtypes "github.com/versity/versitygw/iamapi/types"
 )
@@ -60,7 +61,7 @@ func signedIAMActionAs(t *testing.T, access, secret, sessionToken string, params
 func doSignedIAMActionAs(t *testing.T, server *IAMApiServer, access, secret, sessionToken string, params url.Values) *http.Response {
 	t.Helper()
 	req := signedIAMActionAs(t, access, secret, sessionToken, params)
-	resp, err := server.app.Test(req)
+	resp, err := server.app.Test(req, iamtest.AppConfig)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}

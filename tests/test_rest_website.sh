@@ -42,11 +42,8 @@ setup_versitygw_for_website() {
 
   run setup_versitygw "${optional_params[@]}"
   assert_success
-  read -r process_id process_id_two <<< "$output"
-  export VERSITYGW_PID_1="$process_id"
-  if [ -n "$process_id_two" ]; then
-    export VERSITYGW_PID_2="$process_id_two"
-  fi
+  read -r VERSITYGW_PID_1 VERSITYGW_START_TIME_1 VERSITYGW_PID_2 VERSITYGW_START_TIME_2 <<< "$output"
+  export VERSITYGW_PID_1 VERSITYGW_START_TIME_1 VERSITYGW_PID_2 VERSITYGW_START_TIME_2
   return 0
 }
 

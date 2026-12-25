@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/iamapi/internal/iamtest"
 	"github.com/versity/versitygw/internal/httpctx"
 )
 
@@ -58,7 +59,7 @@ func TestMatchQueryOrFormArgs(t *testing.T) {
 			if tt.contentType != "" {
 				req.Header.Set("Content-Type", tt.contentType)
 			}
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
@@ -105,7 +106,7 @@ func TestHasRequestParamPrefix(t *testing.T) {
 			if tt.contentType != "" {
 				req.Header.Set("Content-Type", tt.contentType)
 			}
-			resp, err := app.Test(req)
+			resp, err := app.Test(req, iamtest.AppConfig)
 			if err != nil {
 				t.Fatalf("app.Test: %v", err)
 			}
