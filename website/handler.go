@@ -334,6 +334,10 @@ type websiteObject struct {
 	WebsiteRedirectLocation *string
 }
 
+// errKMSObject is what S3 answers a website request for an object that is
+// encrypted with a KMS key, which only a signed request may use.
+var errKMSObject = s3err.GetAPIError(s3err.ErrSSECKeyRequired)
+
 func resolveIndexKey(key string, config *s3response.WebsiteConfiguration) string {
 	if config.IndexDocument != nil && config.IndexDocument.Suffix != "" {
 		if key == "" || strings.HasSuffix(key, "/") {
@@ -345,7 +349,7 @@ func resolveIndexKey(key string, config *s3response.WebsiteConfiguration) string
 }
 
 func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) websiteResult {
-	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key); err != nil {
+	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key, nil); err != nil {
 		return websiteResult{
 			Key:        key,
 			StatusCode: statusCodeFromError(err),
@@ -357,6 +361,12 @@ func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) website
 		Bucket: &bucket,
 		Key:    &key,
 	})
+	if err == nil && auth.ReadUsesKMS(ctx.RequestCtx(), c.be, bucket, result.ServerSideEncryption) {
+		if result.Body != nil {
+			result.Body.Close()
+		}
+		err = errKMSObject
+	}
 	if err != nil {
 		return websiteResult{
 			Key:        key,
@@ -378,7 +388,7 @@ func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) website
 }
 
 func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string) websiteResult {
-	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key); err != nil {
+	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key, nil); err != nil {
 		return websiteResult{
 			Key:        key,
 			StatusCode: statusCodeFromError(err),
@@ -390,6 +400,9 @@ func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string) websit
 		Bucket: &bucket,
 		Key:    &key,
 	})
+	if err == nil && auth.ReadUsesKMS(ctx.RequestCtx(), c.be, bucket, result.ServerSideEncryption) {
+		err = errKMSObject
+	}
 	if err != nil {
 		return websiteResult{
 			Key:        key,

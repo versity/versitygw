@@ -79,6 +79,12 @@ type ScoutfsOpts struct {
 	// (e.g. "CRC64NVME-<base64>"). For multipart uploads, part ETags become
 	// CRC64NVME-based values and the completed object ETag is checksum-derived.
 	DataIntegrityEtag bool
+	// SSEKeyFile enables server side encryption with the keys in this file,
+	// see posix.PosixOpts.SSEKeyFile.
+	SSEKeyFile string
+	// SSEKMSKeyFile has the named keys of SSE-KMS, see
+	// posix.PosixOpts.SSEKMSKeyFile.
+	SSEKMSKeyFile string
 	// EnableODirect enables best-effort O_DIRECT for object data reads/writes.
 	// Disabled by default.
 	EnableODirect bool

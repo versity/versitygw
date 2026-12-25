@@ -172,6 +172,11 @@ func (b *BackendShutdownAfterRC) Shutdown() {
 	})
 }
 
+// ReloadEncryptionKeys implements backend.EncryptionKeyReloader.
+func (b *BackendShutdownAfterRC) ReloadEncryptionKeys() (string, error) {
+	return backend.ReloadEncryptionKeys(b.Backend)
+}
+
 // ShutdownOnceBackend makes a backend Shutdown idempotent. The
 // gateway startup path defers a rollback close while the gateway
 // lifecycle also shuts its backend down; a bare backend has no
@@ -184,6 +189,11 @@ type ShutdownOnceBackend struct {
 // Shutdown closes the wrapped backend at most once.
 func (b *ShutdownOnceBackend) Shutdown() {
 	b.once.Do(func() { b.Backend.Shutdown() })
+}
+
+// ReloadEncryptionKeys implements backend.EncryptionKeyReloader.
+func (b *ShutdownOnceBackend) ReloadEncryptionKeys() (string, error) {
+	return backend.ReloadEncryptionKeys(b.Backend)
 }
 
 // WrapShutdownOnce returns be with an idempotent Shutdown.

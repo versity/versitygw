@@ -17,8 +17,6 @@ package integration
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"encoding/base64"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -26,78 +24,91 @@ import (
 	"github.com/versity/versitygw/s3err"
 )
 
-const sseCustomerAlgorithm = "AES256"
-
-var sseCustomerKey, sseCustomerKeyMD5 = func() (string, string) {
-	key := bytes.Repeat([]byte{0x42}, 32)
-	sum := md5.Sum(key)
-	return base64.StdEncoding.EncodeToString(key), base64.StdEncoding.EncodeToString(sum[:])
-}()
-
-type sseCInvalidCase struct {
-	algorithm, key, keyMD5 *string
-	err                    s3err.S3Error
-}
-
-func sseCInvalidCases() []sseCInvalidCase {
-	shortKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 16))
-	wrongMD5 := base64.StdEncoding.EncodeToString(make([]byte, 16))
-	return []sseCInvalidCase{
-		{algorithm: getPtr(sseCustomerAlgorithm),
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECMissingKey, "")},
-		{key: &sseCustomerKey,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECMissingAlgorithm, "")},
-		{keyMD5: &sseCustomerKeyMD5,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECMissingAlgorithm, "")},
-		{key: &sseCustomerKey, keyMD5: &sseCustomerKeyMD5,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECMissingAlgorithm, "")},
-		{algorithm: getPtr(sseCustomerAlgorithm), key: &sseCustomerKey,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECMissingKeyMD5, "")},
-		{algorithm: getPtr("AES128"), key: &sseCustomerKey, keyMD5: &sseCustomerKeyMD5,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECInvalidAlgorithm, "AES128")},
-		{algorithm: getPtr(sseCustomerAlgorithm), key: &shortKey, keyMD5: &sseCustomerKeyMD5,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECInvalidKey, "")},
-		{algorithm: getPtr(sseCustomerAlgorithm), key: &sseCustomerKey, keyMD5: &wrongMD5,
-			err: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECKeyMD5Mismatch, "")},
-	}
-}
-
 func PutObject_unsupported_sse_not_implemented(s *S3Conf) error {
 	testName := "PutObject_unsupported_sse_not_implemented"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
-		for _, method := range []types.ServerSideEncryption{
-			types.ServerSideEncryptionAes256,
-			types.ServerSideEncryptionAwsKms,
-			types.ServerSideEncryptionAwsKmsDsse,
-		} {
+		return checkSSENotImplemented(func(e objectSSE) error {
+			_, err := putObjectSSE(s3client, bucket, "my-obj", 4, e)
+			return err
+		})
+	})
+}
+
+func CopyObject_unsupported_sse_not_implemented(s *S3Conf) error {
+	testName := "CopyObject_unsupported_sse_not_implemented"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj := "src-obj"
+		if _, err := putObjects(s3client, []string{srcObj}, bucket); err != nil {
+			return err
+		}
+		return checkSSENotImplemented(func(e objectSSE) error {
+			_, err := copyObjectSSE(s3client, bucket, srcObj, "dst-obj", objectSSE{}, e)
+			return err
+		})
+	})
+}
+
+func CreateMultipartUpload_unsupported_sse_not_implemented(s *S3Conf) error {
+	testName := "CreateMultipartUpload_unsupported_sse_not_implemented"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSENotImplemented(func(e objectSSE) error {
+			_, err := createMp(s3client, bucket, "my-obj", withSSE(e))
+			return err
+		})
+	})
+}
+
+func PostObject_unsupported_sse_not_implemented(s *S3Conf) error {
+	testName := "PostObject_unsupported_sse_not_implemented"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSENotImplemented(func(e objectSSE) error {
+			resp, err := postObjectSSE(s, user{}, bucket, []byte("data"), e.headers())
+			if err != nil {
+				return err
+			}
+			return httpResponseErr(resp)
+		})
+	})
+}
+
+// A request on a plain connection is refused for any customer key header,
+// valid or not.
+func PutObject_sse_c_requires_tls(s *S3Conf) error {
+	testName := "PutObject_sse_c_requires_tls"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		cases := append(sseCInvalidCases(), sseCInvalidCase{
+			algorithm: getPtr(sseCustomerAlgorithm), key: &sseCustomerKey, keyMD5: &sseCustomerKeyMD5,
+		})
+		for i, tc := range cases {
 			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
 				Bucket:               &bucket,
-				Key:                  getPtr("kms-obj"),
+				Key:                  getPtr("tls-obj"),
 				Body:                 bytes.NewReader([]byte("data")),
-				ServerSideEncryption: method,
+				SSECustomerAlgorithm: tc.algorithm,
+				SSECustomerKey:       tc.key,
+				SSECustomerKeyMD5:    tc.keyMD5,
 			})
 			cancel()
-			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrNotImplemented)); err != nil {
-				return fmt.Errorf("encryption method %s: %w", method, err)
+			if err := checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECRequiresTLS, "")); err != nil {
+				return fmt.Errorf("test case %d: %w", i+1, err)
 			}
 		}
 		return nil
 	})
 }
 
-func PutObject_sse_c_requires_tls(s *S3Conf) error {
-	testName := "PutObject_sse_c_requires_tls"
+func GetObject_sse_c_requires_tls(s *S3Conf) error {
+	testName := "GetObject_sse_c_requires_tls"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		if _, err := putObjects(s3client, []string{obj}, bucket); err != nil {
+			return err
+		}
+		input := &s3.GetObjectInput{Bucket: &bucket, Key: &obj}
+		sseC.apply(input)
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		_, err := s3client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:               &bucket,
-			Key:                  getPtr("tls-obj"),
-			Body:                 bytes.NewReader([]byte("data")),
-			SSECustomerAlgorithm: getPtr(sseCustomerAlgorithm),
-			SSECustomerKey:       &sseCustomerKey,
-			SSECustomerKeyMD5:    &sseCustomerKeyMD5,
-		})
+		_, err := s3client.GetObject(ctx, input)
 		cancel()
 		return checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECRequiresTLS, ""))
 	})
@@ -143,8 +154,7 @@ func HeadObject_sse_c_invalid_headers(s *S3Conf) error {
 				SSECustomerKeyMD5:    tc.keyMD5,
 			})
 			cancel()
-			// HEAD has no error body, so the SDK reports any 400 as BadRequest
-			if err := checkSdkApiErr(err, "BadRequest"); err != nil {
+			if err := checkHeadApiErr(err, tc.err); err != nil {
 				return fmt.Errorf("test case %d: %w", i+1, err)
 			}
 		}

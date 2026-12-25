@@ -1102,19 +1102,22 @@ func Versioning_CopyObject_to_itself(s *S3Conf) error {
 
 			srcVersionId := getString(r.res.VersionId)
 
-			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-			_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:     &bucket,
-				Key:        &obj,
-				CopySource: getPtr(fmt.Sprintf("%v/%v", bucket, obj)),
-			})
-			cancel()
-			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidCopyDest)); err != nil {
-				return err
+			// an encrypting gateway encrypts the copy anew
+			if !s.sseEnabled {
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
+					Bucket:     &bucket,
+					Key:        &obj,
+					CopySource: getPtr(fmt.Sprintf("%v/%v", bucket, obj)),
+				})
+				cancel()
+				if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrInvalidCopyDest)); err != nil {
+					return err
+				}
 			}
 
 			dstMeta := map[string]string{"new-key": "new-value"}
-			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 			out, err := s3client.CopyObject(ctx, &s3.CopyObjectInput{
 				Bucket:            &bucket,
 				Key:               &obj,
@@ -8743,5 +8746,89 @@ func Versioning_ObjectTagging_trailing_slash_counterpart(s *S3Conf) error {
 		}
 
 		return nil
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
+// Each version of an object is read with its own encryption: the null version,
+// a version under a newer one and a version under a delete marker.
+func Versioning_GetObject_sse_versions(s *S3Conf) error {
+	testName := "Versioning_GetObject_sse_versions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		type version struct {
+			id   string
+			sse  objectSSE
+			data []byte
+		}
+		var versions []version
+		put := func(e objectSSE) error {
+			out, err := putObjectSSE(s3client, bucket, obj, 100_000, e)
+			if err != nil {
+				return err
+			}
+			id := getString(out.res.VersionId)
+			if id == "" {
+				id = nullVersionId
+			}
+			versions = append(versions, version{id, e, out.data})
+			return nil
+		}
+
+		if err := put(sseKMS); err != nil {
+			return err
+		}
+		if err := putBucketVersioningStatus(s3client, bucket, types.BucketVersioningStatusEnabled); err != nil {
+			return err
+		}
+		if err := forEachSSE(s, put); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &obj})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		for _, v := range versions {
+			if err := checkObjectSSE(s3client, bucket, obj, v.id, v.data, v.sse); err != nil {
+				return fmt.Errorf("version %v, %v: %w", v.id, v.sse, err)
+			}
+		}
+		return nil
+	})
+}
+
+// A copy reads a version with the encryption of that version, and writes a
+// new one with its own.
+func Versioning_CopyObject_sse_from_version(s *S3Conf) error {
+	testName := "Versioning_CopyObject_sse_from_version"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		return forEachSSE(s, func(src objectSSE) error {
+			put, err := putObjectSSE(s3client, bucket, obj, 100_000, src)
+			if err != nil {
+				return err
+			}
+			if _, err := putObjectSSE(s3client, bucket, obj, 100, objectSSE{}); err != nil {
+				return err
+			}
+
+			source := fmt.Sprintf("%v?versionId=%v", obj, getString(put.res.VersionId))
+			return forEachSSE(s, func(dst objectSSE) error {
+				out, err := copyObjectSSE(s3client, bucket, source, obj, src, dst)
+				if err != nil {
+					return err
+				}
+				if err := dst.check(out); err != nil {
+					return err
+				}
+				if getString(out.CopySourceVersionId) != getString(put.res.VersionId) {
+					return fmt.Errorf("expected the source version to be %v, instead got %v",
+						getString(put.res.VersionId), getString(out.CopySourceVersionId))
+				}
+				return checkObjectSSE(s3client, bucket, obj, getString(out.VersionId), put.data, dst)
+			})
+		})
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }

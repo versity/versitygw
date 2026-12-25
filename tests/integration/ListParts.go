@@ -505,3 +505,124 @@ func ListParts_success(s *S3Conf) error {
 		return nil
 	})
 }
+
+// The listed sizes are those of the uploaded parts, not of what is stored.
+func ListParts_sse(s *S3Conf) error {
+	testName := "ListParts_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			obj := "my-obj"
+			uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, sseObjectSizes, withSSE(e))
+			if err != nil {
+				return err
+			}
+
+			input := &s3.ListPartsInput{
+				Bucket:   &bucket,
+				Key:      &obj,
+				UploadId: &uploadId,
+			}
+			e.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.ListParts(ctx, input)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if !compareParts(parts, out.Parts) {
+				return fmt.Errorf("expected the parts to be %+v, instead got %+v", parts, out.Parts)
+			}
+			return nil
+		})
+	})
+}
+
+func ListParts_sse_c_checksum_key(s *S3Conf) error {
+	testName := "ListParts_sse_c_checksum_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		for _, test := range []struct {
+			upload   objectSSE
+			checksum types.ChecksumAlgorithm
+			sse      objectSSE
+			err      s3err.ErrorCode
+		}{
+			// the key is only needed for the checksums of the parts
+			{sseC, "", objectSSE{}, s3err.ErrNone},
+			{sseC, "", sseCOtherKey, s3err.ErrNone},
+			{sseC, types.ChecksumAlgorithmCrc32, objectSSE{}, s3err.ErrSSECListPartsKeyRequired},
+			{sseC, types.ChecksumAlgorithmCrc32, sseCOtherKey, s3err.ErrSSECKeyMismatch},
+			{sseC, types.ChecksumAlgorithmCrc32, sseC, s3err.ErrNone},
+			// an upload without a customer key takes none for them
+			{sseS3, "", sseC, s3err.ErrNone},
+			{sseS3, types.ChecksumAlgorithmCrc32, sseC, s3err.ErrSSECListPartsKeyRequired},
+		} {
+			uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100},
+				withSSE(test.upload), withChecksum(test.checksum))
+			if err != nil {
+				return err
+			}
+
+			input := &s3.ListPartsInput{Bucket: &bucket, Key: &obj, UploadId: &uploadId}
+			test.sse.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.ListParts(ctx, input)
+			cancel()
+			if test.err != s3err.ErrNone {
+				if err := checkApiErr(err, s3err.GetAPIError(test.err)); err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !compareParts(parts, out.Parts) {
+				return fmt.Errorf("expected the parts to be %+v, instead got %+v", parts, out.Parts)
+			}
+		}
+		return nil
+	})
+}
+
+func ListParts_sse_unsupported_headers(s *S3Conf) error {
+	testName := "ListParts_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		mp, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.ListParts(ctx, &s3.ListPartsInput{Bucket: &bucket, Key: &obj, UploadId: mp.UploadId}, opts...)
+			return err
+		})
+	})
+}
+
+func ListParts_sse_c_invalid_headers(s *S3Conf) error {
+	testName := "ListParts_sse_c_invalid_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		mp, err := createMp(s3client, bucket, obj)
+		if err != nil {
+			return err
+		}
+		for i, tc := range sseCInvalidCases() {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:               &bucket,
+				Key:                  &obj,
+				UploadId:             mp.UploadId,
+				SSECustomerAlgorithm: tc.algorithm,
+				SSECustomerKey:       tc.key,
+				SSECustomerKeyMD5:    tc.keyMD5,
+			})
+			cancel()
+			if err := checkApiErr(err, tc.err); err != nil {
+				return fmt.Errorf("test case %d: %w", i+1, err)
+			}
+		}
+		return nil
+	})
+}

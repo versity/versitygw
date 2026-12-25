@@ -261,6 +261,15 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
+	ssec, err := c.parseSSECHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
 	err = c.verifyAccess(ctx,
 		auth.AccessOptions{
 			Acl:             parsedAcl,
@@ -271,16 +280,8 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 			Object:          key,
 			Actions:         []auth.Action{auth.PutObjectAction},
 			IsPublicRequest: IsBucketPublic,
+			Encryption:      auth.NewMultipartEncryption(uploadId, ssec.Algorithm),
 		})
-	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
-	}
-
-	ssec, err := c.parseSSECHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -381,6 +382,9 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 			"x-amz-checksum-xxhash64":                         res.ChecksumXXHASH64,
 			"x-amz-checksum-xxhash3":                          res.ChecksumXXHASH3,
 			"x-amz-checksum-xxhash128":                        res.ChecksumXXHASH128,
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		}
@@ -429,17 +433,7 @@ func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	err = c.verifyObjectCopyAccess(ctx, copySource,
-		auth.AccessOptions{
-			Acl:             parsedAcl,
-			AclPermission:   auth.PermissionWrite,
-			IsRoot:          isRoot,
-			Acc:             acct,
-			Bucket:          bucket,
-			Object:          key,
-			Actions:         []auth.Action{auth.PutObjectAction},
-			IsPublicRequest: IsBucketPublic,
-		})
+	srcSSEC, err := c.parseCopySourceSSECHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -456,7 +450,19 @@ func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 			},
 		}, err
 	}
-	srcSSEC, err := c.parseCopySourceSSECHeaders(ctx)
+
+	err = c.verifyObjectCopyAccess(ctx, copySource,
+		auth.AccessOptions{
+			Acl:             parsedAcl,
+			AclPermission:   auth.PermissionWrite,
+			IsRoot:          isRoot,
+			Acc:             acct,
+			Bucket:          bucket,
+			Object:          key,
+			Actions:         []auth.Action{auth.PutObjectAction},
+			IsPublicRequest: IsBucketPublic,
+			Encryption:      auth.NewMultipartEncryption(uploadId, ssec.Algorithm),
+		})
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -500,6 +506,9 @@ func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 	if err == nil {
 		headers = map[string]*string{
 			"x-amz-copy-source-version-id":                    &resp.CopySourceVersionId,
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(resp.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     resp.SSEKMSKeyId,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(resp.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": resp.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   resp.SSECustomerKeyMD5,
 		}
@@ -607,6 +616,24 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 
 	actions := auth.ObjectUploadActions(tagging, legalHoldHdr, lockModeHdr, objLockDate)
 
+	srcSSEC, err := c.parseCopySourceSSECHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	sse, ssec, err := c.parseEncryptionHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
 	err = c.verifyObjectCopyAccess(ctx, copySource,
 		auth.AccessOptions{
 			Acl:           parsedAcl,
@@ -616,24 +643,8 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 			Bucket:        bucket,
 			Object:        key,
 			Actions:       actions,
+			Encryption:    auth.NewUploadEncryption(sse.Algorithm, sse.KMSKeyID, ssec.Algorithm),
 		})
-	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
-	}
-
-	ssec, err := c.parseSSECHeaders(ctx)
-	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
-	}
-	srcSSEC, err := c.parseCopySourceSSECHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -723,6 +734,10 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 
 	res, err := c.be.CopyObject(ctx.RequestCtx(),
 		s3response.CopyObjectInput{
+			ServerSideEncryption:           sse.Algorithm,
+			SSEKMSKeyId:                    sse.KMSKeyID,
+			SSEKMSEncryptionContext:        sse.KMSContext,
+			BucketKeyEnabled:               sse.BucketKeyEnabled,
 			SSECustomerAlgorithm:           ssec.Algorithm,
 			SSECustomerKey:                 ssec.Key,
 			SSECustomerKeyMD5:              ssec.KeyMD5,
@@ -767,6 +782,10 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 		Headers: map[string]*string{
 			"x-amz-version-id":                                res.VersionId,
 			"x-amz-copy-source-version-id":                    res.CopySourceVersionId,
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-context":            res.SSEKMSEncryptionContext,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		},
@@ -810,7 +829,16 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 
 	actions := auth.ObjectUploadActions(tagging, legalHoldHdr, lockModeHdr, objLockDate)
 
-	err := c.verifyAccess(ctx,
+	sse, ssec, err := c.parseEncryptionHeaders(ctx)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	err = c.verifyAccess(ctx,
 		auth.AccessOptions{
 			Acl:             parsedAcl,
 			AclPermission:   auth.PermissionWrite,
@@ -820,16 +848,8 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 			Object:          key,
 			Actions:         actions,
 			IsPublicRequest: IsBucketPublic,
+			Encryption:      auth.NewUploadEncryption(sse.Algorithm, sse.KMSKeyID, ssec.Algorithm),
 		})
-	if err != nil {
-		return &Response{
-			MetaOpts: &MetaOptions{
-				BucketOwner: parsedAcl.Owner,
-			},
-		}, err
-	}
-
-	ssec, err := c.parseSSECHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -944,6 +964,10 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 
 	res, err := c.be.PutObject(ctx.RequestCtx(),
 		s3response.PutObjectInput{
+			ServerSideEncryption:      sse.Algorithm,
+			SSEKMSKeyId:               sse.KMSKeyID,
+			SSEKMSEncryptionContext:   sse.KMSContext,
+			BucketKeyEnabled:          sse.BucketKeyEnabled,
 			SSECustomerAlgorithm:      ssec.Algorithm,
 			SSECustomerKey:            ssec.Key,
 			SSECustomerKeyMD5:         ssec.KeyMD5,
@@ -995,6 +1019,10 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 			"x-amz-checksum-type":                             utils.ConvertToStringPtr(res.ChecksumType),
 			"x-amz-version-id":                                &res.VersionID,
 			"x-amz-object-size":                               utils.ConvertPtrToStringPtr(res.Size),
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-context":            res.SSEKMSEncryptionContext,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		},

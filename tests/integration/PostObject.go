@@ -17,6 +17,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -2666,4 +2667,86 @@ func PostObject_object_lock_default_retention(s *S3Conf) error {
 		_, err = getRetention("legal-hold-off")
 		return checkApiErr(err, s3err.GetAPIError(s3err.ErrNoSuchObjectLockConfiguration))
 	}, withLock())
+}
+
+func PostObject_sse(s *S3Conf) error {
+	testName := "PostObject_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		data := make([]byte, 100_000)
+		rand.Read(data)
+
+		if err := checkPostObjectSSE(s, s3client, bucket, data, objectSSE{}, sseS3); err != nil {
+			return fmt.Errorf("bucket default: %w", err)
+		}
+		return forEachSSE(s, func(e objectSSE) error {
+			return checkPostObjectSSE(s, s3client, bucket, data, e, e)
+		})
+	})
+}
+
+func PostObject_sse_kms_bucket_default(s *S3Conf) error {
+	testName := "PostObject_sse_kms_bucket_default"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEKMSBucketDefaults(s, s3client, bucket, func(request, expected objectSSE) error {
+			return checkPostObjectSSE(s, s3client, bucket, []byte("data"), request, expected)
+		})
+	})
+}
+
+func PostObject_sse_kms_context(s *S3Conf) error {
+	testName := "PostObject_sse_kms_context"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEKMSContexts(bucket, "my-obj", func(request, expected objectSSE) error {
+			return checkPostObjectSSE(s, s3client, bucket, []byte("data"), request, expected)
+		})
+	})
+}
+
+// The encryption fields of the form are for a bucket policy what the headers
+// of an upload are.
+func PostObject_sse_policy_conditions(s *S3Conf) error {
+	testName := "PostObject_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEPolicyConditions(s, s3client, bucket, false, func(u ssePolicyUpload) error {
+			resp, err := postObjectSSE(s, u.user, bucket, []byte("data"), u.sse.headers())
+			if err != nil {
+				return err
+			}
+			return httpResponseErr(resp)
+		})
+	})
+}
+
+func PostObject_sse_invalid_fields(s *S3Conf) error {
+	testName := "PostObject_sse_invalid_fields"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		cases, err := sseInvalidCases(s, s3client, bucket)
+		if err != nil {
+			return err
+		}
+		for _, test := range cases {
+			resp, err := postObjectSSE(s, user{}, bucket, []byte("data"), test.headers)
+			if err != nil {
+				return err
+			}
+			if err := checkHTTPResponseApiErr(resp, test.err); err != nil {
+				return fmt.Errorf("%v: %w", test.headers, err)
+			}
+		}
+		return nil
+	})
+}
+
+func PostObject_sse_c_blocked(s *S3Conf) error {
+	testName := "PostObject_sse_c_blocked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		if err := blockSSEC(s3client, bucket); err != nil {
+			return err
+		}
+		resp, err := postObjectSSE(s, user{}, bucket, []byte("data"), sseC.headers())
+		if err != nil {
+			return err
+		}
+		return checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrSSECBlocked))
+	})
 }

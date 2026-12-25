@@ -150,6 +150,70 @@ func TestValidateBucketPolicyCondition(t *testing.T) {
 			actions: actionSet(AllActions),
 		},
 		{
+			name:    "s3:x-amz-server-side-encryption accepted for PutObject",
+			raw:     `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`,
+			actions: actionSet(PutObjectAction),
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption-aws-kms-key-id accepted for PutObject",
+			raw:     `{"StringNotEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"my-key"}}`,
+			actions: actionSet(PutObjectAction),
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption-customer-algorithm accepted for PutObject",
+			raw:     `{"Null":{"s3:x-amz-server-side-encryption-customer-algorithm":"true"}}`,
+			actions: actionSet(PutObjectAction),
+		},
+		{
+			name:    "encryption key recognized case-insensitively",
+			raw:     `{"StringEquals":{"S3:X-Amz-Server-Side-Encryption":"AES256"}}`,
+			actions: actionSet(PutObjectAction),
+		},
+		{
+			// Reads decrypt with the object's own encryption, which no
+			// request condition describes.
+			name:    "s3:x-amz-server-side-encryption rejected for GetObject",
+			raw:     `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`,
+			actions: actionSet(GetObjectAction),
+			wantErr: policyErrConditionActionMismatch,
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption rejected for PutObject with another action",
+			raw:     `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`,
+			actions: actionSet(PutObjectAction, PutObjectTaggingAction),
+			wantErr: policyErrConditionActionMismatch,
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption-aws-kms-key-id rejected for PutEncryptionConfiguration",
+			raw:     `{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"my-key"}}`,
+			actions: actionSet(PutEncryptionConfigurationAction),
+			wantErr: policyErrConditionActionMismatch,
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption-customer-algorithm rejected for AbortMultipartUpload",
+			raw:     `{"Null":{"s3:x-amz-server-side-encryption-customer-algorithm":"true"}}`,
+			actions: actionSet(AbortMultipartUploadAction),
+			wantErr: policyErrConditionActionMismatch,
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption accepted for a wildcard action",
+			raw:     `{"StringEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}}`,
+			actions: actionSet(AllActions),
+		},
+		{
+			// S3 has no condition key for the other encryption headers.
+			name:    "s3:x-amz-server-side-encryption-context isn't a condition key",
+			raw:     `{"StringEquals":{"s3:x-amz-server-side-encryption-context":"abc"}}`,
+			actions: actionSet(PutObjectAction),
+			wantErr: policyErrInvalidConditionKey,
+		},
+		{
+			name:    "s3:x-amz-server-side-encryption-bucket-key-enabled isn't a condition key",
+			raw:     `{"Bool":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}`,
+			actions: actionSet(PutObjectAction),
+			wantErr: policyErrInvalidConditionKey,
+		},
+		{
 			name:    "s3:if-match accepted for PutObject",
 			raw:     `{"StringEquals":{"s3:if-match":"abc123"}}`,
 			actions: actionSet(PutObjectAction),

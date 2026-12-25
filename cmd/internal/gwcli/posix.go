@@ -50,6 +50,8 @@ var (
 	defaultEtag          string
 	detectStaleEtag      bool
 	dataIntegrityEtag    bool
+	sseKeyFile           string
+	sseKMSKeyFile        string
 )
 
 // PosixCommand returns the "posix" subcommand, common to all versitygw
@@ -203,6 +205,18 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 				EnvVars:     []string{"VGW_DATA_INTEGRITY_ETAG"},
 				Destination: &dataIntegrityEtag,
 			},
+			&cli.StringFlag{
+				Name:        "sse-keys",
+				Usage:       "enable S3 server side encryption of object data with the keys in this file: one key per line, 32 random bytes in base64 ('openssl rand -base64 32'), '#' starts a comment line. The first key encrypts and every key decrypts, so a key is replaced by putting the new one first and reloading with SIGHUP or restarting, but the old one has to stay in the file for as long as there are objects encrypted with it. Keep the file outside of the gateway directories, and keep a copy: the encrypted objects cannot be read without it. Object names, metadata and tags are not encrypted. This also enables SSE-C, where each request brings its own key, for requests over HTTPS; not supported with --nometa",
+				EnvVars:     []string{"VGW_SSE_KEYS"},
+				Destination: &sseKeyFile,
+			},
+			&cli.StringFlag{
+				Name:        "sse-kms-keys",
+				Usage:       "file of keys for SSE-KMS (aws:kms and aws:kms:dsse), in addition to --sse-keys: one key per line, a key ID of your choice, a space, and 32 random bytes in base64. Requests and bucket encryption configurations name a key by its ID. A key is replaced as one of --sse-keys is, by putting a line with the same ID and the new key in front of the old one. Without a key ID, SSE-KMS uses the first key of --sse-keys, which is reported as alias/aws/s3 (requires --sse-keys)",
+				EnvVars:     []string{"VGW_SSE_KMS_KEYS"},
+				Destination: &sseKMSKeyFile,
+			},
 			&cli.StringSliceFlag{
 				Name:    "exclude-dirs",
 				Usage:   "directory name, not a path, to hide from object listings and reserve at any depth in a bucket; object keys through it are rejected, and it can't be used as a bucket name (can be specified multiple times)",
@@ -255,6 +269,8 @@ func runPosix(ctx *cli.Context) error {
 		DefaultEtag:          defaultEtag,
 		DetectStaleEtag:      detectStaleEtag,
 		DataIntegrityEtag:    dataIntegrityEtag,
+		SSEKeyFile:           sseKeyFile,
+		SSEKMSKeyFile:        sseKMSKeyFile,
 		ExcludeDirs:          ctx.StringSlice("exclude-dirs"),
 	}
 	opts.SetNewDirPerm(fs.FileMode(dirPerms))

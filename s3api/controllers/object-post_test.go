@@ -321,6 +321,10 @@ func TestS3ApiController_CreateMultipartUpload(t *testing.T) {
 					Headers: map[string]*string{
 						"x-amz-checksum-algorithm":                        utils.ConvertToStringPtr(types.ChecksumAlgorithmCrc32),
 						"x-amz-checksum-type":                             utils.ConvertToStringPtr(types.ChecksumTypeComposite),
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
@@ -339,6 +343,9 @@ func TestS3ApiController_CreateMultipartUpload(t *testing.T) {
 						t.Fatalf("expected storage class %q, got %q", types.StorageClassGlacier, createMultipartUploadInput.StorageClass)
 					}
 					return tt.input.beRes.(s3response.InitiateMultipartUploadResult), tt.input.beErr
+				},
+				GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+					return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -563,7 +570,12 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 				response: &Response{
 					Data: s3response.CompleteMultipartUploadResult{},
 					Headers: map[string]*string{
-						"x-amz-version-id": &versionId,
+						"x-amz-version-id":                                &versionId,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
+						"x-amz-server-side-encryption-customer-algorithm": nil,
+						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
@@ -595,7 +607,12 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 						Location: utils.GetStringPtr("http://example.com/bucket/object"),
 					},
 					Headers: map[string]*string{
-						"x-amz-version-id": &versionId,
+						"x-amz-version-id":                                &versionId,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
+						"x-amz-server-side-encryption-customer-algorithm": nil,
+						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
@@ -621,7 +638,12 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 						Location: utils.GetStringPtr("http://example.com/bucket/object"),
 					},
 					Headers: map[string]*string{
-						"x-amz-version-id": &versionId,
+						"x-amz-version-id":                                &versionId,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
+						"x-amz-server-side-encryption-customer-algorithm": nil,
+						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
@@ -644,6 +666,9 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 				},
 				CompleteMultipartUploadFunc: func(contextMoqParam context.Context, completeMultipartUploadInput *s3.CompleteMultipartUploadInput) (s3response.CompleteMultipartUploadResult, string, error) {
 					return tt.input.beRes.(s3response.CompleteMultipartUploadResult), versionId, tt.input.beErr
+				},
+				GetMultipartUploadEncryptionFunc: func(context.Context, string, string, string) (types.ServerSideEncryption, string, error) {
+					return "", "", nil
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)

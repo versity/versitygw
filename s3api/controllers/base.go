@@ -85,50 +85,49 @@ func New(be backend.Backend, iam auth.IAMService, logger s3log.AuditLogger, evs 
 	}
 }
 
+// parseSSECHeaders parses the SSE-C headers of a request that doesn't choose
+// how an object is encrypted. The headers that choose it are rejected.
 func (c S3ApiController) parseSSECHeaders(ctx fiber.Ctx) (utils.SSECHeaders, error) {
-	h, parseErr := utils.ParseSSECHeaders(ctx)
-	if err := utils.ValidateSSEHeaders(h, ctx.Get("X-Amz-Server-Side-Encryption")); err != nil {
-		return h, err
+	if err := utils.ValidateNoSSEHeaders(ctx); err != nil {
+		return utils.SSECHeaders{}, err
 	}
-	if parseErr != nil {
-		return h, parseErr
-	}
-	if err := c.validateSSECTransport(ctx, h); err != nil {
-		return h, err
-	}
-	return h, nil
+	ssec := utils.ExtractSSECHeaders(ctx)
+	return ssec, c.validateSSEC(ctx, ssec)
 }
 
+// parseCopySourceSSECHeaders parses the SSE-C headers for the source of a
+// copy.
 func (c S3ApiController) parseCopySourceSSECHeaders(ctx fiber.Ctx) (utils.SSECHeaders, error) {
-	h, err := utils.ParseCopySourceSSECHeaders(ctx)
+	ssec := utils.ExtractCopySourceSSECHeaders(ctx)
+	return ssec, c.validateSSEC(ctx, ssec)
+}
+
+// parseEncryptionHeaders parses the headers that choose how the object a
+// request writes is encrypted.
+func (c S3ApiController) parseEncryptionHeaders(ctx fiber.Ctx) (utils.SSEHeaders, utils.SSECHeaders, error) {
+	sse, ssec, err := utils.ParseEncryptionHeaders(ctx)
 	if err != nil {
-		return h, err
+		return sse, ssec, err
 	}
-	if err := c.validateSSECTransport(ctx, h); err != nil {
-		return h, err
-	}
-	return h, nil
+	return sse, ssec, c.validateSSEC(ctx, ssec)
 }
 
-func (c S3ApiController) parseSSECFields(ctx fiber.Ctx, fields map[string]string) (utils.SSECHeaders, error) {
-	h, parseErr := utils.ParseSSECFields(fields)
-	if err := utils.ValidateSSEHeaders(h, fields["x-amz-server-side-encryption"]); err != nil {
-		return h, err
+// parseEncryptionFields is parseEncryptionHeaders for POST object fields.
+func (c S3ApiController) parseEncryptionFields(ctx fiber.Ctx, fields map[string]string) (utils.SSEHeaders, utils.SSECHeaders, error) {
+	sse, ssec, err := utils.ParseEncryptionFields(fields)
+	if err != nil {
+		return sse, ssec, err
 	}
-	if parseErr != nil {
-		return h, parseErr
-	}
-	if err := c.validateSSECTransport(ctx, h); err != nil {
-		return h, err
-	}
-	return h, nil
+	return sse, ssec, c.validateSSEC(ctx, ssec)
 }
 
-func (c S3ApiController) validateSSECTransport(ctx fiber.Ctx, h utils.SSECHeaders) error {
-	if !c.disableSSECTLS && !ctx.Secure() && backend.HasSSEC(h.Algorithm, h.Key, h.KeyMD5) {
+// validateSSEC validates SSE-C values, which are only taken over TLS: a
+// request on a plain connection is refused for any of them, valid or not.
+func (c S3ApiController) validateSSEC(ctx fiber.Ctx, ssec utils.SSECHeaders) error {
+	if ssec.IsSet() && !c.disableSSECTLS && !ctx.Secure() {
 		return s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECRequiresTLS, "")
 	}
-	return nil
+	return ssec.Validate()
 }
 
 // verifyAccess wraps auth.VerifyAccess, always injecting the controller's

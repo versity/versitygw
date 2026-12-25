@@ -87,6 +87,8 @@ func New(rootdir string, opts ScoutfsOpts) (*ScoutFS, error) {
 		DefaultEtag:          opts.DefaultEtag,
 		DetectStaleEtag:      opts.DetectStaleEtag,
 		DataIntegrityEtag:    opts.DataIntegrityEtag,
+		SSEKeyFile:           opts.SSEKeyFile,
+		SSEKMSKeyFile:        opts.SSEKMSKeyFile,
 		EnableODirect:        opts.EnableODirect,
 		ObjectLockMode:       objectLockMode,
 	}

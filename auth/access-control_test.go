@@ -489,7 +489,7 @@ func TestVerifyPublicAccess_PublicPolicyDenyStopsACLFallback(t *testing.T) {
 		acl: publicReadACL(),
 	}
 
-	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{GetObjectAction}, PermissionRead, "bucket", "private/secret.txt")
+	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{GetObjectAction}, PermissionRead, "bucket", "private/secret.txt", nil)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, s3err.GetAPIError(s3err.ErrAccessDenied)))
@@ -509,7 +509,7 @@ func TestVerifyPublicAccess_PublicPolicyNoMatchFallsBackToACL(t *testing.T) {
 		acl: publicReadACL(),
 	}
 
-	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{GetObjectAction}, PermissionRead, "bucket", "public/object.txt")
+	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{GetObjectAction}, PermissionRead, "bucket", "public/object.txt", nil)
 
 	assert.NoError(t, err)
 	assert.Equal(t, 1, be.aclCalls)
@@ -529,7 +529,7 @@ func TestVerifyPublicAccess_NormalizedDenyStopsACLFallback(t *testing.T) {
 		acl: publicReadACL(),
 	}
 
-	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{GetObjectAction}, PermissionRead, "bucket", "public/../private/secret.txt")
+	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{GetObjectAction}, PermissionRead, "bucket", "public/../private/secret.txt", nil)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, s3err.GetAPIError(s3err.ErrAccessDenied)))
@@ -549,7 +549,7 @@ func TestVerifyPublicAccess_ActionsGrantedBySeparateSources(t *testing.T) {
 		acl: publicWriteACL(),
 	}
 
-	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{PutObjectAction, PutObjectTaggingAction}, PermissionWrite, "bucket", "object")
+	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{PutObjectAction, PutObjectTaggingAction}, PermissionWrite, "bucket", "object", nil)
 
 	assert.NoError(t, err)
 	assert.Equal(t, 1, be.aclCalls)
@@ -568,7 +568,7 @@ func TestVerifyPublicAccess_ACLDoesNotGrantTagging(t *testing.T) {
 		acl: publicWriteACL(),
 	}
 
-	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{PutObjectAction, PutObjectTaggingAction}, PermissionWrite, "bucket", "object")
+	err := VerifyPublicAccess(testFiberCtx(t), be, []Action{PutObjectAction, PutObjectTaggingAction}, PermissionWrite, "bucket", "object", nil)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, s3err.GetAPIError(s3err.ErrAccessDenied)))

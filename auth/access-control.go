@@ -101,6 +101,8 @@ type AccessOptions struct {
 	IsPublicRequest bool
 	DisableACL      bool
 	Iam             IAMService
+	// Encryption is set for a request that writes an object
+	Encryption *UploadEncryption
 }
 
 // VerifyAccess decides whether opts.Acc may perform opts.Actions against
@@ -117,7 +119,13 @@ func VerifyAccess(ctx fiber.Ctx, be backend.Backend, opts AccessOptions) error {
 		return err
 	}
 
-	errs, err := objectsAccessErrors(ctx.RequestCtx(), be, opts, []string{opts.Object}, requestConditionContext(ctx, opts.Actions))
+	if err := opts.Encryption.Resolve(ctx.RequestCtx(), be, opts.Bucket, opts.Object); err != nil {
+		return err
+	}
+	condCtx := requestConditionContext(ctx, opts.Actions)
+	opts.Encryption.addConditionKeys(condCtx)
+
+	errs, err := objectsAccessErrors(ctx.RequestCtx(), be, opts, []string{opts.Object}, condCtx)
 	if err != nil {
 		return err
 	}
@@ -596,14 +604,16 @@ func objectPolicyArn(bucket, object string, normalizeObjectKey objectKeyNormaliz
 // a tagged upload to a public-read-write bucket whose policy publicly grants
 // s3:PutObjectTagging is allowed, the ACL granting its s3:PutObject. An
 // explicit public Deny of any one action denies the request, whatever the
-// ACL grants.
-func VerifyPublicAccess(ctx fiber.Ctx, be backend.Backend, actions []Action, permission Permission, bucket, object string) error {
+// ACL grants. encryption is the resolved one of a request that writes an
+// object, and nil for any other.
+func VerifyPublicAccess(ctx fiber.Ctx, be backend.Backend, actions []Action, permission Permission, bucket, object string, encryption *UploadEncryption) error {
 	policy, err := be.GetBucketPolicy(ctx.RequestCtx(), bucket)
 	if err != nil && !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchBucketPolicy)) {
 		return err
 	}
 	hasPolicy := err == nil
 	condCtx := requestConditionContext(ctx, actions)
+	encryption.addConditionKeys(condCtx)
 
 	var aclFallback bool
 	for _, action := range actions {

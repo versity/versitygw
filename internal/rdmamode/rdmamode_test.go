@@ -353,3 +353,20 @@ func TestV2ValidationTimeoutCeiling(t *testing.T) {
 		t.Fatal("ceiling+1 accepted")
 	}
 }
+
+type reloadingBackend struct {
+	backend.Backend
+}
+
+func (reloadingBackend) ReloadEncryptionKeys() (string, error) { return "reloaded", nil }
+
+// The wrappers don't hide that the backend can reload its encryption keys.
+func TestWrappersReloadEncryptionKeys(t *testing.T) {
+	be := WrapBackendShutdownAfterRC(WrapShutdownOnce(reloadingBackend{}), &sequenceRC{})
+	if summary, err := backend.ReloadEncryptionKeys(be); summary != "reloaded" || err != nil {
+		t.Errorf("ReloadEncryptionKeys = %q, %v", summary, err)
+	}
+	if summary, err := backend.ReloadEncryptionKeys(WrapShutdownOnce(backend.New())); summary != "" || err != nil {
+		t.Errorf("ReloadEncryptionKeys without encryption = %q, %v", summary, err)
+	}
+}

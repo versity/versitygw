@@ -682,9 +682,12 @@ func (h *Handler) authorize(ctx fiber.Ctx, acct auth.Account, isRoot bool,
 	}
 	action := auth.GetObjectAction
 	perm := auth.PermissionRead
+	var encryption *auth.UploadEncryption
 	if isPut {
 		action = auth.PutObjectAction
 		perm = auth.PermissionWrite
+		// A PUT asks for no encryption: the bucket chooses it
+		encryption = auth.NewUploadEncryption("", nil, nil)
 	}
 	if err := auth.VerifyAccess(ctx, h.be, auth.AccessOptions{
 		Acl:           parsedAcl,
@@ -697,6 +700,7 @@ func (h *Handler) authorize(ctx fiber.Ctx, acct auth.Account, isRoot bool,
 		Readonly:      h.readonly,
 		DisableACL:    h.disableACL,
 		Iam:           h.iam,
+		Encryption:    encryption,
 	}); err != nil {
 		return err
 	}

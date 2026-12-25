@@ -292,12 +292,15 @@ func TestParseSSECHeadersTLSRequirement(t *testing.T) {
 	}
 }
 
-func TestParseSSECHeadersEncryptionConflictPrecedesValidation(t *testing.T) {
+// SSE-C headers with x-amz-server-side-encryption are refused as incompatible
+// before they are checked themselves: the request is on a plain connection and
+// has no key.
+func TestParseEncryptionHeadersSSECConflictPrecedesValidation(t *testing.T) {
 	var gotErr error
 	app := fiber.New()
 	ctrl := S3ApiController{}
 	app.Get("/", func(ctx fiber.Ctx) error {
-		_, gotErr = ctrl.parseSSECHeaders(ctx)
+		_, _, gotErr = ctrl.parseEncryptionHeaders(ctx)
 		return nil
 	})
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)

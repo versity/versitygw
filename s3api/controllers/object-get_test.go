@@ -15,7 +15,10 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -476,10 +479,25 @@ func TestS3ApiController_ListParts(t *testing.T) {
 			{ETag: "ETag"},
 		},
 	}
+	keyBytes := bytes.Repeat([]byte{0x42}, 32)
+	keySum := md5.Sum(keyBytes)
+	ssecHeaders := map[string]string{
+		"X-Amz-Server-Side-Encryption-Customer-Algorithm": "AES256",
+		"X-Amz-Server-Side-Encryption-Customer-Key":       base64.StdEncoding.EncodeToString(keyBytes),
+		"X-Amz-Server-Side-Encryption-Customer-Key-Md5":   base64.StdEncoding.EncodeToString(keySum[:]),
+	}
+	errResponse := &Response{
+		MetaOpts: &MetaOptions{
+			BucketOwner: "root",
+		},
+	}
 	tests := []struct {
 		name   string
 		input  testInput
 		output testOutput
+		// requireTLS has the controller refuse a customer key on a plain
+		// connection, which every request of the test is on
+		requireTLS bool
 	}{
 		{
 			name: "non integer max parts",
@@ -585,15 +603,51 @@ func TestS3ApiController_ListParts(t *testing.T) {
 			},
 		},
 		{
-			name: "successful response",
+			name: "customer key on a plain connection",
+			input: testInput{
+				locals:  defaultLocals,
+				headers: ssecHeaders,
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECRequiresTLS, ""),
+			},
+			requireTLS: true,
+		},
+		{
+			name: "invalid customer key",
 			input: testInput{
 				locals: defaultLocals,
-				beRes:  listPartsResult,
 				headers: map[string]string{
-					"X-Amz-Server-Side-Encryption-Customer-Algorithm": "invalid",
+					"X-Amz-Server-Side-Encryption-Customer-Algorithm": "AES256",
 					"X-Amz-Server-Side-Encryption-Customer-Key":       "malformed-key",
 					"X-Amz-Server-Side-Encryption-Customer-Key-Md5":   "malformed-md5",
 				},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECKeyMD5Mismatch, ""),
+			},
+		},
+		{
+			name: "encryption header",
+			input: testInput{
+				locals: defaultLocals,
+				headers: map[string]string{
+					"X-Amz-Server-Side-Encryption": "AES256",
+				},
+			},
+			output: testOutput{
+				response: errResponse,
+				err:      s3err.GetUnsupportedHeaderErr("x-amz-server-side-encryption", "AES256"),
+			},
+		},
+		{
+			name: "successful response",
+			input: testInput{
+				locals:  defaultLocals,
+				beRes:   listPartsResult,
+				headers: ssecHeaders,
 			},
 			output: testOutput{
 				response: &Response{
@@ -613,9 +667,9 @@ func TestS3ApiController_ListParts(t *testing.T) {
 				},
 				ListPartsFunc: func(contextMoqParam context.Context, listPartsInput *s3.ListPartsInput) (s3response.ListPartsResult, error) {
 					if tt.input.headers != nil {
-						assert.Equal(t, "invalid", *listPartsInput.SSECustomerAlgorithm)
-						assert.Equal(t, "malformed-key", *listPartsInput.SSECustomerKey)
-						assert.Equal(t, "malformed-md5", *listPartsInput.SSECustomerKeyMD5)
+						assert.Equal(t, ssecHeaders["X-Amz-Server-Side-Encryption-Customer-Algorithm"], *listPartsInput.SSECustomerAlgorithm)
+						assert.Equal(t, ssecHeaders["X-Amz-Server-Side-Encryption-Customer-Key"], *listPartsInput.SSECustomerKey)
+						assert.Equal(t, ssecHeaders["X-Amz-Server-Side-Encryption-Customer-Key-Md5"], *listPartsInput.SSECustomerKeyMD5)
 					}
 					return tt.input.beRes.(s3response.ListPartsResult), tt.input.beErr
 				},
@@ -625,7 +679,8 @@ func TestS3ApiController_ListParts(t *testing.T) {
 			}
 
 			ctrl := S3ApiController{
-				be: be,
+				be:             be,
+				disableSSECTLS: !tt.requireTLS,
 			}
 
 			testController(
@@ -1277,6 +1332,9 @@ func TestS3ApiController_GetObject(t *testing.T) {
 						"x-amz-object-lock-retain-until-date":             nil,
 						"Last-Modified":                                   nil,
 						"x-amz-tagging-count":                             nil,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 						"Content-Type":                                    utils.GetStringPtr("application/xml"),
@@ -1330,6 +1388,9 @@ func TestS3ApiController_GetObject(t *testing.T) {
 						"x-amz-object-lock-retain-until-date":             nil,
 						"Last-Modified":                                   nil,
 						"x-amz-tagging-count":                             nil,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 						"Content-Type":                                    nil,
@@ -1409,18 +1470,21 @@ func TestS3ApiController_GetPart(t *testing.T) {
 			"Content-Range":                 nil,
 			"Content-Length":                nil,
 			"x-amz-multipart-upload-status": nil,
-			"x-amz-storage-class":           nil,
-			"x-amz-version-id":              nil,
-			"x-amz-checksum-crc32":          nil,
-			"x-amz-checksum-crc32c":         nil,
-			"x-amz-checksum-crc64nvme":      nil,
-			"x-amz-checksum-sha1":           nil,
-			"x-amz-checksum-sha256":         nil,
-			"x-amz-checksum-sha512":         nil,
-			"x-amz-checksum-md5":            nil,
-			"x-amz-checksum-xxhash64":       nil,
-			"x-amz-checksum-xxhash3":        nil,
-			"x-amz-checksum-xxhash128":      nil,
+			"x-amz-server-side-encryption":  nil,
+			"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+			"x-amz-server-side-encryption-bucket-key-enabled": nil,
+			"x-amz-storage-class":                             nil,
+			"x-amz-version-id":                                nil,
+			"x-amz-checksum-crc32":                            nil,
+			"x-amz-checksum-crc32c":                           nil,
+			"x-amz-checksum-crc64nvme":                        nil,
+			"x-amz-checksum-sha1":                             nil,
+			"x-amz-checksum-sha256":                           nil,
+			"x-amz-checksum-sha512":                           nil,
+			"x-amz-checksum-md5":                              nil,
+			"x-amz-checksum-xxhash64":                         nil,
+			"x-amz-checksum-xxhash3":                          nil,
+			"x-amz-checksum-xxhash128":                        nil,
 		}
 		for key, value := range override {
 			headers[key] = value
@@ -1917,5 +1981,82 @@ func TestS3ApiController_GetPart_policy(t *testing.T) {
 			_, err := app.Test(req)
 			assert.NoError(t, err)
 		})
+	}
+}
+
+// An anonymous request isn't sent an object or a part that is encrypted with
+// a KMS key.
+func TestS3ApiController_anonymousKMSRead(t *testing.T) {
+	const aes256, awsKMS, dsse = types.ServerSideEncryptionAes256, types.ServerSideEncryptionAwsKms, types.ServerSideEncryptionAwsKmsDsse
+	uploadId := "3c4d1b1e-5c5b-4d6f-9f55-0d3a2b1c4e5f"
+
+	tests := []struct {
+		name      string
+		algorithm types.ServerSideEncryption
+		public    bool
+		// upstream is set for a backend that doesn't encrypt: its store does
+		upstream bool
+		refused  bool
+	}{
+		{name: "anonymous, not encrypted", public: true},
+		{name: "anonymous, AES256", algorithm: aes256, public: true},
+		{name: "anonymous, aws:kms", algorithm: awsKMS, public: true, refused: true},
+		{name: "anonymous, aws:kms:dsse", algorithm: dsse, public: true, refused: true},
+		{name: "anonymous, aws:kms of the backend's store", algorithm: awsKMS, public: true, upstream: true},
+		{name: "signed, aws:kms", algorithm: awsKMS},
+	}
+	for _, tt := range tests {
+		for _, action := range []string{"GetObject", "GetPart"} {
+			t.Run(action+" "+tt.name, func(t *testing.T) {
+				body := &closeTracker{Reader: strings.NewReader("")}
+				be := &BackendMock{
+					GetObjectFunc: func(context.Context, *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+						return &s3.GetObjectOutput{ServerSideEncryption: tt.algorithm, Body: body}, nil
+					},
+					GetPartFunc: func(context.Context, *s3.GetPartInput) (*s3.GetPartOutput, error) {
+						return &s3.GetPartOutput{
+							MultipartUploadStatus: types.MultipartUploadStatusCompleted,
+							ServerSideEncryption:  tt.algorithm,
+							Body:                  body,
+						}, nil
+					},
+					GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+						if tt.upstream {
+							return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+						}
+						return nil, nil
+					},
+				}
+				ctrl := S3ApiController{be: be}
+				handler, target := ctrl.GetObject, "/bucket/object"
+				if action == "GetPart" {
+					handler, target = ctrl.GetPart, "/bucket/object?part&partNumber=1&uploadId="+uploadId
+				}
+
+				app := fiber.New()
+				app.Get("/:bucket/*", func(ctx fiber.Ctx) error {
+					for key, local := range defaultLocals {
+						key.Set(ctx, local)
+					}
+					if tt.public {
+						utils.ContextKeyPublicBucket.Set(ctx, true)
+					}
+
+					res, err := handler(ctx)
+					if !tt.refused {
+						assert.NoError(t, err)
+						assert.False(t, body.closed)
+						return nil
+					}
+					assert.Equal(t, s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, ""), err)
+					assert.Equal(t, &Response{MetaOpts: &MetaOptions{BucketOwner: "root"}}, res)
+					assert.True(t, body.closed, "the body of a refused object was left open")
+					return nil
+				})
+
+				_, err := app.Test(httptest.NewRequest(http.MethodGet, target, nil))
+				assert.NoError(t, err)
+			})
+		}
 	}
 }

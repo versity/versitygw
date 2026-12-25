@@ -623,6 +623,9 @@ func TestS3ApiController_UploadPart(t *testing.T) {
 						"x-amz-checksum-xxhash64":                         nil,
 						"x-amz-checksum-xxhash3":                          nil,
 						"x-amz-checksum-xxhash128":                        nil,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
@@ -642,6 +645,9 @@ func TestS3ApiController_UploadPart(t *testing.T) {
 				},
 				UploadPartFunc: func(contextMoqParam context.Context, uploadPartInput *s3.UploadPartInput) (*s3.UploadPartOutput, error) {
 					return tt.input.beRes.(*s3.UploadPartOutput), tt.input.beErr
+				},
+				GetMultipartUploadEncryptionFunc: func(context.Context, string, string, string) (types.ServerSideEncryption, string, error) {
+					return "", "", nil
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -699,6 +705,9 @@ func TestS3ApiController_UploadPartPlainBodyUsesContentLength(t *testing.T) {
 			"x-amz-checksum-xxhash64":                         nil,
 			"x-amz-checksum-xxhash3":                          nil,
 			"x-amz-checksum-xxhash128":                        nil,
+			"x-amz-server-side-encryption":                    nil,
+			"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+			"x-amz-server-side-encryption-bucket-key-enabled": nil,
 			"x-amz-server-side-encryption-customer-algorithm": nil,
 			"x-amz-server-side-encryption-customer-key-MD5":   nil,
 		},
@@ -874,6 +883,9 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 					},
 					Headers: map[string]*string{
 						"x-amz-copy-source-version-id":                    utils.GetStringPtr("versionId"),
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": utils.GetStringPtr("AES256"),
 						"x-amz-server-side-encryption-customer-key-MD5":   utils.GetStringPtr("keyMD5"),
 					},
@@ -892,6 +904,9 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 				},
 				UploadPartCopyFunc: func(contextMoqParam context.Context, uploadPartCopyInput *s3.UploadPartCopyInput) (s3response.CopyPartResult, error) {
 					return tt.input.beRes.(s3response.CopyPartResult), tt.input.beErr
+				},
+				GetMultipartUploadEncryptionFunc: func(context.Context, string, string, string) (types.ServerSideEncryption, string, error) {
+					return "", "", nil
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -1323,6 +1338,10 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 					Headers: map[string]*string{
 						"x-amz-copy-source-version-id":                    nil,
 						"x-amz-version-id":                                nil,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
@@ -1358,6 +1377,10 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 					Headers: map[string]*string{
 						"x-amz-copy-source-version-id":                    utils.GetStringPtr("copySourceVersionId"),
 						"x-amz-version-id":                                utils.GetStringPtr("versionId"),
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
@@ -1376,6 +1399,9 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 			be := &BackendMock{
 				CopyObjectFunc: func(contextMoqParam context.Context, copyObjectInput s3response.CopyObjectInput) (s3response.CopyObjectOutput, error) {
 					return tt.input.beRes.(s3response.CopyObjectOutput), tt.input.beErr
+				},
+				GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+					return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrNoSuchBucketPolicy)
@@ -1415,6 +1441,9 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 				assert.Equal(t, utils.GetStringPtr("src-etag"), input.CopySourceIfMatch)
 				return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrPreconditionFailed)
 			},
+			GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+				return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+			},
 			GetBucketPolicyFunc: func(_ context.Context, _ string) ([]byte, error) {
 				return nil, s3err.GetAPIError(s3err.ErrNoSuchBucketPolicy)
 			},
@@ -1432,6 +1461,10 @@ func TestS3ApiController_CopyObject(t *testing.T) {
 			Headers: map[string]*string{
 				"x-amz-copy-source-version-id":                    nil,
 				"x-amz-version-id":                                nil,
+				"x-amz-server-side-encryption":                    nil,
+				"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+				"x-amz-server-side-encryption-context":            nil,
+				"x-amz-server-side-encryption-bucket-key-enabled": nil,
 				"x-amz-server-side-encryption-customer-algorithm": nil,
 				"x-amz-server-side-encryption-customer-key-MD5":   nil,
 			},
@@ -1464,6 +1497,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				}
 				return s3response.PutObjectOutput{ETag: "etag", VersionID: "version-id"}, nil
 			},
+			GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+				return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+			},
 			GetBucketPolicyFunc: func(_ context.Context, _ string) ([]byte, error) {
 				return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
 			},
@@ -1492,6 +1528,10 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				"x-amz-checksum-type":                             nil,
 				"x-amz-version-id":                                utils.GetStringPtr("version-id"),
 				"x-amz-object-size":                               nil,
+				"x-amz-server-side-encryption":                    nil,
+				"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+				"x-amz-server-side-encryption-context":            nil,
+				"x-amz-server-side-encryption-bucket-key-enabled": nil,
 				"x-amz-server-side-encryption-customer-algorithm": nil,
 				"x-amz-server-side-encryption-customer-key-MD5":   nil,
 			},
@@ -1521,6 +1561,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				}
 				return s3response.PutObjectOutput{ETag: "etag", VersionID: "version-id"}, nil
 			},
+			GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+				return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+			},
 			GetBucketPolicyFunc: func(_ context.Context, _ string) ([]byte, error) {
 				return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
 			},
@@ -1549,6 +1592,10 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				"x-amz-checksum-type":                             nil,
 				"x-amz-version-id":                                utils.GetStringPtr("version-id"),
 				"x-amz-object-size":                               nil,
+				"x-amz-server-side-encryption":                    nil,
+				"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+				"x-amz-server-side-encryption-context":            nil,
+				"x-amz-server-side-encryption-bucket-key-enabled": nil,
 				"x-amz-server-side-encryption-customer-algorithm": nil,
 				"x-amz-server-side-encryption-customer-key-MD5":   nil,
 			},
@@ -1579,6 +1626,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				}
 				return s3response.PutObjectOutput{ETag: "etag", VersionID: "version-id"}, nil
 			},
+			GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+				return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
+			},
 			GetBucketPolicyFunc: func(_ context.Context, _ string) ([]byte, error) {
 				return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
 			},
@@ -1607,6 +1657,10 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				"x-amz-checksum-type":                             nil,
 				"x-amz-version-id":                                utils.GetStringPtr("version-id"),
 				"x-amz-object-size":                               nil,
+				"x-amz-server-side-encryption":                    nil,
+				"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+				"x-amz-server-side-encryption-context":            nil,
+				"x-amz-server-side-encryption-bucket-key-enabled": nil,
 				"x-amz-server-side-encryption-customer-algorithm": nil,
 				"x-amz-server-side-encryption-customer-key-MD5":   nil,
 			},
@@ -1766,6 +1820,10 @@ func TestS3ApiController_PutObject(t *testing.T) {
 						"x-amz-checksum-type":                             nil,
 						"x-amz-version-id":                                emptyStringPtr,
 						"x-amz-object-size":                               nil,
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": nil,
 						"x-amz-server-side-encryption-customer-key-MD5":   nil,
 					},
@@ -1836,6 +1894,10 @@ func TestS3ApiController_PutObject(t *testing.T) {
 						"x-amz-checksum-type":                             utils.GetStringPtr(string(types.ChecksumTypeComposite)),
 						"x-amz-version-id":                                utils.GetStringPtr("versionId"),
 						"x-amz-object-size":                               utils.ConvertToStringPtr(objSize),
+						"x-amz-server-side-encryption":                    nil,
+						"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+						"x-amz-server-side-encryption-context":            nil,
+						"x-amz-server-side-encryption-bucket-key-enabled": nil,
 						"x-amz-server-side-encryption-customer-algorithm": utils.GetStringPtr("AES256"),
 						"x-amz-server-side-encryption-customer-key-MD5":   utils.GetStringPtr("keyMD5"),
 					},
@@ -1855,6 +1917,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 			be := &BackendMock{
 				PutObjectFunc: func(contextMoqParam context.Context, putObjectInput s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
 					return tt.input.beRes.(s3response.PutObjectOutput), tt.input.beErr
+				},
+				GetBucketEncryptionFunc: func(context.Context, string) ([]byte, error) {
+					return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -1925,6 +1990,10 @@ func TestS3ApiController_PutObjectForwardsContentMD5(t *testing.T) {
 				"x-amz-checksum-type":                             nil,
 				"x-amz-version-id":                                utils.GetStringPtr("version-id"),
 				"x-amz-object-size":                               nil,
+				"x-amz-server-side-encryption":                    nil,
+				"x-amz-server-side-encryption-aws-kms-key-id":     nil,
+				"x-amz-server-side-encryption-context":            nil,
+				"x-amz-server-side-encryption-bucket-key-enabled": nil,
 				"x-amz-server-side-encryption-customer-algorithm": nil,
 				"x-amz-server-side-encryption-customer-key-MD5":   nil,
 			},

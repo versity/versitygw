@@ -2829,3 +2829,202 @@ func CompleteMultipartUpload_body_size_limit(s *S3Conf) error {
 		})
 	})
 }
+
+func CompleteMultipartUpload_sse(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			obj := "my-obj"
+			uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj,
+				[]int64{5<<20 + 1, 5 << 20, 10}, withSSE(e))
+			if err != nil {
+				return err
+			}
+			out, err := completeMp(s3client, bucket, obj, uploadId, parts)
+			if err != nil {
+				return err
+			}
+			if err := e.check(out); err != nil {
+				return err
+			}
+			if err := checkObjectSSE(s3client, bucket, obj, "", bytes.Join(data, nil), e); err != nil {
+				return err
+			}
+			for i, part := range parts {
+				err := checkGetObjectSSE(s3client, bucket, obj, "",
+					&s3.GetObjectInput{PartNumber: part.PartNumber}, data[i], e)
+				if err != nil {
+					return err
+				}
+
+				input := &s3.HeadObjectInput{Bucket: &bucket, Key: &obj, PartNumber: part.PartNumber}
+				e.apply(input)
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				head, err := s3client.HeadObject(ctx, input)
+				cancel()
+				if err != nil {
+					return err
+				}
+				if aws.ToInt64(head.ContentLength) != int64(len(data[i])) || aws.ToInt32(head.PartsCount) != int32(len(parts)) {
+					return fmt.Errorf("head part %v: expected %v bytes of %v parts, instead got %v bytes of %v parts",
+						i+1, len(data[i]), len(parts), aws.ToInt64(head.ContentLength), aws.ToInt32(head.PartsCount))
+				}
+			}
+			// the last byte of a part up to the first one of the part after the next
+			first, last := len(data[0])-1, len(data[0])+len(data[1])
+			return checkGetObjectSSE(s3client, bucket, obj, "",
+				&s3.GetObjectInput{Range: getPtr(fmt.Sprintf("bytes=%d-%d", first, last))},
+				bytes.Join(data, nil)[first:last+1], e)
+		})
+	})
+}
+
+func CompleteMultipartUpload_sse_c_keys(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_sse_c_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		for _, test := range []struct {
+			upload, complete objectSSE
+			checksum         types.ChecksumAlgorithm
+			fails            bool
+		}{
+			// the key is only needed for the checksums of the parts, but one
+			// that is sent has to be the key of the upload
+			{upload: sseC, complete: objectSSE{}},
+			{upload: sseC, complete: sseC},
+			{upload: sseC, complete: sseCOtherKey, fails: true},
+			{upload: sseS3, complete: sseC, fails: true},
+			{upload: sseC, complete: objectSSE{}, checksum: types.ChecksumAlgorithmCrc32, fails: true},
+			{upload: sseC, complete: sseC, checksum: types.ChecksumAlgorithmCrc32},
+		} {
+			uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj, []int64{100},
+				withSSE(test.upload), withChecksum(test.checksum))
+			if err != nil {
+				return err
+			}
+
+			_, err = completeMp(s3client, bucket, obj, uploadId, parts, withSSE(test.complete))
+			if test.fails {
+				if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECCompleteUploadKeyRequired)); err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+
+			// a repeated completion checks a key that is sent as well
+			_, err = completeMp(s3client, bucket, obj, uploadId, parts, withSSE(sseCOtherKey))
+			if err := checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECCompleteUploadKeyRequired)); err != nil {
+				return fmt.Errorf("repeated completion: %w", err)
+			}
+			if _, err := completeMp(s3client, bucket, obj, uploadId, parts, withSSE(test.complete)); err != nil {
+				return fmt.Errorf("repeated completion: %w", err)
+			}
+			if err := checkObjectSSE(s3client, bucket, obj, "", data[0], test.upload); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// A completion has the encryption of its multipart upload, and so has one
+// that is repeated after the upload is completed.
+func CompleteMultipartUpload_sse_policy_conditions(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEPolicyConditions(s, s3client, bucket, true, func(u ssePolicyUpload) error {
+			if _, err := completeMp(u.client, bucket, u.key, u.uploadId, u.parts, withSSE(u.sse)); err != nil {
+				return err
+			}
+			_, err := completeMp(u.client, bucket, u.key, u.uploadId, u.parts, withSSE(u.sse))
+			return err
+		})
+	})
+}
+
+func CompleteMultipartUpload_sse_unsupported_headers(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100})
+		if err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+				Bucket:   &bucket,
+				Key:      &obj,
+				UploadId: &uploadId,
+				MultipartUpload: &types.CompletedMultipartUpload{
+					Parts: []types.CompletedPart{completedPartFromPart(parts[0])},
+				},
+			}, opts...)
+			return err
+		})
+	})
+}
+
+// The checksum of the object is the one of the uploaded data, whichever way
+// it is encrypted.
+func CompleteMultipartUpload_sse_checksums(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_sse_checksums"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		return forEachSSE(s, func(e objectSSE) error {
+			for _, test := range []struct {
+				algo types.ChecksumAlgorithm
+				t    types.ChecksumType
+			}{
+				{types.ChecksumAlgorithmCrc32, types.ChecksumTypeFullObject},
+				{types.ChecksumAlgorithmSha256, types.ChecksumTypeComposite},
+			} {
+				uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj, []int64{5 << 20, 1000},
+					withSSE(e), withChecksum(test.algo), withChecksumType(test.t))
+				if err != nil {
+					return err
+				}
+				expected, err := objectChecksum(test.algo, test.t, parts, data...)
+				if err != nil {
+					return err
+				}
+
+				// a customer key is needed for the checksums of the parts
+				out, err := completeMp(s3client, bucket, obj, uploadId, parts, withSSE(e))
+				if err != nil {
+					return fmt.Errorf("%v %v: %w", test.t, test.algo, err)
+				}
+				if got := getString(getCompleteMultipartUploadChecksum(out, test.algo)); got != expected || out.ChecksumType != test.t {
+					return fmt.Errorf("expected the %v %v checksum to be %v, instead got the %v checksum %v",
+						test.t, test.algo, expected, out.ChecksumType, got)
+				}
+				if err := checkHeadChecksumSSE(s3client, bucket, obj, e, test.algo, expected); err != nil {
+					return err
+				}
+				if err := checkObjectSSE(s3client, bucket, obj, "", bytes.Join(data, nil), e); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}
+
+// The smallest size of a part is one of the uploaded data, of which more is
+// stored.
+func CompleteMultipartUpload_sse_small_part(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_sse_small_part"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		return forEachSSE(s, func(e objectSSE) error {
+			uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{5<<20 - 1, 10}, withSSE(e))
+			if err != nil {
+				return err
+			}
+			_, err = completeMp(s3client, bucket, obj, uploadId, parts, withSSE(e))
+			return checkApiErr(err, s3err.GetAPIError(s3err.ErrEntityTooSmall))
+		})
+	})
+}

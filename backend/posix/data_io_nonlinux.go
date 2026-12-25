@@ -31,3 +31,8 @@ func buildGetObjectBody(f *os.File, _ string, startOffset, length, objSize int64
 	rdr := io.NewSectionReader(f, startOffset, length)
 	return withReadBufferSize(&backend.FileSectionReadCloser{R: rdr, F: f}, readBufferSize), nil
 }
+
+// blockReader returns a ReaderAt for whole blocks of f.
+func blockReader(f *os.File) io.ReaderAt {
+	return f
+}

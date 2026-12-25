@@ -728,8 +728,10 @@ type Config struct {
 	// certificates, including the IAM backend's own client certificates and
 	// CA bundle when it implements auth.CertReloader, to reload the IAM
 	// backend's encryption keys when it implements
-	// auth.EncryptionKeyReloader, and to rotate log files (equivalent to
-	// SIGHUP). When nil, this feature is disabled.
+	// auth.EncryptionKeyReloader, to reload the backend's server side
+	// encryption keys when it implements backend.EncryptionKeyReloader, and to
+	// rotate log files (equivalent to SIGHUP). When nil, this feature is
+	// disabled.
 	SigHup <-chan struct{}
 
 	// S3Options are appended to the internally built s3api options before the
@@ -1533,6 +1535,12 @@ Loop:
 				} else if summary != "" {
 					fmt.Printf("iam encryption keys reloaded %s\n", summary)
 				}
+			}
+			summary, reloadErr := backend.ReloadEncryptionKeys(be)
+			if reloadErr != nil {
+				debuglogger.InternalError(fmt.Errorf("sse keys reload failed: %w", reloadErr))
+			} else if summary != "" {
+				fmt.Printf("sse keys reloaded: %s\n", summary)
 			}
 		}
 	}

@@ -47,8 +47,12 @@ type PutObjectOutput struct {
 	Size              *int64
 	ChecksumType      types.ChecksumType
 
-	SSECustomerAlgorithm *string
-	SSECustomerKeyMD5    *string
+	ServerSideEncryption    types.ServerSideEncryption
+	SSECustomerAlgorithm    *string
+	SSECustomerKeyMD5       *string
+	SSEKMSKeyId             *string
+	SSEKMSEncryptionContext *string
+	BucketKeyEnabled        *bool
 }
 
 // Part describes part metadata.
@@ -486,9 +490,12 @@ type CopyPartResult struct {
 	ChecksumXXHASH128 *string
 
 	// not included in the body
-	CopySourceVersionId  string  `xml:"-"`
-	SSECustomerAlgorithm *string `xml:"-"`
-	SSECustomerKeyMD5    *string `xml:"-"`
+	CopySourceVersionId  string                     `xml:"-"`
+	ServerSideEncryption types.ServerSideEncryption `xml:"-"`
+	SSECustomerAlgorithm *string                    `xml:"-"`
+	SSECustomerKeyMD5    *string                    `xml:"-"`
+	SSEKMSKeyId          *string                    `xml:"-"`
+	BucketKeyEnabled     *bool                      `xml:"-"`
 }
 
 func (r CopyPartResult) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
@@ -528,6 +535,13 @@ type CompleteMultipartUploadResult struct {
 	ChecksumXXHASH3   *string
 	ChecksumXXHASH128 *string
 	ChecksumType      *types.ChecksumType
+
+	// not included in the body
+	ServerSideEncryption types.ServerSideEncryption `xml:"-"`
+	SSECustomerAlgorithm *string                    `xml:"-"`
+	SSECustomerKeyMD5    *string                    `xml:"-"`
+	SSEKMSKeyId          *string                    `xml:"-"`
+	BucketKeyEnabled     *bool                      `xml:"-"`
 }
 
 type AccessControlPolicy struct {
@@ -570,8 +584,12 @@ type InitiateMultipartUploadResult struct {
 	UploadId string
 
 	// not included in the body
-	SSECustomerAlgorithm *string `xml:"-"`
-	SSECustomerKeyMD5    *string `xml:"-"`
+	ServerSideEncryption    types.ServerSideEncryption `xml:"-"`
+	SSECustomerAlgorithm    *string                    `xml:"-"`
+	SSECustomerKeyMD5       *string                    `xml:"-"`
+	SSEKMSKeyId             *string                    `xml:"-"`
+	SSEKMSEncryptionContext *string                    `xml:"-"`
+	BucketKeyEnabled        *bool                      `xml:"-"`
 }
 
 type ListVersionsResult struct {
@@ -695,9 +713,12 @@ type PutObjectInput struct {
 	SSEKMSKeyId             *string
 	WebsiteRedirectLocation *string
 
+	BucketKeyEnabled *bool
+
 	ObjectLockMode            types.ObjectLockMode
 	ObjectLockLegalHoldStatus types.ObjectLockLegalHoldStatus
 	ChecksumAlgorithm         types.ChecksumAlgorithm
+	ServerSideEncryption      types.ServerSideEncryption
 	StorageClass              types.StorageClass
 
 	Metadata map[string]string

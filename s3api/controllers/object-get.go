@@ -256,7 +256,6 @@ func (c S3ApiController) GetObjectAcl(ctx fiber.Ctx) (*Response, error) {
 func (c S3ApiController) ListParts(ctx fiber.Ctx) (*Response, error) {
 	bucket := ctx.Params("bucket")
 	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
-	ssec := utils.ExtractSSECHeaders(ctx)
 	uploadId := ctx.Query("uploadId")
 	partNumberMarker := ctx.Query("part-number-marker")
 	maxPartsStr := ctx.Query("max-parts")
@@ -306,6 +305,15 @@ func (c S3ApiController) ListParts(ctx fiber.Ctx) (*Response, error) {
 		Actions:         []auth.Action{auth.ListMultipartUploadPartsAction},
 		IsPublicRequest: isPublicBucket,
 	})
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
+	ssec, err := c.parseSSECHeaders(ctx)
 	if err != nil {
 		return &Response{
 			MetaOpts: &MetaOptions{
@@ -648,6 +656,18 @@ func (c S3ApiController) GetObject(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
+	// S3 lets only a signed request read an object encrypted with a KMS key
+	if isPublicBucketRequest && auth.ReadUsesKMS(ctx.RequestCtx(), c.be, bucket, res.ServerSideEncryption) {
+		if res.Body != nil {
+			res.Body.Close()
+		}
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, "")
+	}
+
 	// Set x-amz-meta-... headers
 	utils.SetMetaHeaders(ctx, res.Metadata)
 
@@ -709,6 +729,10 @@ func (c S3ApiController) GetObject(ctx fiber.Ctx) (*Response, error) {
 			"x-amz-checksum-type":                 utils.ConvertToStringPtr(res.ChecksumType),
 			"x-amz-object-lock-retain-until-date": utils.FormatRetainUntilDate(res.ObjectLockRetainUntilDate),
 			"Last-Modified":                       utils.FormatDatePtrToString(res.LastModified, timefmt),
+
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		},
@@ -859,6 +883,17 @@ func (c S3ApiController) GetPart(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
+	if isPublicBucket && auth.ReadUsesKMS(ctx.RequestCtx(), c.be, bucket, res.ServerSideEncryption) {
+		if res.Body != nil {
+			res.Body.Close()
+		}
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, "")
+	}
+
 	status := http.StatusOK
 	if res.ContentRange != nil && *res.ContentRange != "" {
 		status = http.StatusPartialContent
@@ -897,16 +932,19 @@ func (c S3ApiController) GetPart(ctx fiber.Ctx) (*Response, error) {
 			"x-amz-multipart-upload-status": utils.ConvertToStringPtr(res.MultipartUploadStatus),
 			"x-amz-storage-class":           utils.ConvertToStringPtr(res.StorageClass),
 			"x-amz-version-id":              res.VersionId,
-			"x-amz-checksum-crc32":          res.ChecksumCRC32,
-			"x-amz-checksum-crc32c":         res.ChecksumCRC32C,
-			"x-amz-checksum-crc64nvme":      res.ChecksumCRC64NVME,
-			"x-amz-checksum-sha1":           res.ChecksumSHA1,
-			"x-amz-checksum-sha256":         res.ChecksumSHA256,
-			"x-amz-checksum-sha512":         res.ChecksumSHA512,
-			"x-amz-checksum-md5":            res.ChecksumMD5,
-			"x-amz-checksum-xxhash64":       res.ChecksumXXHASH64,
-			"x-amz-checksum-xxhash3":        res.ChecksumXXHASH3,
-			"x-amz-checksum-xxhash128":      res.ChecksumXXHASH128,
+			"x-amz-server-side-encryption":  utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
+			"x-amz-checksum-crc32":                            res.ChecksumCRC32,
+			"x-amz-checksum-crc32c":                           res.ChecksumCRC32C,
+			"x-amz-checksum-crc64nvme":                        res.ChecksumCRC64NVME,
+			"x-amz-checksum-sha1":                             res.ChecksumSHA1,
+			"x-amz-checksum-sha256":                           res.ChecksumSHA256,
+			"x-amz-checksum-sha512":                           res.ChecksumSHA512,
+			"x-amz-checksum-md5":                              res.ChecksumMD5,
+			"x-amz-checksum-xxhash64":                         res.ChecksumXXHASH64,
+			"x-amz-checksum-xxhash3":                          res.ChecksumXXHASH3,
+			"x-amz-checksum-xxhash128":                        res.ChecksumXXHASH128,
 		},
 		MetaOpts: &MetaOptions{
 			ContentLength: utils.GetInt64(res.ContentLength),

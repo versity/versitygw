@@ -30,9 +30,11 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/cumiddleware"
 	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/rdma"
 	"github.com/versity/versitygw/rdma/bufferpool"
 	"github.com/versity/versitygw/s3err"
@@ -103,6 +105,11 @@ func (cs *CuServer) Shutdown() {
 	cs.pool.Close()
 	cs.rdmaSrv.Close()
 	cs.Backend.Shutdown()
+}
+
+// ReloadEncryptionKeys implements backend.EncryptionKeyReloader.
+func (cs *CuServer) ReloadEncryptionKeys() (string, error) {
+	return backend.ReloadEncryptionKeys(cs.Backend)
 }
 
 // PutObject handles S3 PUT requests. If the request context contains a
@@ -242,6 +249,16 @@ func (cs *CuServer) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s
 	res, err := cs.Backend.GetObject(ctx, input)
 	if err != nil {
 		return nil, err
+	}
+
+	// An anonymous request gets no object that is read with a KMS key, and
+	// the transfer below is what answers the request
+	if ctx.Value(string(httpctx.ContextKeyPublicBucket)) != nil &&
+		auth.ReadUsesKMS(ctx, cs.Backend, backend.GetStringFromPtr(input.Bucket), res.ServerSideEncryption) {
+		if res.Body != nil {
+			res.Body.Close()
+		}
+		return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, "")
 	}
 
 	// Determine the actual content size

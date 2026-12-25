@@ -241,6 +241,10 @@ func (c S3ApiController) HeadObject(ctx fiber.Ctx) (*Response, error) {
 			"x-amz-checksum-type":                 utils.ConvertToStringPtr(res.ChecksumType),
 			"x-amz-object-lock-retain-until-date": utils.FormatRetainUntilDate(res.ObjectLockRetainUntilDate),
 			"x-amz-tagging-count":                 utils.ConvertPtrToStringPtr(res.TagCount),
+
+			"x-amz-server-side-encryption":                    utils.ConvertToStringPtr(res.ServerSideEncryption),
+			"x-amz-server-side-encryption-aws-kms-key-id":     res.SSEKMSKeyId,
+			"x-amz-server-side-encryption-bucket-key-enabled": utils.ConvertPtrToStringPtr(res.BucketKeyEnabled),
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		},

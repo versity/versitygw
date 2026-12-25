@@ -706,3 +706,83 @@ func CreateMultipartUpload_non_empty_body(s *S3Conf) error {
 		})
 	})
 }
+
+func CreateMultipartUpload_sse(s *S3Conf) error {
+	testName := "CreateMultipartUpload_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		out, err := createMp(s3client, bucket, "my-obj")
+		if err != nil {
+			return err
+		}
+		if err := sseS3.check(out); err != nil {
+			return fmt.Errorf("bucket default: %w", err)
+		}
+		return forEachSSE(s, func(e objectSSE) error {
+			out, err := createMp(s3client, bucket, "my-obj", withSSE(e))
+			if err != nil {
+				return err
+			}
+			return e.check(out)
+		})
+	})
+}
+
+func CreateMultipartUpload_sse_kms_bucket_default(s *S3Conf) error {
+	testName := "CreateMultipartUpload_sse_kms_bucket_default"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEKMSBucketDefaults(s, s3client, bucket, func(request, expected objectSSE) error {
+			out, err := createMp(s3client, bucket, "my-obj", withSSE(request))
+			if err != nil {
+				return err
+			}
+			return expected.check(out)
+		})
+	})
+}
+
+func CreateMultipartUpload_sse_kms_context(s *S3Conf) error {
+	testName := "CreateMultipartUpload_sse_kms_context"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEKMSContexts(bucket, "my-obj", func(request, expected objectSSE) error {
+			out, err := createMp(s3client, bucket, "my-obj", withSSE(request))
+			if err != nil {
+				return err
+			}
+			return expected.check(out)
+		})
+	})
+}
+
+func CreateMultipartUpload_sse_c_blocked(s *S3Conf) error {
+	testName := "CreateMultipartUpload_sse_c_blocked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		if err := blockSSEC(s3client, bucket); err != nil {
+			return err
+		}
+		_, err := createMp(s3client, bucket, "my-obj", withSSE(sseC))
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrSSECBlocked))
+	})
+}
+
+func CreateMultipartUpload_sse_policy_conditions(s *S3Conf) error {
+	testName := "CreateMultipartUpload_sse_policy_conditions"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkSSEPolicyConditions(s, s3client, bucket, false, func(u ssePolicyUpload) error {
+			_, err := createMp(u.client, bucket, u.key, withSSE(u.sse))
+			return err
+		})
+	})
+}
+
+func CreateMultipartUpload_sse_invalid_headers(s *S3Conf) error {
+	testName := "CreateMultipartUpload_sse_invalid_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return checkInvalidSSEHeaders(s, s3client, bucket, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+				Bucket: &bucket,
+				Key:    getPtr("my-obj"),
+			}, opts...)
+			return err
+		})
+	})
+}

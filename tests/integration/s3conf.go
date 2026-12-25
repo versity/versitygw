@@ -19,8 +19,10 @@ import (
 	"crypto/tls"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
@@ -50,6 +52,8 @@ type S3Conf struct {
 	azureTests        bool
 	windowsTests      bool
 	sidecarTests      bool
+	sseEnabled        bool
+	sseKMSKey         string
 	tlsStatus         bool
 	httpClient        *http.Client
 	// sessionTokenKeyFile is the session token key file of the IAM service
@@ -66,6 +70,7 @@ func NewS3Conf(opts ...Option) *S3Conf {
 	}
 
 	customTransport := &http.Transport{
+		DialContext: dialRetry,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: s.tlsStatus,
 		},
@@ -152,6 +157,27 @@ func WithWindowsMode() Option {
 func WithSidecarMode() Option {
 	return func(s *S3Conf) { s.sidecarTests = true }
 }
+
+// WithSSEEnabled tells the tests that the gateway runs with --sse-keys, and
+// with kmsKey in its --sse-kms-keys if it's not empty.
+func WithSSEEnabled(kmsKey string) Option {
+	return func(s *S3Conf) {
+		s.sseEnabled = true
+		s.sseKMSKey = kmsKey
+	}
+}
+
+// sseKMSEnabled tells whether the gateway has a KMS key other than the default.
+func (c *S3Conf) sseKMSEnabled() bool {
+	return c.sseEnabled && c.sseKMSKey != ""
+}
+
+// sseCEnabled tells whether the gateway accepts customer keys, which it does
+// only over TLS.
+func (c *S3Conf) sseCEnabled() bool {
+	return c.sseEnabled && c.tlsStatus
+}
+
 func WithTLSStatus(ts bool) Option {
 	return func(s *S3Conf) { s.tlsStatus = ts }
 }
@@ -295,4 +321,23 @@ func (c *S3Conf) getAdminCommand(args ...string) []string {
 	}
 
 	return append([]string{"admin"}, args...)
+}
+
+// dialRetry connects to addr, and tries again if that fails. The parallel tests
+// can fill the accept queue of the gateway for a moment, and Go doesn't let
+// Windows repeat a dropped SYN on the loopback interface.
+func dialRetry(ctx context.Context, network, addr string) (net.Conn, error) {
+	const attempts = 5
+	var dialer net.Dialer
+	for i := 1; ; i++ {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err == nil || i == attempts {
+			return conn, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(time.Duration(i) * 100 * time.Millisecond):
+		}
+	}
 }

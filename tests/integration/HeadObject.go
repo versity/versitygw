@@ -1639,3 +1639,38 @@ func HeadObject_overrides_fail_public(s *S3Conf) error {
 func HeadObject_empty_version_id(s *S3Conf) error {
 	return testEmptyVersionId(s, "HeadObject_empty_version_id", http.MethodHead, "", nil)
 }
+
+func HeadObject_sse_unsupported_headers(s *S3Conf) error {
+	testName := "HeadObject_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		if _, err := putObjects(s3client, []string{obj}, bucket); err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkHeadApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &bucket, Key: &obj}, opts...)
+			return err
+		})
+	})
+}
+
+func HeadObject_sse_c_invalid_keys(s *S3Conf) error {
+	testName := "HeadObject_sse_c_invalid_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		tests, err := sseCReadCases(s3client, bucket, s3err.ErrSSECIncorrectKey)
+		if err != nil {
+			return err
+		}
+		for _, test := range tests {
+			input := &s3.HeadObjectInput{Bucket: &bucket, Key: &test.key}
+			test.sse.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.HeadObject(ctx, input)
+			cancel()
+			if err := checkHeadApiErr(err, test.err); err != nil {
+				return fmt.Errorf("%v: %w", test.key, err)
+			}
+		}
+		return nil
+	})
+}

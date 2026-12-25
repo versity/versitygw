@@ -1198,3 +1198,24 @@ func ListObjectsV2_ignores_request_body(s *S3Conf) error {
 		return nil
 	})
 }
+
+// The listed sizes are those of the objects, not of what is stored.
+func ListObjectsV2_sse(s *S3Conf) error {
+	testName := "ListObjectsV2_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		expected, err := putObjectsSSE(s, s3client, bucket)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		defer cancel()
+		out, err := s3client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket})
+		if err != nil {
+			return err
+		}
+		if !compareObjects(expected, out.Contents) {
+			return fmt.Errorf("expected the objects to be %+v, instead got %+v", expected, out.Contents)
+		}
+		return nil
+	})
+}

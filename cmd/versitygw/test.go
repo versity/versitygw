@@ -49,6 +49,8 @@ var (
 	parallel          bool
 	windowsTests      bool
 	sidecarTests      bool
+	sseEnabled        bool
+	sseKMSKey         string
 )
 
 func testCommand() *cli.Command {
@@ -124,7 +126,7 @@ func initTestCommands() []*cli.Command {
 			Usage:       "Tests the full flow of gateway.",
 			Description: `Runs all the available tests to test the full flow of the gateway.`,
 			Action:      getAction(integration.TestFullFlow),
-			Flags: []cli.Flag{
+			Flags: append([]cli.Flag{
 				&cli.BoolFlag{
 					Name:        "versioning-enabled",
 					Usage:       "Test the bucket object versioning, if the versioning is enabled",
@@ -155,7 +157,7 @@ func initTestCommands() []*cli.Command {
 					Destination: &parallel,
 					Aliases:     []string{"p"},
 				},
-			},
+			}, sseTestFlags()...),
 		},
 		{
 			Name:        "website-hosting",
@@ -191,7 +193,7 @@ func initTestCommands() []*cli.Command {
 			Name:   "posix",
 			Usage:  "Tests posix specific features",
 			Action: getAction(integration.TestPosix),
-			Flags: []cli.Flag{
+			Flags: append([]cli.Flag{
 				&cli.BoolFlag{
 					Name:        "versioning-enabled",
 					Usage:       "Test posix when versioning is enabled",
@@ -210,12 +212,13 @@ func initTestCommands() []*cli.Command {
 					Destination: &windowsTests,
 					Aliases:     []string{"windows"},
 				},
-			},
+			}, sseTestFlags()...),
 		},
 		{
 			Name:   "scoutfs",
 			Usage:  "Tests scoutfs full flow",
 			Action: getAction(integration.TestScoutfs),
+			Flags:  sseTestFlags(),
 		},
 		{
 			Name:   "gw-iam",
@@ -241,6 +244,7 @@ func initTestCommands() []*cli.Command {
 			bucket creation. Requires --iam-endpoint pointing at the IAM service's control-plane API,
 			since the tests create the users, roles and policies they then exercise.`,
 			Action: getAction(integration.TestS3IAMAccessControl),
+			Flags:  sseTestFlags(),
 		},
 		{
 			Name:  "s3-iam-session",
@@ -503,6 +507,9 @@ func getAction(tf testFunc) func(ctx *cli.Context) error {
 		if sidecarTests {
 			opts = append(opts, integration.WithSidecarMode())
 		}
+		if sseEnabled {
+			opts = append(opts, integration.WithSSEEnabled(sseKMSKey))
+		}
 		if hostStyle {
 			opts = append(opts, integration.WithHostStyle())
 		}
@@ -558,12 +565,15 @@ func extractIntTests() (commands []*cli.Command) {
 				if sidecarTests {
 					opts = append(opts, integration.WithSidecarMode())
 				}
+				if sseEnabled {
+					opts = append(opts, integration.WithSSEEnabled(sseKMSKey))
+				}
 
 				s := integration.NewS3Conf(opts...)
 				err := testFunc(s)
 				return err
 			},
-			Flags: []cli.Flag{
+			Flags: append([]cli.Flag{
 				&cli.BoolFlag{
 					Name:        "versioning-enabled",
 					Usage:       "Test the bucket object versioning, if the versioning is enabled",
@@ -588,8 +598,25 @@ func extractIntTests() (commands []*cli.Command) {
 					Destination: &windowsTests,
 					Aliases:     []string{"windows"},
 				},
-			},
+			}, sseTestFlags()...),
 		})
 	}
 	return
+}
+
+// sseTestFlags returns the flags that say how the tested gateway encrypts.
+func sseTestFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.BoolFlag{
+			Name:        "sse-enabled",
+			Usage:       "Test a gateway that runs with --sse-keys",
+			Destination: &sseEnabled,
+			Aliases:     []string{"sse"},
+		},
+		&cli.StringFlag{
+			Name:        "sse-kms-key",
+			Usage:       "ID of a key in the --sse-kms-keys file of the gateway, needs --sse",
+			Destination: &sseKMSKey,
+		},
+	}
 }

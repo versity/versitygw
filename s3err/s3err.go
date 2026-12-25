@@ -217,6 +217,16 @@ const (
 	ErrUnsupportedAuthorizationMechanism
 	ErrNoBucketInRequest
 	ErrServiceUnavailable
+	ErrSSECBlocked
+	ErrSSECKeyRequired
+	ErrSSECIncorrectKey
+	ErrSSECKeyMismatch
+	ErrSSECNotApplicable
+	ErrSSECUploadKeyRequired
+	ErrSSECListPartsKeyRequired
+	ErrSSECCompleteUploadKeyRequired
+	ErrSSECNotSupported
+	ErrKMSInvalidEncryptionContext
 
 	// Non-AWS errors
 	ErrExistingObjectIsDirectory
@@ -847,6 +857,56 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Service is unable to handle request.",
 		HTTPStatusCode: http.StatusServiceUnavailable,
 	},
+	ErrSSECBlocked: {
+		Code:           "AccessDenied",
+		Description:    "This bucket has blocked upload requests that specify Server Side Encryption with Customer provided keys (SSE-C). Please specify a different server-side encryption type.",
+		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrSSECKeyRequired: {
+		Code:           "InvalidRequest",
+		Description:    "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrSSECIncorrectKey: {
+		Code:           "AccessDenied",
+		Description:    "Requests specifying Server Side Encryption with Customer provided keys must provide the correct secret key.",
+		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrSSECKeyMismatch: {
+		Code:           "InvalidRequest",
+		Description:    "The provided encryption parameters did not match the ones used originally.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrSSECNotApplicable: {
+		Code:           "InvalidRequest",
+		Description:    "The encryption parameters are not applicable to this object.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrSSECUploadKeyRequired: {
+		Code:           "InvalidRequest",
+		Description:    "The multipart upload initiate requested encryption. Subsequent part requests must include the appropriate encryption parameters.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrSSECListPartsKeyRequired: {
+		Code:           "InvalidRequest",
+		Description:    "The multipart upload initiate requested encryption. To retrieve Part Checksum data requests must include the appropriate encryption parameters.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrSSECCompleteUploadKeyRequired: {
+		Code:           "InvalidRequest",
+		Description:    "The object was stored using a form of Server Side Encryption. Correct SSE-C request parameters are required for this request when specifying checksums for each part.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrSSECNotSupported: {
+		Code:           "InvalidRequest",
+		Description:    "Server-side encryption with customer-provided keys (SSE-C) is not supported for this operation.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrKMSInvalidEncryptionContext: {
+		Code:           "KMS.ValidationException",
+		Description:    "Invalid EncryptionContext",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrMetadataTooLarge: {
 		Code:           "MetadataTooLarge",
 		Description:    "Your metadata headers exceed the maximum allowed metadata size",
@@ -1018,6 +1078,15 @@ func GetInvalidChecksumHeaderErr(header string) APIError {
 	return APIError{
 		Code:           "InvalidRequest",
 		Description:    fmt.Sprintf("Value for %v header is invalid.", header),
+		HTTPStatusCode: http.StatusBadRequest,
+	}
+}
+
+// GetKMSKeyNotFoundErr returns the error for an SSE-KMS key that doesn't exist
+func GetKMSKeyNotFoundErr(keyID string) APIError {
+	return APIError{
+		Code:           "KMS.NotFoundException",
+		Description:    fmt.Sprintf("Key '%v' does not exist", keyID),
 		HTTPStatusCode: http.StatusBadRequest,
 	}
 }

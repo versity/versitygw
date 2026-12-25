@@ -157,6 +157,18 @@ move interfaces as well as support for tiered filesystems.`,
 				EnvVars:     []string{"VGW_DATA_INTEGRITY_ETAG"},
 				Destination: &dataIntegrityEtag,
 			},
+			&cli.StringFlag{
+				Name:        "sse-keys",
+				Usage:       "enable S3 server side encryption of object data with the keys in this file: one key per line, 32 random bytes in base64 ('openssl rand -base64 32'), '#' starts a comment line. The first key encrypts and every key decrypts, so a key is replaced by putting the new one first and reloading with SIGHUP or restarting, but the old one has to stay in the file for as long as there are objects encrypted with it. Keep the file outside of the gateway directories, and keep a copy: the encrypted objects cannot be read without it. Object names, metadata and tags are not encrypted. This also enables SSE-C, where each request brings its own key, for requests over HTTPS",
+				EnvVars:     []string{"VGW_SSE_KEYS"},
+				Destination: &sseKeyFile,
+			},
+			&cli.StringFlag{
+				Name:        "sse-kms-keys",
+				Usage:       "file of keys for SSE-KMS (aws:kms and aws:kms:dsse), in addition to --sse-keys: one key per line, a key ID of your choice, a space, and 32 random bytes in base64. Requests and bucket encryption configurations name a key by its ID. A key is replaced as one of --sse-keys is, by putting a line with the same ID and the new key in front of the old one. Without a key ID, SSE-KMS uses the first key of --sse-keys, which is reported as alias/aws/s3 (requires --sse-keys)",
+				EnvVars:     []string{"VGW_SSE_KMS_KEYS"},
+				Destination: &sseKMSKeyFile,
+			},
 			&cli.BoolFlag{
 				Name:        "enable-odirect",
 				Usage:       "enable best-effort O_DIRECT for object data reads/writes",
@@ -205,6 +217,8 @@ func runScoutfs(ctx *cli.Context) error {
 	opts.DefaultEtag = defaultEtag
 	opts.DetectStaleEtag = detectStaleEtag
 	opts.DataIntegrityEtag = dataIntegrityEtag
+	opts.SSEKeyFile = sseKeyFile
+	opts.SSEKMSKeyFile = sseKMSKeyFile
 	opts.EnableODirect = enableODirect
 	opts.SetNewDirPerm(fs.FileMode(dirPerms))
 	opts.SetNewFilePerm(fs.FileMode(filePerms))

@@ -33,17 +33,16 @@ func TestSSECHeadersValidate(t *testing.T) {
 	shortSum := md5.Sum(rawKey[:16])
 	shortKeyMD5 := base64.StdEncoding.EncodeToString(shortSum[:])
 
+	var empty string
+
 	invalidArg := func(code s3err.InvalidArgErrorCode) error {
-		err := s3err.GetInvalidArgumentErr(code, "")
-		err.ArgumentName = "x-amz-server-side-encryption"
-		return err
+		return s3err.GetInvalidArgumentErr(code, "")
 	}
 
 	tests := []struct {
-		name       string
-		headers    SSECHeaders
-		copySource bool
-		want       error
+		name    string
+		headers SSECHeaders
+		want    error
 	}{
 		{name: "none", headers: SSECHeaders{}},
 		{name: "complete", headers: SSECHeaders{Algorithm: GetStringPtr("AES256"), Key: &key, KeyMD5: &keyMD5}},
@@ -62,20 +61,20 @@ func TestSSECHeadersValidate(t *testing.T) {
 		{name: "short key", headers: SSECHeaders{Algorithm: GetStringPtr("AES256"), Key: &shortKey, KeyMD5: &shortKeyMD5},
 			want: invalidArg(s3err.InvalidArgSSECInvalidKey)},
 		{name: "key not base64", headers: SSECHeaders{Algorithm: GetStringPtr("AES256"), Key: GetStringPtr("not-base64!"), KeyMD5: &keyMD5},
-			want: invalidArg(s3err.InvalidArgSSECInvalidKey)},
+			want: invalidArg(s3err.InvalidArgSSECKeyMD5Mismatch)},
 		{name: "md5 mismatch", headers: SSECHeaders{Algorithm: GetStringPtr("AES256"), Key: &key, KeyMD5: &shortKeyMD5},
 			want: invalidArg(s3err.InvalidArgSSECKeyMD5Mismatch)},
-		{name: "copy source missing key", headers: SSECHeaders{Algorithm: GetStringPtr("AES256")}, copySource: true,
-			want: invalidArg(s3err.InvalidArgSSECMissingKey)},
-		{name: "copy source invalid algorithm", headers: SSECHeaders{Algorithm: GetStringPtr("AES128")}, copySource: true,
-			want: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECInvalidAlgorithm, "AES128")},
-		{name: "copy source md5 mismatch", headers: SSECHeaders{Algorithm: GetStringPtr("AES256"), Key: &key, KeyMD5: &shortKeyMD5}, copySource: true,
+		{name: "empty algorithm", headers: SSECHeaders{Algorithm: &empty, Key: &key, KeyMD5: &keyMD5},
+			want: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECInvalidAlgorithm, "")},
+		{name: "empty key", headers: SSECHeaders{Algorithm: GetStringPtr("AES256"), Key: &empty, KeyMD5: &keyMD5},
+			want: invalidArg(s3err.InvalidArgSSECKeyMD5Mismatch)},
+		{name: "md5 before algorithm value", headers: SSECHeaders{Algorithm: GetStringPtr("AES128"), Key: &key, KeyMD5: &shortKeyMD5},
 			want: invalidArg(s3err.InvalidArgSSECKeyMD5Mismatch)},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.headers.validate(tt.copySource)
+			err := tt.headers.Validate()
 			if tt.want == nil {
 				if err != nil {
 					t.Fatalf("expected no error, got %v", err)
@@ -86,48 +85,6 @@ func TestSSECHeadersValidate(t *testing.T) {
 				t.Fatalf("expected %v, got nil", tt.want)
 			}
 			if !errors.Is(err, tt.want) && err.Error() != tt.want.Error() {
-				t.Fatalf("expected %v, got %v", tt.want, err)
-			}
-		})
-	}
-}
-
-func TestValidateSSEHeaders(t *testing.T) {
-	ssec := SSECHeaders{
-		Algorithm: GetStringPtr("AES256"),
-		Key:       GetStringPtr("key"),
-		KeyMD5:    GetStringPtr("md5"),
-	}
-	tests := []struct {
-		name                 string
-		headers              SSECHeaders
-		serverSideEncryption string
-		want                 error
-	}{
-		{name: "no encryption", headers: SSECHeaders{}},
-		{name: "SSE-S3", headers: SSECHeaders{}, serverSideEncryption: "AES256", want: s3err.GetAPIError(s3err.ErrNotImplemented)},
-		{name: "KMS", headers: SSECHeaders{}, serverSideEncryption: "aws:kms", want: s3err.GetAPIError(s3err.ErrNotImplemented)},
-		{name: "KMS DSSE", headers: SSECHeaders{}, serverSideEncryption: "aws:kms:dsse", want: s3err.GetAPIError(s3err.ErrNotImplemented)},
-		{name: "SSE-C and SSE-S3", headers: ssec, serverSideEncryption: "AES256",
-			want: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECIncompatibleEncryption, "AES256")},
-		{name: "SSE-C and other encryption", headers: ssec, serverSideEncryption: "other",
-			want: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECIncompatibleEncryption, "other")},
-		{name: "SSE-C and KMS", headers: ssec, serverSideEncryption: "aws:kms",
-			want: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSECIncompatibleEncryption, "aws:kms")},
-		{name: "invalid encryption method", headers: SSECHeaders{}, serverSideEncryption: "invalid",
-			want: s3err.GetInvalidArgumentErr(s3err.InvalidArgSSEInvalidEncryptionMethod, "")},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateSSEHeaders(tt.headers, tt.serverSideEncryption)
-			if tt.want == nil {
-				if err != nil {
-					t.Fatalf("expected no error, got %v", err)
-				}
-				return
-			}
-			if !errors.Is(err, tt.want) && (err == nil || err.Error() != tt.want.Error()) {
 				t.Fatalf("expected %v, got %v", tt.want, err)
 			}
 		})

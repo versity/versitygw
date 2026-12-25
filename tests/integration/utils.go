@@ -1211,6 +1211,16 @@ func checkSdkApiErr(err error, code string) error {
 	return err
 }
 
+// checkHeadApiErr is checkApiErr for a response without a body, as the one to
+// a HEAD request or a 304: the SDK reports only the name of the status.
+func checkHeadApiErr(err error, expected s3err.S3Error) error {
+	code := strings.ReplaceAll(http.StatusText(expected.StatusCode()), " ", "")
+	if err == nil {
+		return fmt.Errorf("expected %v, instead got nil", code)
+	}
+	return checkSdkApiErr(err, code)
+}
+
 // checkNotModifiedValidators checks that a 304 Not Modified response carries
 // the object's ETag and Last-Modified.
 func checkNotModifiedValidators(err error, etag string, lastModified time.Time) error {
@@ -2266,6 +2276,7 @@ type mpCfg struct {
 	checksumAlgorithm types.ChecksumAlgorithm
 	checksumType      types.ChecksumType
 	metadata          map[string]string
+	sse               objectSSE
 }
 
 type mpOpt func(*mpCfg)
@@ -2279,20 +2290,25 @@ func withChecksumType(t types.ChecksumType) mpOpt {
 func withMetadata(m map[string]string) mpOpt {
 	return func(mc *mpCfg) { mc.metadata = m }
 }
+func withSSE(e objectSSE) mpOpt {
+	return func(mc *mpCfg) { mc.sse = e }
+}
 
 func createMp(s3client *s3.Client, bucket, key string, opts ...mpOpt) (*s3.CreateMultipartUploadOutput, error) {
 	cfg := new(mpCfg)
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-	out, err := s3client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+	input := &s3.CreateMultipartUploadInput{
 		Bucket:            &bucket,
 		Key:               &key,
 		ChecksumAlgorithm: cfg.checksumAlgorithm,
 		ChecksumType:      cfg.checksumType,
 		Metadata:          cfg.metadata,
-	})
+	}
+	cfg.sse.apply(input)
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	out, err := s3client.CreateMultipartUpload(ctx, input)
 	cancel()
 	return out, err
 }
@@ -5071,21 +5087,23 @@ func sendPostObject(input PostRequestConfig) (*http.Response, error) {
 }
 
 // sendAnonymousPostObject sends an unauthenticated POST object request to
-// /{bucket}: the form carries key and the file, but none of the five
+// /{bucket}: the form carries key, fields and the file, but none of the five
 // form-based auth fields.
-func sendAnonymousPostObject(s *S3Conf, bucket, key string, fileContent []byte) (*http.Response, error) {
+func sendAnonymousPostObject(s *S3Conf, bucket, key string, fileContent []byte, fields map[string]string) (*http.Response, error) {
+	extraFields := map[string]string{
+		"x-amz-algorithm":  "",
+		"x-amz-credential": "",
+		"x-amz-date":       "",
+		"policy":           "",
+		"x-amz-signature":  "",
+	}
+	maps.Copy(extraFields, fields)
 	return sendPostObject(PostRequestConfig{
 		bucket:      bucket,
 		key:         key,
 		s3Conf:      s,
 		fileContent: fileContent,
-		extraFields: map[string]string{
-			"x-amz-algorithm":  "",
-			"x-amz-credential": "",
-			"x-amz-date":       "",
-			"policy":           "",
-			"x-amz-signature":  "",
-		},
+		extraFields: extraFields,
 	})
 }
 
@@ -5769,16 +5787,15 @@ func sendPartialBody(s *S3Conf, req *http.Request, declared int64, body []byte) 
 		addr = net.JoinHostPort(req.URL.Hostname(), port)
 	}
 
-	var conn net.Conn
-	var err error
-	if req.URL.Scheme == "https" {
-		dialer := &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: s.tlsStatus}}
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}
+	conn, err := dialRetry(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("connect to %v: %w", addr, err)
+	}
+	if req.URL.Scheme == "https" {
+		conn = tls.Client(conn, &tls.Config{
+			ServerName:         req.URL.Hostname(),
+			InsecureSkipVerify: s.tlsStatus,
+		})
 	}
 	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -5971,6 +5988,7 @@ func uploadPartsWithData(client *s3.Client, bucket, key string, sizes []int64, o
 			Body:              bytes.NewReader(body),
 			ChecksumAlgorithm: cfg.checksumAlgorithm,
 		}
+		cfg.sse.apply(input)
 		if partHasher != nil {
 			partHasher.Reset()
 			partHasher.Write(body)
@@ -5999,23 +6017,30 @@ func uploadPartsWithData(client *s3.Client, bucket, key string, sizes []int64, o
 	return uploadId, parts, data, nil
 }
 
-// completeMp completes the multipart upload with the given parts
-func completeMp(client *s3.Client, bucket, key, uploadId string, parts []types.Part) (*s3.CompleteMultipartUploadOutput, error) {
+// completeMp completes the multipart upload with the given parts. Of opts, only
+// withSSE applies.
+func completeMp(client *s3.Client, bucket, key, uploadId string, parts []types.Part, opts ...mpOpt) (*s3.CompleteMultipartUploadOutput, error) {
+	cfg := new(mpCfg)
+	for _, opt := range opts {
+		opt(cfg)
+	}
 	completed := make([]types.CompletedPart, 0, len(parts))
 	for _, part := range parts {
 		completed = append(completed, completedPartFromPart(part))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-	defer cancel()
-	return client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+	input := &s3.CompleteMultipartUploadInput{
 		Bucket:   &bucket,
 		Key:      &key,
 		UploadId: &uploadId,
 		MultipartUpload: &types.CompletedMultipartUpload{
 			Parts: completed,
 		},
-	})
+	}
+	cfg.sse.apply(input)
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return client.CompleteMultipartUpload(ctx, input)
 }
 
 // getPart sends a GetPart request and reads the part it returns
@@ -6159,4 +6184,22 @@ func overLimitTags(key string) []types.Tag {
 	}
 
 	return append(tags, types.Tag{Key: &key, Value: getPtr("value")})
+}
+
+// httpResponseErr returns the error that a response reports, as the SDK does,
+// or nil for a successful one.
+func httpResponseErr(resp *http.Response) error {
+	defer resp.Body.Close()
+	if resp.StatusCode < 300 {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	var apiErr smithy.GenericAPIError
+	if err := xml.Unmarshal(body, &apiErr); err != nil {
+		return fmt.Errorf("response with status %v: %s", resp.StatusCode, body)
+	}
+	return &apiErr
 }

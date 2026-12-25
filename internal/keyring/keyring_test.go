@@ -17,6 +17,7 @@ package keyring
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -114,6 +115,42 @@ func TestParseLabel(t *testing.T) {
 		_, err := Parse("one", []byte(file))
 		if err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("Parse(%q): %v, want an error starting with %q", file, err, want)
+		}
+	}
+}
+
+// An id is stored as text, next to what its key sealed.
+func TestIDText(t *testing.T) {
+	set, err := Parse("test", []byte(keyLine(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := set.First().ID()
+
+	text, err := id.MarshalText()
+	if err != nil || string(text) != id.String() || len(text) != 2*IDSize {
+		t.Fatalf("MarshalText = %q, %v, want %q", text, err, id)
+	}
+	for _, text := range []string{id.String(), strings.ToUpper(id.String())} {
+		var got ID
+		if err := got.UnmarshalText([]byte(text)); err != nil || got != id {
+			t.Errorf("UnmarshalText(%q) = %s, %v, want %s", text, got, err, id)
+		}
+	}
+
+	stored, err := json.Marshal(map[string]ID{"id": id})
+	if err != nil || string(stored) != `{"id":"`+id.String()+`"}` {
+		t.Fatalf("id in JSON = %s, %v", stored, err)
+	}
+	var read map[string]ID
+	if err := json.Unmarshal(stored, &read); err != nil || read["id"] != id {
+		t.Errorf("id from JSON = %v, %v, want %s", read, err, id)
+	}
+
+	for _, text := range []string{"", "0", "001122", "0011223", "0011223344", "0011223g", " 00112233", "00112233\n", "0x112233"} {
+		got := id
+		if err := got.UnmarshalText([]byte(text)); err == nil || got != id {
+			t.Errorf("UnmarshalText(%q) = %s, %v, want an error and the id as it was", text, got, err)
 		}
 	}
 }

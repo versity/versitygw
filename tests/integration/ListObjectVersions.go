@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
@@ -1282,5 +1283,55 @@ func ListObjectVersions_url_encoding(s *S3Conf) error {
 		})
 		cancel()
 		return checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgEncodingType, "gibberish"))
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
+// Every version keeps its own encryption, and is listed with the size of its
+// data, not of what is stored.
+func ListObjectVersions_sse(s *S3Conf) error {
+	testName := "ListObjectVersions_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		type version struct {
+			id   string
+			sse  objectSSE
+			data []byte
+		}
+		var versions []version
+		for _, size := range []int64{100, 100_000} {
+			err := forEachSSE(s, func(e objectSSE) error {
+				out, err := putObjectSSE(s3client, bucket, obj, size, e)
+				if err != nil {
+					return err
+				}
+				// the newest version is listed first
+				versions = append([]version{{getString(out.res.VersionId), e, out.data}}, versions...)
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: &bucket})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(out.Versions) != len(versions) {
+			return fmt.Errorf("expected %v versions, instead got %v", len(versions), len(out.Versions))
+		}
+		for i, v := range versions {
+			got := out.Versions[i]
+			if getString(got.VersionId) != v.id || aws.ToInt64(got.Size) != int64(len(v.data)) {
+				return fmt.Errorf("expected version %v of %v bytes, instead got %v of %v bytes",
+					v.id, len(v.data), getString(got.VersionId), aws.ToInt64(got.Size))
+			}
+			if err := checkObjectSSE(s3client, bucket, obj, v.id, v.data, v.sse); err != nil {
+				return fmt.Errorf("version %v: %w", i, err)
+			}
+		}
+		return nil
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }

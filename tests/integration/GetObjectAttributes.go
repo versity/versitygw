@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
@@ -369,4 +370,115 @@ func GetObjectAttributes_multipart_parts_count(s *S3Conf) error {
 
 func GetObjectAttributes_empty_version_id(s *S3Conf) error {
 	return testEmptyVersionId(s, "GetObjectAttributes_empty_version_id", http.MethodGet, "attributes", nil)
+}
+
+func GetObjectAttributes_sse(s *S3Conf) error {
+	testName := "GetObjectAttributes_sse"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		return forEachSSE(s, func(e objectSSE) error {
+			obj, size := "my-obj", int64(100_000)
+			put, err := putObjectSSE(s3client, bucket, obj, size, e)
+			if err != nil {
+				return err
+			}
+
+			input := &s3.GetObjectAttributesInput{
+				Bucket: &bucket,
+				Key:    &obj,
+				ObjectAttributes: []types.ObjectAttributes{
+					types.ObjectAttributesEtag,
+					types.ObjectAttributesObjectSize,
+				},
+			}
+			e.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.GetObjectAttributes(ctx, input)
+			cancel()
+			if err != nil {
+				return err
+			}
+
+			if out.ObjectSize == nil || *out.ObjectSize != size {
+				return fmt.Errorf("expected the object size to be %v, instead got %v", size, aws.ToInt64(out.ObjectSize))
+			}
+			if expected := strings.Trim(getString(put.res.ETag), `"`); getString(out.ETag) != expected {
+				return fmt.Errorf("expected the ETag to be %v, instead got %v", expected, getString(out.ETag))
+			}
+
+			// the checksum of a multipart upload is the one of its data
+			algo := types.ChecksumAlgorithmCrc32
+			uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj, []int64{size}, withSSE(e), withChecksum(algo))
+			if err != nil {
+				return err
+			}
+			if _, err := completeMp(s3client, bucket, obj, uploadId, parts, withSSE(e)); err != nil {
+				return err
+			}
+			expected, err := objectChecksum(algo, types.ChecksumTypeComposite, parts, data...)
+			if err != nil {
+				return err
+			}
+
+			input.ObjectAttributes = []types.ObjectAttributes{
+				types.ObjectAttributesObjectParts,
+				types.ObjectAttributesChecksum,
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+			out, err = s3client.GetObjectAttributes(ctx, input)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if out.Checksum == nil || getString(getObjectAttributesChecksum(out.Checksum, algo)) != expected {
+				return fmt.Errorf("expected the checksum to be %v, instead got %+v", expected, out.Checksum)
+			}
+			if out.ObjectParts == nil || aws.ToInt32(out.ObjectParts.TotalPartsCount) != 1 {
+				return fmt.Errorf("expected one part, instead got %+v", out.ObjectParts)
+			}
+			return nil
+		})
+	})
+}
+
+func GetObjectAttributes_sse_c_invalid_keys(s *S3Conf) error {
+	testName := "GetObjectAttributes_sse_c_invalid_keys"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		tests, err := sseCReadCases(s3client, bucket, s3err.ErrSSECIncorrectKey)
+		if err != nil {
+			return err
+		}
+		for _, test := range tests {
+			input := &s3.GetObjectAttributesInput{
+				Bucket:           &bucket,
+				Key:              &test.key,
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag},
+			}
+			test.sse.apply(input)
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := s3client.GetObjectAttributes(ctx, input)
+			cancel()
+			if err := checkApiErr(err, test.err); err != nil {
+				return fmt.Errorf("%v: %w", test.key, err)
+			}
+		}
+		return nil
+	})
+}
+
+func GetObjectAttributes_sse_unsupported_headers(s *S3Conf) error {
+	testName := "GetObjectAttributes_sse_unsupported_headers"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		if _, err := putObjects(s3client, []string{obj}, bucket); err != nil {
+			return err
+		}
+		return checkUnsupportedSSEHeaders(checkApiErr, func(ctx context.Context, opts ...func(*s3.Options)) error {
+			_, err := s3client.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{
+				Bucket:           &bucket,
+				Key:              &obj,
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag},
+			}, opts...)
+			return err
+		})
+	})
 }

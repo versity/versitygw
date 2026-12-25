@@ -47,6 +47,9 @@ var _ backend.Backend = &BackendMock{}
 //			DeleteBucketCorsFunc: func(contextMoqParam context.Context, bucket string) error {
 //				panic("mock out the DeleteBucketCors method")
 //			},
+//			DeleteBucketEncryptionFunc: func(contextMoqParam context.Context, bucket string) error {
+//				panic("mock out the DeleteBucketEncryption method")
+//			},
 //			DeleteBucketOwnershipControlsFunc: func(contextMoqParam context.Context, bucket string) error {
 //				panic("mock out the DeleteBucketOwnershipControls method")
 //			},
@@ -74,6 +77,9 @@ var _ backend.Backend = &BackendMock{}
 //			GetBucketCorsFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 //				panic("mock out the GetBucketCors method")
 //			},
+//			GetBucketEncryptionFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
+//				panic("mock out the GetBucketEncryption method")
+//			},
 //			GetBucketOwnershipControlsFunc: func(contextMoqParam context.Context, bucket string) (types.ObjectOwnership, error) {
 //				panic("mock out the GetBucketOwnershipControls method")
 //			},
@@ -88,6 +94,9 @@ var _ backend.Backend = &BackendMock{}
 //			},
 //			GetBucketWebsiteFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 //				panic("mock out the GetBucketWebsite method")
+//			},
+//			GetMultipartUploadEncryptionFunc: func(contextMoqParam context.Context, bucket string, key string, uploadID string) (types.ServerSideEncryption, string, error) {
+//				panic("mock out the GetMultipartUploadEncryption method")
 //			},
 //			GetObjectFunc: func(contextMoqParam context.Context, getObjectInput *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
 //				panic("mock out the GetObject method")
@@ -148,6 +157,9 @@ var _ backend.Backend = &BackendMock{}
 //			},
 //			PutBucketCorsFunc: func(contextMoqParam context.Context, bucket string, cors []byte) error {
 //				panic("mock out the PutBucketCors method")
+//			},
+//			PutBucketEncryptionFunc: func(contextMoqParam context.Context, bucket string, config []byte) error {
+//				panic("mock out the PutBucketEncryption method")
 //			},
 //			PutBucketOwnershipControlsFunc: func(contextMoqParam context.Context, bucket string, ownership types.ObjectOwnership) error {
 //				panic("mock out the PutBucketOwnershipControls method")
@@ -237,6 +249,9 @@ type BackendMock struct {
 	// DeleteBucketCorsFunc mocks the DeleteBucketCors method.
 	DeleteBucketCorsFunc func(contextMoqParam context.Context, bucket string) error
 
+	// DeleteBucketEncryptionFunc mocks the DeleteBucketEncryption method.
+	DeleteBucketEncryptionFunc func(contextMoqParam context.Context, bucket string) error
+
 	// DeleteBucketOwnershipControlsFunc mocks the DeleteBucketOwnershipControls method.
 	DeleteBucketOwnershipControlsFunc func(contextMoqParam context.Context, bucket string) error
 
@@ -264,6 +279,9 @@ type BackendMock struct {
 	// GetBucketCorsFunc mocks the GetBucketCors method.
 	GetBucketCorsFunc func(contextMoqParam context.Context, bucket string) ([]byte, error)
 
+	// GetBucketEncryptionFunc mocks the GetBucketEncryption method.
+	GetBucketEncryptionFunc func(contextMoqParam context.Context, bucket string) ([]byte, error)
+
 	// GetBucketOwnershipControlsFunc mocks the GetBucketOwnershipControls method.
 	GetBucketOwnershipControlsFunc func(contextMoqParam context.Context, bucket string) (types.ObjectOwnership, error)
 
@@ -278,6 +296,9 @@ type BackendMock struct {
 
 	// GetBucketWebsiteFunc mocks the GetBucketWebsite method.
 	GetBucketWebsiteFunc func(contextMoqParam context.Context, bucket string) ([]byte, error)
+
+	// GetMultipartUploadEncryptionFunc mocks the GetMultipartUploadEncryption method.
+	GetMultipartUploadEncryptionFunc func(contextMoqParam context.Context, bucket string, key string, uploadID string) (types.ServerSideEncryption, string, error)
 
 	// GetObjectFunc mocks the GetObject method.
 	GetObjectFunc func(contextMoqParam context.Context, getObjectInput *s3.GetObjectInput) (*s3.GetObjectOutput, error)
@@ -338,6 +359,9 @@ type BackendMock struct {
 
 	// PutBucketCorsFunc mocks the PutBucketCors method.
 	PutBucketCorsFunc func(contextMoqParam context.Context, bucket string, cors []byte) error
+
+	// PutBucketEncryptionFunc mocks the PutBucketEncryption method.
+	PutBucketEncryptionFunc func(contextMoqParam context.Context, bucket string, config []byte) error
 
 	// PutBucketOwnershipControlsFunc mocks the PutBucketOwnershipControls method.
 	PutBucketOwnershipControlsFunc func(contextMoqParam context.Context, bucket string, ownership types.ObjectOwnership) error
@@ -458,6 +482,13 @@ type BackendMock struct {
 			// Bucket is the bucket argument value.
 			Bucket string
 		}
+		// DeleteBucketEncryption holds details about calls to the DeleteBucketEncryption method.
+		DeleteBucketEncryption []struct {
+			// ContextMoqParam is the contextMoqParam argument value.
+			ContextMoqParam context.Context
+			// Bucket is the bucket argument value.
+			Bucket string
+		}
 		// DeleteBucketOwnershipControls holds details about calls to the DeleteBucketOwnershipControls method.
 		DeleteBucketOwnershipControls []struct {
 			// ContextMoqParam is the contextMoqParam argument value.
@@ -525,6 +556,13 @@ type BackendMock struct {
 			// Bucket is the bucket argument value.
 			Bucket string
 		}
+		// GetBucketEncryption holds details about calls to the GetBucketEncryption method.
+		GetBucketEncryption []struct {
+			// ContextMoqParam is the contextMoqParam argument value.
+			ContextMoqParam context.Context
+			// Bucket is the bucket argument value.
+			Bucket string
+		}
 		// GetBucketOwnershipControls holds details about calls to the GetBucketOwnershipControls method.
 		GetBucketOwnershipControls []struct {
 			// ContextMoqParam is the contextMoqParam argument value.
@@ -559,6 +597,17 @@ type BackendMock struct {
 			ContextMoqParam context.Context
 			// Bucket is the bucket argument value.
 			Bucket string
+		}
+		// GetMultipartUploadEncryption holds details about calls to the GetMultipartUploadEncryption method.
+		GetMultipartUploadEncryption []struct {
+			// ContextMoqParam is the contextMoqParam argument value.
+			ContextMoqParam context.Context
+			// Bucket is the bucket argument value.
+			Bucket string
+			// Key is the key argument value.
+			Key string
+			// UploadID is the uploadID argument value.
+			UploadID string
 		}
 		// GetObject holds details about calls to the GetObject method.
 		GetObject []struct {
@@ -713,6 +762,15 @@ type BackendMock struct {
 			Bucket string
 			// Cors is the cors argument value.
 			Cors []byte
+		}
+		// PutBucketEncryption holds details about calls to the PutBucketEncryption method.
+		PutBucketEncryption []struct {
+			// ContextMoqParam is the contextMoqParam argument value.
+			ContextMoqParam context.Context
+			// Bucket is the bucket argument value.
+			Bucket string
+			// Config is the config argument value.
+			Config []byte
 		}
 		// PutBucketOwnershipControls holds details about calls to the PutBucketOwnershipControls method.
 		PutBucketOwnershipControls []struct {
@@ -872,6 +930,7 @@ type BackendMock struct {
 	lockCreateMultipartUpload         sync.RWMutex
 	lockDeleteBucket                  sync.RWMutex
 	lockDeleteBucketCors              sync.RWMutex
+	lockDeleteBucketEncryption        sync.RWMutex
 	lockDeleteBucketOwnershipControls sync.RWMutex
 	lockDeleteBucketPolicy            sync.RWMutex
 	lockDeleteBucketTagging           sync.RWMutex
@@ -881,11 +940,13 @@ type BackendMock struct {
 	lockDeleteObjects                 sync.RWMutex
 	lockGetBucketAcl                  sync.RWMutex
 	lockGetBucketCors                 sync.RWMutex
+	lockGetBucketEncryption           sync.RWMutex
 	lockGetBucketOwnershipControls    sync.RWMutex
 	lockGetBucketPolicy               sync.RWMutex
 	lockGetBucketTagging              sync.RWMutex
 	lockGetBucketVersioning           sync.RWMutex
 	lockGetBucketWebsite              sync.RWMutex
+	lockGetMultipartUploadEncryption  sync.RWMutex
 	lockGetObject                     sync.RWMutex
 	lockGetObjectAcl                  sync.RWMutex
 	lockGetObjectAttributes           sync.RWMutex
@@ -906,6 +967,7 @@ type BackendMock struct {
 	lockNormalizeObjectKey            sync.RWMutex
 	lockPutBucketAcl                  sync.RWMutex
 	lockPutBucketCors                 sync.RWMutex
+	lockPutBucketEncryption           sync.RWMutex
 	lockPutBucketOwnershipControls    sync.RWMutex
 	lockPutBucketPolicy               sync.RWMutex
 	lockPutBucketTagging              sync.RWMutex
@@ -1220,6 +1282,42 @@ func (mock *BackendMock) DeleteBucketCorsCalls() []struct {
 	mock.lockDeleteBucketCors.RLock()
 	calls = mock.calls.DeleteBucketCors
 	mock.lockDeleteBucketCors.RUnlock()
+	return calls
+}
+
+// DeleteBucketEncryption calls DeleteBucketEncryptionFunc.
+func (mock *BackendMock) DeleteBucketEncryption(contextMoqParam context.Context, bucket string) error {
+	if mock.DeleteBucketEncryptionFunc == nil {
+		panic("BackendMock.DeleteBucketEncryptionFunc: method is nil but Backend.DeleteBucketEncryption was just called")
+	}
+	callInfo := struct {
+		ContextMoqParam context.Context
+		Bucket          string
+	}{
+		ContextMoqParam: contextMoqParam,
+		Bucket:          bucket,
+	}
+	mock.lockDeleteBucketEncryption.Lock()
+	mock.calls.DeleteBucketEncryption = append(mock.calls.DeleteBucketEncryption, callInfo)
+	mock.lockDeleteBucketEncryption.Unlock()
+	return mock.DeleteBucketEncryptionFunc(contextMoqParam, bucket)
+}
+
+// DeleteBucketEncryptionCalls gets all the calls that were made to DeleteBucketEncryption.
+// Check the length with:
+//
+//	len(mockedBackend.DeleteBucketEncryptionCalls())
+func (mock *BackendMock) DeleteBucketEncryptionCalls() []struct {
+	ContextMoqParam context.Context
+	Bucket          string
+} {
+	var calls []struct {
+		ContextMoqParam context.Context
+		Bucket          string
+	}
+	mock.lockDeleteBucketEncryption.RLock()
+	calls = mock.calls.DeleteBucketEncryption
+	mock.lockDeleteBucketEncryption.RUnlock()
 	return calls
 }
 
@@ -1555,6 +1653,42 @@ func (mock *BackendMock) GetBucketCorsCalls() []struct {
 	return calls
 }
 
+// GetBucketEncryption calls GetBucketEncryptionFunc.
+func (mock *BackendMock) GetBucketEncryption(contextMoqParam context.Context, bucket string) ([]byte, error) {
+	if mock.GetBucketEncryptionFunc == nil {
+		panic("BackendMock.GetBucketEncryptionFunc: method is nil but Backend.GetBucketEncryption was just called")
+	}
+	callInfo := struct {
+		ContextMoqParam context.Context
+		Bucket          string
+	}{
+		ContextMoqParam: contextMoqParam,
+		Bucket:          bucket,
+	}
+	mock.lockGetBucketEncryption.Lock()
+	mock.calls.GetBucketEncryption = append(mock.calls.GetBucketEncryption, callInfo)
+	mock.lockGetBucketEncryption.Unlock()
+	return mock.GetBucketEncryptionFunc(contextMoqParam, bucket)
+}
+
+// GetBucketEncryptionCalls gets all the calls that were made to GetBucketEncryption.
+// Check the length with:
+//
+//	len(mockedBackend.GetBucketEncryptionCalls())
+func (mock *BackendMock) GetBucketEncryptionCalls() []struct {
+	ContextMoqParam context.Context
+	Bucket          string
+} {
+	var calls []struct {
+		ContextMoqParam context.Context
+		Bucket          string
+	}
+	mock.lockGetBucketEncryption.RLock()
+	calls = mock.calls.GetBucketEncryption
+	mock.lockGetBucketEncryption.RUnlock()
+	return calls
+}
+
 // GetBucketOwnershipControls calls GetBucketOwnershipControlsFunc.
 func (mock *BackendMock) GetBucketOwnershipControls(contextMoqParam context.Context, bucket string) (types.ObjectOwnership, error) {
 	if mock.GetBucketOwnershipControlsFunc == nil {
@@ -1732,6 +1866,50 @@ func (mock *BackendMock) GetBucketWebsiteCalls() []struct {
 	mock.lockGetBucketWebsite.RLock()
 	calls = mock.calls.GetBucketWebsite
 	mock.lockGetBucketWebsite.RUnlock()
+	return calls
+}
+
+// GetMultipartUploadEncryption calls GetMultipartUploadEncryptionFunc.
+func (mock *BackendMock) GetMultipartUploadEncryption(contextMoqParam context.Context, bucket string, key string, uploadID string) (types.ServerSideEncryption, string, error) {
+	if mock.GetMultipartUploadEncryptionFunc == nil {
+		panic("BackendMock.GetMultipartUploadEncryptionFunc: method is nil but Backend.GetMultipartUploadEncryption was just called")
+	}
+	callInfo := struct {
+		ContextMoqParam context.Context
+		Bucket          string
+		Key             string
+		UploadID        string
+	}{
+		ContextMoqParam: contextMoqParam,
+		Bucket:          bucket,
+		Key:             key,
+		UploadID:        uploadID,
+	}
+	mock.lockGetMultipartUploadEncryption.Lock()
+	mock.calls.GetMultipartUploadEncryption = append(mock.calls.GetMultipartUploadEncryption, callInfo)
+	mock.lockGetMultipartUploadEncryption.Unlock()
+	return mock.GetMultipartUploadEncryptionFunc(contextMoqParam, bucket, key, uploadID)
+}
+
+// GetMultipartUploadEncryptionCalls gets all the calls that were made to GetMultipartUploadEncryption.
+// Check the length with:
+//
+//	len(mockedBackend.GetMultipartUploadEncryptionCalls())
+func (mock *BackendMock) GetMultipartUploadEncryptionCalls() []struct {
+	ContextMoqParam context.Context
+	Bucket          string
+	Key             string
+	UploadID        string
+} {
+	var calls []struct {
+		ContextMoqParam context.Context
+		Bucket          string
+		Key             string
+		UploadID        string
+	}
+	mock.lockGetMultipartUploadEncryption.RLock()
+	calls = mock.calls.GetMultipartUploadEncryption
+	mock.lockGetMultipartUploadEncryption.RUnlock()
 	return calls
 }
 
@@ -2480,6 +2658,46 @@ func (mock *BackendMock) PutBucketCorsCalls() []struct {
 	mock.lockPutBucketCors.RLock()
 	calls = mock.calls.PutBucketCors
 	mock.lockPutBucketCors.RUnlock()
+	return calls
+}
+
+// PutBucketEncryption calls PutBucketEncryptionFunc.
+func (mock *BackendMock) PutBucketEncryption(contextMoqParam context.Context, bucket string, config []byte) error {
+	if mock.PutBucketEncryptionFunc == nil {
+		panic("BackendMock.PutBucketEncryptionFunc: method is nil but Backend.PutBucketEncryption was just called")
+	}
+	callInfo := struct {
+		ContextMoqParam context.Context
+		Bucket          string
+		Config          []byte
+	}{
+		ContextMoqParam: contextMoqParam,
+		Bucket:          bucket,
+		Config:          config,
+	}
+	mock.lockPutBucketEncryption.Lock()
+	mock.calls.PutBucketEncryption = append(mock.calls.PutBucketEncryption, callInfo)
+	mock.lockPutBucketEncryption.Unlock()
+	return mock.PutBucketEncryptionFunc(contextMoqParam, bucket, config)
+}
+
+// PutBucketEncryptionCalls gets all the calls that were made to PutBucketEncryption.
+// Check the length with:
+//
+//	len(mockedBackend.PutBucketEncryptionCalls())
+func (mock *BackendMock) PutBucketEncryptionCalls() []struct {
+	ContextMoqParam context.Context
+	Bucket          string
+	Config          []byte
+} {
+	var calls []struct {
+		ContextMoqParam context.Context
+		Bucket          string
+		Config          []byte
+	}
+	mock.lockPutBucketEncryption.RLock()
+	calls = mock.calls.PutBucketEncryption
+	mock.lockPutBucketEncryption.RUnlock()
 	return calls
 }
 

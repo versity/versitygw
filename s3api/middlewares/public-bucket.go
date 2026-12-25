@@ -62,6 +62,8 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 			return s3err.GetAPIError(s3err.ErrAnonymousCopyObject)
 		case metrics.ActionCreateMultipartUpload:
 			return s3err.GetAPIError(s3err.ErrAnonymousCreateMp)
+		case metrics.ActionPutBucketEncryption:
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousPutBucketEncryption, "")
 		case metrics.ActionUploadPartCopy, metrics.ActionDeleteObjects:
 			// TODO: should be fixed with https://github.com/versity/versitygw/issues/1327
 			// TODO: should be fixed with https://github.com/versity/versitygw/issues/1338
@@ -82,6 +84,7 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 			}
 		}
 		actions := []auth.Action{action}
+		var encryption *auth.UploadEncryption
 
 		// An upload is authorized as s3:PutObject plus an action for each
 		// attribute it sets on the object, and the bucket has to grant
@@ -92,6 +95,15 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 				return err
 			}
 			actions = auth.ObjectUploadActions(ctx.Get("X-Amz-Tagging"), "", "", "")
+
+			sse, ssec, err := utils.ParseEncryptionHeaders(ctx)
+			if err == nil {
+				err = ssec.Validate()
+			}
+			if err != nil {
+				return err
+			}
+			encryption = auth.NewUploadEncryption(sse.Algorithm, sse.KMSKeyID, ssec.Algorithm)
 		case metrics.ActionPostObject:
 			// A POST upload is addressed to the bucket; the object it writes
 			// is named by the form's key field instead, which
@@ -117,7 +129,18 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 					return err
 				}
 				actions = auth.ObjectUploadActions(tagging, string(objLock.LegalHoldStatus), string(objLock.ObjectLockMode), "")
+
+				sse, ssec, err := utils.ParseEncryptionFields(parsed.Fields)
+				if err == nil {
+					err = ssec.Validate()
+				}
+				if err != nil {
+					return err
+				}
+				encryption = auth.NewUploadEncryption(sse.Algorithm, sse.KMSKeyID, ssec.Algorithm)
 			}
+		case metrics.ActionUploadPart, metrics.ActionCompleteMultipartUpload:
+			encryption = auth.NewMultipartEncryption(ctx.Query("uploadId"), utils.ExtractSSECHeaders(ctx).Algorithm)
 		case metrics.ActionGetPart:
 			// The actions a part is read with depend on its upload, which
 			// isn't looked up until the request is authorized: an anonymous
@@ -125,7 +148,16 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 			actions = []auth.Action{auth.GetObjectAction, auth.GetObjectVersionAction, auth.GetIncompleteUploadAction}
 		}
 
-		err := auth.VerifyPublicAccess(ctx, be, actions, permission, bucket, object)
+		// S3 lets only a signed request use a KMS key, whether the request or
+		// the bucket chooses it. Completing an upload uses none.
+		if err := encryption.Resolve(ctx.RequestCtx(), be, bucket, object); err != nil {
+			return err
+		}
+		if encryption.UsesKMS() && s3action != metrics.ActionCompleteMultipartUpload {
+			return s3err.GetInvalidArgumentErr(s3err.InvalidArgAnonymousKMSRequest, "")
+		}
+
+		err := auth.VerifyPublicAccess(ctx, be, actions, permission, bucket, object, encryption)
 		if err != nil {
 			if s3action == metrics.ActionHeadBucket {
 				// add the bucket region header for HeadBucket

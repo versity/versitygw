@@ -3333,6 +3333,51 @@ func S3IAMAccessControl_condition_signature_keys(s *S3Conf) error {
 	})
 }
 
+// S3IAMAccessControl_condition_encryption_keys covers the encryption
+// condition keys in an identity policy, which have the values that a bucket
+// policy sees: what the request asks for, the KMS key of the bucket for a
+// request that asks for no encryption, and for a part the encryption of its
+// multipart upload.
+func S3IAMAccessControl_condition_encryption_keys(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_encryption_keys"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		principal, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		usr := ssePolicyUser{
+			client: principal.client,
+			deny: func(condition json.RawMessage) error {
+				return putS3IAMUserPolicy(root, principal, "p", policyDoc(
+					accessStatement{Effect: "Allow", Action: "s3:*", Resource: []string{bucketArn(bucket), objectsArn(bucket)}},
+					accessStatement{Effect: "Deny", Action: actS3PutObject, Resource: objectsArn(bucket), Condition: condition},
+				))
+			},
+			denied: func(key string) s3err.S3Error {
+				return wantExplicitIdentityDeny(principal.arn, actS3PutObject, objectArn(bucket, key))
+			},
+		}
+
+		rootClient := s.GetClient()
+		err = checkSSEPolicyUser(s, rootClient, bucket, usr, false, func(u ssePolicyUpload) error {
+			_, err := putObjectSSE(u.client, bucket, u.key, 100, u.sse)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("PutObject: %w", err)
+		}
+		err = checkSSEPolicyUser(s, rootClient, bucket, usr, true, func(u ssePolicyUpload) error {
+			return uploadPartSSE(u.client, bucket, u.key, u.uploadId, 2, u.sse)
+		})
+		if err != nil {
+			return fmt.Errorf("UploadPart: %w", err)
+		}
+		return nil
+	})
+}
+
 // S3IAMAccessControl_condition_if_match_ignores_delete_objects covers the
 // batch delete. DeleteObjects carries one request-level header for the
 // whole batch and the gateway never applies it to any key, so letting it
