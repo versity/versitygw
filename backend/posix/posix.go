@@ -800,12 +800,13 @@ func (p *Posix) versioningEnabled() bool {
 	return p.versioningDir != ""
 }
 
-// validateVersionId checks if the input versionId is 'ulid' compatible
+// validateVersionId checks if the input versionId is 'null' or a valid 'ulid'.
+// The parsing is strict, as the lenient one accepts any 26 characters.
 func (p *Posix) validateVersionId(versionId string) error {
 	if versionId == "" || versionId == "null" {
 		return nil
 	}
-	_, err := ulid.Parse(versionId)
+	_, err := ulid.ParseStrict(versionId)
 	if err != nil {
 		return s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId)
 	}
@@ -2018,6 +2019,10 @@ func (p *Posix) ListObjectVersions(ctx context.Context, input *s3.ListObjectVers
 	err = p.doesBucketExist(bucket)
 	if err != nil {
 		return s3response.ListVersionsResult{}, err
+	}
+
+	if err := p.validateVersionId(versionIdMarker); err != nil {
+		return s3response.ListVersionsResult{}, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionIdMarker, versionIdMarker)
 	}
 
 	results, err := backend.WalkVersions(ctx, p.bucketFS(bucket), prefix, delim, keyMarker, versionIdMarker, max,

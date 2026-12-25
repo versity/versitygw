@@ -17,7 +17,10 @@ package integration
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"slices"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -216,6 +219,59 @@ func ListObjectVersions_negative_max_keys(s *S3Conf) error {
 		cancel()
 		return checkApiErr(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgNegativeMaxKeys, "-123"))
 	}, withLock())
+}
+
+// ListObjectVersions_invalid_version_id_marker verifies that a version-id-marker
+// that can't be a version id is rejected in any bucket, whether or not the key
+// marker exists and with nothing to list. The requests are sent by hand to check
+// the argument name and value of the error.
+func ListObjectVersions_invalid_version_id_marker(s *S3Conf) error {
+	testName := "ListObjectVersions_invalid_version_id_marker"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		_, err := putObjects(s3client, []string{obj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		for i, test := range []struct {
+			keyMarker       string
+			versionIdMarker string
+			maxKeys         string
+		}{
+			{obj, "invalid", "1000"},
+			{obj, "NULL", "1000"},
+			// the length of a version id, but not its characters
+			{obj, "0!!!!!!!!!!!!!!!!!!!!!!!!!", "1000"},
+			{"non-existing-obj", "invalid", "1000"},
+			{obj, "invalid", "0"},
+		} {
+			query := url.Values{
+				"versions":          {""},
+				"key-marker":        {test.keyMarker},
+				"version-id-marker": {test.versionIdMarker},
+				"max-keys":          {test.maxKeys},
+			}
+			req, err := createSignedReq(http.MethodGet, s.endpoint,
+				fmt.Sprintf("%v?%v", bucket, query.Encode()), s.awsID, s.awsSecret,
+				"s3", s.awsRegion, "", nil, time.Now(), nil)
+			if err != nil {
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+
+			err = checkHTTPResponseApiErr(resp, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionIdMarker, test.versionIdMarker))
+			if err != nil {
+				return fmt.Errorf("test case %d failed: %w", i, err)
+			}
+		}
+
+		return nil
+	})
 }
 
 func ListObjectVersions_max_keys_0(s *S3Conf) error {

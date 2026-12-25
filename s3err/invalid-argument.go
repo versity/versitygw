@@ -58,6 +58,7 @@ const (
 	InvalidArgTaggingDirective
 	InvalidArgVersionId
 	InvalidArgEmptyVersionId
+	InvalidArgVersionIdMarker
 	InvalidArgChecksumPart
 	InvalidArgMissingUploadId
 	InvalidArgUploadIdMarker
@@ -252,6 +253,10 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 	InvalidArgEmptyVersionId: {
 		Description:  "Version id cannot be the empty string",
 		ArgumentName: "versionId",
+	},
+	InvalidArgVersionIdMarker: {
+		Description:  "Invalid version id specified",
+		ArgumentName: "version-id-marker",
 	},
 	InvalidArgEmptyETag: {
 		Description:  "The value provided for the ETag field cannot be empty for this API.",
