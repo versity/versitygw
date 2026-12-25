@@ -15,6 +15,7 @@
 package httpctx
 
 import (
+	"context"
 	"strings"
 	"unsafe"
 
@@ -22,22 +23,28 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// Ctx is the request context of the gateway servers, created by
-// fiber.NewWithCustomCtx(NewCtx). Fiber normalizes every path it routes as
-// RFC 3986 Section 6.2.2 describes: it decodes the escapes of unreserved
-// characters and removes the "." and ".." segments, and DefaultCtx.Path
-// returns that normalized path, an override included. An S3 path names a
-// bucket and an object key, and S3 takes the key as it is: "a/../b",
-// "x/." and "a%41" are keys of their own. Ctx keeps a path set by Path as
-// it is and has fiber route routePath of it instead, and Params maps the
-// route parameters fiber cuts from routePath back to it.
+// Ctx is the request context of the gateway servers, created by the app of
+// NewApp. Fiber normalizes every path it routes as RFC 3986 Section 6.2.2
+// describes: it decodes the escapes of unreserved characters and removes the
+// "." and ".." segments, and DefaultCtx.Path returns that normalized path,
+// an override included. An S3 path names a bucket and an object key, and S3
+// takes the key as it is: "a/../b", "x/." and "a%41" are keys of their own.
+// Ctx keeps a path set by Path as it is and has fiber route routePath of it
+// instead, and Params maps the route parameters fiber cuts from routePath
+// back to it.
 type Ctx struct {
 	*fiber.DefaultCtx
 	path    string
 	hasPath bool
+	open    *openRequests
+	// parent is the context of open when the request started. Context must
+	// not look it up again, or a request that outlives a shutdown could get
+	// the live context of an app that is served again.
+	parent context.Context
 }
 
-// NewCtx returns a new Ctx of app.
+// NewCtx returns a new Ctx of app, for an app that serves no requests itself.
+// Its Context is never canceled: the app of a server is created with NewApp.
 func NewCtx(app *fiber.App) fiber.CustomCtx {
 	return &Ctx{DefaultCtx: fiber.NewDefaultCtx(app)}
 }
@@ -46,6 +53,9 @@ func NewCtx(app *fiber.App) fiber.CustomCtx {
 func (c *Ctx) Reset(fctx *fasthttp.RequestCtx) {
 	c.DefaultCtx.Reset(fctx)
 	c.path, c.hasPath = "", false
+	if c.open != nil {
+		c.parent = c.open.context()
+	}
 }
 
 // Path returns the path set by the last override, or fiber's normalized

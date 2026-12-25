@@ -21,6 +21,7 @@ package cumiddleware
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/versity/versitygw/internal/httpctx"
 )
 
 // tokenWithBufSize constructs a valid cuObj RDMA token per the
@@ -74,10 +76,11 @@ func TestCuObjMiddlewareNoHeadersPassesThrough(t *testing.T) {
 }
 
 func TestCuObjMiddlewareTokenWithContentLength(t *testing.T) {
-	app := fiber.New()
+	app := httpctx.NewApp(fiber.Config{})
 	app.Use("*", CuObjMiddleware)
 	app.Post("/", func(ctx fiber.Ctx) error {
-		rctx := ctx.RequestCtx()
+		// the context versitygw calls the backend with
+		rctx := ctx.Context()
 		descr, ok := GetRDMADescriptor(rctx)
 		assert.True(t, ok)
 		token := tokenWithBufSize(0x1122334455667788, 0x2000)
@@ -137,17 +140,27 @@ func TestCuObjMiddlewareMalformedTokenRejected(t *testing.T) {
 }
 
 func TestSetRDMAReplyHeader(t *testing.T) {
-	app := fiber.New()
-	app.Post("/", func(ctx fiber.Ctx) error {
-		SetRDMAReplyHeader(ctx.RequestCtx(), http.StatusOK, 65536)
-		return ctx.SendStatus(http.StatusOK)
-	})
+	for _, tt := range []struct {
+		name string
+		ctx  func(fiber.Ctx) context.Context
+	}{
+		{"backend context", func(ctx fiber.Ctx) context.Context { return ctx.Context() }},
+		{"fasthttp context", func(ctx fiber.Ctx) context.Context { return ctx.RequestCtx() }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			app := httpctx.NewApp(fiber.Config{})
+			app.Post("/", func(ctx fiber.Ctx) error {
+				SetRDMAReplyHeader(tt.ctx(ctx), http.StatusOK, 65536)
+				return ctx.SendStatus(http.StatusOK)
+			})
 
-	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	resp, err := app.Test(req)
-	assert.NoError(t, err)
-	assert.Equal(t, "200", resp.Header.Get(HeaderRDMAReply))
-	assert.Equal(t, "65536", resp.Header.Get(HeaderRDMABytesTransferred))
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			resp, err := app.Test(req)
+			assert.NoError(t, err)
+			assert.Equal(t, "200", resp.Header.Get(HeaderRDMAReply))
+			assert.Equal(t, "65536", resp.Header.Get(HeaderRDMABytesTransferred))
+		})
+	}
 }
 
 func TestSetRDMAReplyHeaderNoopForNonFasthttpContext(t *testing.T) {

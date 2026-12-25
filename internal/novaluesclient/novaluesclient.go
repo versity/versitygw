@@ -18,26 +18,24 @@
 // policy rather than an HTTP client; internal/azblobclient uses it that way
 // for the Azure SDK.
 //
-// The gateway hands backends the *fasthttp.RequestCtx of the request, and
-// fasthttp resets and reuses it for the next request once the handler
-// returns, so its Value must not be called after that (#2309). net/http
-// reads the request's context on connection goroutines that can outlive the
-// call: the read loop unregisters the request's context from its parent
-// after the response body is done, which looks the parent up with Value,
-// and a dial it started keeps going after another connection served the
-// request.
+// The gateway hands backends a context with the values of the request's
+// *fasthttp.RequestCtx (see httpctx.Ctx.Context), and fasthttp resets and
+// reuses that for the next request once the response is sent, so its Value
+// must not be called after that (#2309). net/http reads the request's
+// context on connection goroutines that can outlive the call: the read loop
+// unregisters the request's context from its parent after the response body
+// is done, which looks the parent up with Value, and a dial it started keeps
+// going after another connection served the request.
 //
 // The wrapper and the azblobclient policy rely on the following:
 //
-//   - Done and Err of the parent still reach the RequestCtx after the call
-//     returns. That is safe only because fasthttp never resets ctx.s and
-//     s.done is atomic (fasthttp v1.77 server.go); re-check this when
-//     bumping fasthttp.
+//   - Done and Err of the parent are still called after the call returns.
+//     That is safe because they are those of the server's context, not of
+//     the RequestCtx.
 //   - The context net/http derives for a request cannot find a cancelable
-//     ancestor through Value, so it does not register with one and
-//     context.Cause of the parent is not propagated to it. Neither changes
-//     anything today: the root is the RequestCtx, which is not a cancelCtx,
-//     so net/http already forwarded cancellation with a goroutine.
+//     ancestor through Value, so it does not register with one, but forwards
+//     the cancellation with a goroutine, and context.Cause of the parent is
+//     not propagated to it. The gateway sets no cause.
 //   - Request-context values are not needed inside net/http. The one
 //     exception, an httptrace.ClientTrace, is carried over. If SDK metrics
 //     are ever enabled, smithy-go's trace hooks capture the request context

@@ -19,9 +19,10 @@ package cumiddleware
 // them as fasthttp user-values so the backend can detect RDMA-accelerated
 // requests.
 //
-// Important: versitygw passes ctx.RequestCtx() (*fasthttp.RequestCtx) to the
-// backend, not the fiber.Ctx or any context.WithValue wrapper. Values must
-// therefore be stored via RequestCtx.SetUserValue (string key) so that
+// Important: versitygw passes ctx.Context() to the backend, which has the
+// values of the request's *fasthttp.RequestCtx (see httpctx.Ctx.Context), not
+// the fiber.Ctx or any context.WithValue wrapper. Values must therefore be
+// stored via RequestCtx.SetUserValue (string key) so that
 // context.Context.Value(stringKey) retrieves them correctly.
 
 import (
@@ -32,14 +33,14 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/valyala/fasthttp"
 
+	"github.com/versity/versitygw/internal/httpctx"
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
 )
 
 // String keys used for fasthttp user-value storage.
-// Must be string constants so *fasthttp.RequestCtx.Value(key) finds them.
+// Must be string constants so the Value of the request's context finds them.
 const (
 	localKeyRDMADescr       = "cuobj.rdma.descr"
 	localKeyRDMASize        = "cuobj.rdma.size"
@@ -101,8 +102,8 @@ func CuObjMiddleware(ctx fiber.Ctx) error {
 		return ctx.Next()
 	}
 
-	// Store directly on the underlying fasthttp RequestCtx so values survive
-	// the ctx.RequestCtx() call the versitygw controller uses to invoke the backend.
+	// Store directly on the underlying fasthttp RequestCtx, whose values the
+	// ctx.Context() the versitygw controller invokes the backend with has too.
 	rctx := ctx.RequestCtx()
 
 	// The descriptor
@@ -237,10 +238,10 @@ func GetRDMARemoteStart(ctx context.Context) uint64 {
 // HeaderRDMABytesTransferred (byte count) response headers, signaling to the
 // client that the transfer was completed via RDMA rather than the HTTP body.
 // Call only after the RDMA transfer has actually succeeded. ctx must be the
-// same *fasthttp.RequestCtx handed to the backend by versitygw; it is a no-op
-// otherwise (e.g. in unit tests without an HTTP layer).
+// same context handed to the backend by versitygw; it is a no-op otherwise
+// (e.g. in unit tests without an HTTP layer).
 func SetRDMAReplyHeader(ctx context.Context, rdmaStatus int, transferredBytes int64) {
-	rctx, ok := ctx.(*fasthttp.RequestCtx)
+	rctx, ok := httpctx.RequestCtx(ctx)
 	if !ok {
 		return
 	}

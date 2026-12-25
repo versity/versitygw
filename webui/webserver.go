@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/etag"
@@ -30,6 +31,8 @@ import (
 	"github.com/versity/versitygw/internal/clientip"
 	"github.com/versity/versitygw/internal/netutil"
 )
+
+const shutDownDuration = time.Second * 10
 
 // ServerConfig holds the server configuration
 type ServerConfig struct {
@@ -310,9 +313,10 @@ func (s *Server) ServeMultiPort(ports []string) error {
 	})
 }
 
-// Shutdown gracefully shuts down the server
+// Shutdown stops accepting connections and waits up to shutDownDuration for
+// the open requests to finish.
 func (s *Server) Shutdown() error {
-	return s.app.Shutdown()
+	return s.app.ShutdownWithTimeout(shutDownDuration)
 }
 
 // MountOn registers the WebUI routes on an existing Fiber app at the given path prefix.
