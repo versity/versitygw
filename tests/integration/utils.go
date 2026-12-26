@@ -3438,10 +3438,11 @@ func createObjVersions(client *s3.Client, bucket, object string, count int, opts
 	return versions, nil
 }
 
-// putNoncurrentNullVersion puts v1 with versioning enabled, replaces it with
-// the null version while versioning is suspended, and puts v3 with versioning
-// enabled again, archiving the null version. Versioning is left suspended.
-// It returns the versions expected after a suspended delete: v3, then v1.
+// putNoncurrentNullVersion puts v1 with versioning enabled, the null version
+// while versioning is suspended, and v3 with versioning enabled again, which
+// archives the null version. It then switches versioning back to suspended for
+// the delete that follows and returns the versions expected after that delete:
+// v3, then v1.
 func putNoncurrentNullVersion(client *s3.Client, bucket, obj string) ([]types.ObjectVersion, error) {
 	if err := putBucketVersioningStatus(client, bucket, types.BucketVersioningStatusEnabled); err != nil {
 		return nil, err
@@ -3743,7 +3744,7 @@ func checkSuspendedDeleteNullVersion(client *s3.Client, bucket, obj string, vers
 	}
 	if !compareDelMarkers(delMarkers, res.DeleteMarkers) {
 		return fmt.Errorf("expected the delete markers to be %v, instead got %v",
-			delMarkers, res.DeleteMarkers)
+			sprintDelMarkers(delMarkers), sprintDelMarkers(res.DeleteMarkers))
 	}
 
 	ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
@@ -3757,15 +3758,19 @@ func checkSuspendedDeleteNullVersion(client *s3.Client, bucket, obj string, vers
 		return err
 	}
 
+	// With MaxKeys 1 each of the three entries takes its own page: the null
+	// delete marker, then v3 and v1.
+	wantPages := len(versions) + 1
 	var keyMarker, versionIdMarker *string
 	var versionIds, markerIds []string
 	for page := 1; ; page++ {
-		if page > 3 {
-			return fmt.Errorf("expected the version listing to finish after 3 pages")
+		if page > wantPages {
+			return fmt.Errorf("expected the version listing to finish within %d pages, got page %d",
+				wantPages, page)
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		res, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		out, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 			Bucket:          &bucket,
 			Prefix:          &obj,
 			MaxKeys:         getPtr(int32(1)),
@@ -3777,23 +3782,31 @@ func checkSuspendedDeleteNullVersion(client *s3.Client, bucket, obj string, vers
 			return fmt.Errorf("page %d: %w", page, err)
 		}
 
-		for _, v := range res.Versions {
+		for _, v := range out.Versions {
 			versionIds = append(versionIds, getString(v.VersionId))
 		}
-		for _, dm := range res.DeleteMarkers {
+		for _, dm := range out.DeleteMarkers {
 			markerIds = append(markerIds, getString(dm.VersionId))
 		}
-		if res.IsTruncated == nil {
+		if out.IsTruncated == nil {
 			return fmt.Errorf("page %d: expected IsTruncated to be set", page)
 		}
-		if !*res.IsTruncated {
-			if page != 3 {
-				return fmt.Errorf("expected the listing to finish on page 3, finished on page %d", page)
+		if !*out.IsTruncated {
+			if page != wantPages {
+				return fmt.Errorf("expected the listing to finish after %d pages, finished after %d",
+					wantPages, page)
 			}
 			break
 		}
 
-		keyMarker, versionIdMarker = res.NextKeyMarker, res.NextVersionIdMarker
+		if out.NextKeyMarker == nil || out.NextVersionIdMarker == nil {
+			return fmt.Errorf("page %d: expected the next markers to be set", page)
+		}
+		if keyMarker != nil && versionIdMarker != nil &&
+			*out.NextKeyMarker == *keyMarker && *out.NextVersionIdMarker == *versionIdMarker {
+			return fmt.Errorf("page %d: expected the next markers to advance", page)
+		}
+		keyMarker, versionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker
 	}
 
 	if len(versionIds) != 2 || versionIds[0] != getString(versions[0].VersionId) ||
@@ -4281,6 +4294,19 @@ func sprintVersions(objects []types.ObjectVersion) string {
 	names := make([]string, len(objects))
 	for i, obj := range objects {
 		names[i] = fmt.Sprintf("%v/%v", *obj.Key, obj.VersionId)
+	}
+
+	return strings.Join(names, ",")
+}
+
+func sprintDelMarkers(markers []types.DeleteMarkerEntry) string {
+	if len(markers) == 0 {
+		return ""
+	}
+
+	names := make([]string, len(markers))
+	for i, marker := range markers {
+		names[i] = fmt.Sprintf("%v/%v", getString(marker.Key), getString(marker.VersionId))
 	}
 
 	return strings.Join(names, ",")
