@@ -77,7 +77,7 @@ func VerifyPresignedV4Signature(root RootUserConfig, iam auth.IAMService, region
 		utils.ContextKeyAccount.Set(ctx, account)
 
 		var contentLength int64
-		contentLengthStr := ctx.Get("Content-Length")
+		contentLengthStr := contentLengthHeader(ctx)
 		if contentLengthStr != "" {
 			contentLength, err = strconv.ParseInt(contentLengthStr, 10, 64)
 			//TODO: not sure if InvalidRequest should be returned in this case

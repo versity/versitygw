@@ -695,6 +695,38 @@ func UploadPart_plain_body_with_decoded_length(s *S3Conf) error {
 	})
 }
 
+func UploadPart_missing_content_length(s *S3Conf) error {
+	testName := "UploadPart_missing_content_length"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		object := "my-obj"
+		mp, err := createMp(s3client, bucket, object)
+		if err != nil {
+			return err
+		}
+
+		path := fmt.Sprintf("%s/%s?partNumber=1&uploadId=%s", bucket, object, *mp.UploadId)
+		if err := checkMissingContentLength(s, s3client, bucket, path); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+			Bucket:   &bucket,
+			Key:      &object,
+			UploadId: mp.UploadId,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(out.Parts) != 0 {
+			return fmt.Errorf("expected the rejected uploads to leave no part, got %v", len(out.Parts))
+		}
+
+		return nil
+	})
+}
+
 func UploadPart_data_integrity_etag(s *S3Conf) error {
 	testName := "UploadPart_data_integrity_etag"
 	partNumber := int32(1)

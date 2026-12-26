@@ -19,6 +19,7 @@ import (
 	"io"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/cumiddleware"
 	"github.com/versity/versitygw/s3api/utils"
 )
 
@@ -97,4 +98,28 @@ func requestBodyReader(ctx fiber.Ctx) io.Reader {
 	// a body that is not streamed was read whole before the handlers ran,
 	// and an absent one reads as empty
 	return bytes.NewReader(ctx.Request().Body())
+}
+
+// contentLengthHeader returns the Content-Length the client sent, or an empty
+// string if it sent none. fasthttp reports "0" for a request with neither
+// Content-Length nor Transfer-Encoding, so a "0" is looked up in the headers
+// as they were received.
+func contentLengthHeader(ctx fiber.Ctx) string {
+	length := ctx.Get("Content-Length")
+	if length != "0" {
+		return length
+	}
+	// an RDMA upload has no HTTP body and may leave the header out
+	if _, ok := cumiddleware.GetRDMADescriptor(ctx.RequestCtx()); ok {
+		return length
+	}
+
+	for line := range bytes.Lines(ctx.Request().Header.RawHeaders()) {
+		name, _, _ := bytes.Cut(line, []byte(":"))
+		if bytes.EqualFold(name, []byte("Content-Length")) {
+			return length
+		}
+	}
+
+	return ""
 }

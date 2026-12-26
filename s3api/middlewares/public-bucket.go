@@ -164,6 +164,9 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 				})
 
 				return err
+			} else if contentLengthHeader(ctx) == "" {
+				// Content-Length has to be set for data uploads: PutObject, UploadPart
+				return s3err.GetAPIError(s3err.ErrMissingContentLength)
 			} else if utils.IsUnsignedPaylod(payloadHash) {
 				// for UNSIGNED-PAYLOD simply store the body reader in context locals
 				utils.ContextKeyBodyReader.Set(ctx, requestBodyStream(ctx))
