@@ -155,3 +155,33 @@ type ListRoleTagsResult struct {
 	IsTruncated bool
 	Marker      string `xml:",omitempty"`
 }
+
+type ListAttachedRolePoliciesResponse struct {
+	XMLName          xml.Name                       `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListAttachedRolePoliciesResponse"`
+	Result           ListAttachedRolePoliciesResult `xml:"ListAttachedRolePoliciesResult"`
+	ResponseMetadata ResponseMetadata
+}
+
+func (r *ListAttachedRolePoliciesResponse) SetRequestID(requestID string) {
+	r.ResponseMetadata.RequestID = requestID
+}
+
+type ListAttachedRolePoliciesResult struct {
+	AttachedPolicies struct{} // Emit the empty <AttachedPolicies/> element.
+	IsTruncated      bool
+}
+
+type ListInstanceProfilesForRoleResponse struct {
+	XMLName          xml.Name                          `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListInstanceProfilesForRoleResponse"`
+	Result           ListInstanceProfilesForRoleResult `xml:"ListInstanceProfilesForRoleResult"`
+	ResponseMetadata ResponseMetadata
+}
+
+func (r *ListInstanceProfilesForRoleResponse) SetRequestID(requestID string) {
+	r.ResponseMetadata.RequestID = requestID
+}
+
+type ListInstanceProfilesForRoleResult struct {
+	InstanceProfiles struct{} // Emit the empty <InstanceProfiles/> element.
+	IsTruncated      bool
+}

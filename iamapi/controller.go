@@ -243,6 +243,23 @@ func (c IAMApiController) UpdateUser(ctx fiber.Ctx) (*Response, error) {
 	}}, nil
 }
 
+func (c IAMApiController) ListGroupsForUser(ctx fiber.Ctx) (*Response, error) {
+	userName, err := iamutil.GetUserName(ctx, "ListGroupsForUser", iamutil.MaxUserLookupLen, iamerr.MissingValue("userName"))
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := iamutil.ParseMaxItems(ctx, "ListGroupsForUser"); err != nil {
+		return nil, err
+	}
+
+	if _, err := c.store.GetUser(ctx.Context(), userName); err != nil {
+		return nil, err
+	}
+
+	return &Response{Data: &types.ListGroupsForUserResponse{}}, nil
+}
+
 // TagUser adds or replaces tags on an existing user. AWS validates the
 // request in full before it ever looks the user up, so a malformed tag on a
 // non-existent user reports the tag error, not NoSuchEntity.
@@ -831,6 +848,46 @@ func (c IAMApiController) UpdateAssumeRolePolicy(ctx fiber.Ctx) (*Response, erro
 	}
 
 	return &Response{Data: &types.UpdateAssumeRolePolicyResponse{}}, nil
+}
+
+func (c IAMApiController) ListAttachedRolePolicies(ctx fiber.Ctx) (*Response, error) {
+	roleName, err := iamutil.GetRoleName(ctx, "ListAttachedRolePolicies", iamutil.MaxRoleNameLen, iamerr.MissingValue("roleName"))
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := iamutil.ParseMaxItems(ctx, "ListAttachedRolePolicies"); err != nil {
+		return nil, err
+	}
+
+	if pathPrefix, _ := iamutil.RequestParam(ctx, "PathPrefix"); pathPrefix != "" {
+		if err := iamutil.ValidatePathPrefix(pathPrefix); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := c.store.GetRole(ctx.Context(), roleName); err != nil {
+		return nil, err
+	}
+
+	return &Response{Data: &types.ListAttachedRolePoliciesResponse{}}, nil
+}
+
+func (c IAMApiController) ListInstanceProfilesForRole(ctx fiber.Ctx) (*Response, error) {
+	roleName, err := iamutil.GetRoleName(ctx, "ListInstanceProfilesForRole", iamutil.MaxRoleNameLen, iamerr.MissingValue("roleName"))
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := iamutil.ParseMaxItems(ctx, "ListInstanceProfilesForRole"); err != nil {
+		return nil, err
+	}
+
+	if _, err := c.store.GetRole(ctx.Context(), roleName); err != nil {
+		return nil, err
+	}
+
+	return &Response{Data: &types.ListInstanceProfilesForRoleResponse{}}, nil
 }
 
 // TagRole adds or replaces tags on an existing role.

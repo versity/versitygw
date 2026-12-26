@@ -1469,6 +1469,58 @@ func TestIAMApiControllerDeleteUserPolicyConflict(t *testing.T) {
 
 const validTrustPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}`
 
+func TestIAMApiControllerEmptyAssociationLists(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	create := doIAMAction(t, server, url.Values{"Action": {"CreateUser"}, "UserName": {"alice"}})
+	if body := readBody(t, create); create.StatusCode != http.StatusOK {
+		t.Fatalf("CreateUser status = %d, body=%s", create.StatusCode, body)
+	}
+	createAssumeRoleTestRole(t, server, "demo", validTrustPolicy, nil)
+
+	for _, tc := range []struct {
+		action, param, name, collection string
+		missing                         iamerr.Error
+	}{
+		{"ListGroupsForUser", "UserName", "alice", "Groups", iamerr.NoSuchEntityUser("missing")},
+		{"ListAttachedRolePolicies", "RoleName", "demo", "AttachedPolicies", iamerr.NoSuchEntityRole("missing")},
+		{"ListInstanceProfilesForRole", "RoleName", "demo", "InstanceProfiles", iamerr.NoSuchEntityRole("missing")},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			params := url.Values{"Action": {tc.action}, tc.param: {tc.name}, "MaxItems": {"1"}}
+			if tc.action == "ListAttachedRolePolicies" {
+				params.Set("PathPrefix", "")
+			}
+			resp := doIAMAction(t, server, params)
+			body := readBody(t, resp)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, body=%s", resp.StatusCode, body)
+			}
+
+			empty := fmt.Sprintf("<%s></%s>", tc.collection, tc.collection)
+			if !strings.Contains(body, empty) && !strings.Contains(body, "<"+tc.collection+"/>") {
+				t.Fatalf("expected an empty %s list: %s", tc.collection, body)
+			}
+			if !strings.Contains(body, "<IsTruncated>false</IsTruncated>") {
+				t.Fatalf("expected IsTruncated=false: %s", body)
+			}
+
+			params.Set("MaxItems", "0")
+			requireIAMError(t, doIAMAction(t, server, params), http.StatusBadRequest, "Sender", "ValidationError", iamerr.GetAPIError(iamerr.ErrMaxItemsTooLow).Message)
+			params.Del("MaxItems")
+
+			params.Set(tc.param, "missing")
+			requireIAMError(t, doIAMAction(t, server, params), http.StatusNotFound, "Sender", "NoSuchEntity", tc.missing.Message)
+		})
+	}
+
+	invalid := doIAMAction(t, server, url.Values{
+		"Action":     {"ListAttachedRolePolicies"},
+		"RoleName":   {"demo"},
+		"PathPrefix": {"invalid"},
+	})
+	requireIAMError(t, invalid, http.StatusBadRequest, "Sender", "ValidationError", iamerr.GetAPIError(iamerr.ErrInvalidPathPrefix).Message)
+}
+
 func TestIAMApiControllerRoleLifecycle(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 
