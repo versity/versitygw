@@ -189,14 +189,14 @@ func resourceForAction(ctx fiber.Ctx, store iamutil.IdentityStore, action string
 	case "GetUser", "CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys":
 		return callerOrNamedUserResource(ctx, store)
 	case "DeleteUser", "UpdateUser", "PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy",
-		"ListUserPolicies", "TagUser", "UntagUser", "ListUserTags":
+		"ListUserPolicies", "ListGroupsForUser", "TagUser", "UntagUser", "ListUserTags":
 		return existingUserResource(ctx, store)
 	case "GetAccessKeyLastUsed":
 		return accessKeyOwnerResource(ctx, store)
 	case "CreateRole":
 		return newRoleResource(ctx), nil, nil
 	case "GetRole", "DeleteRole", "UpdateAssumeRolePolicy", "PutRolePolicy", "GetRolePolicy", "DeleteRolePolicy", "ListRolePolicies",
-		"TagRole", "UntagRole", "ListRoleTags":
+		"ListAttachedRolePolicies", "ListInstanceProfilesForRole", "TagRole", "UntagRole", "ListRoleTags":
 		return existingRoleResource(ctx, store)
 	case "CreateOpenIDConnectProvider":
 		return newOIDCProviderResource(ctx, oidcPolicy), nil, nil

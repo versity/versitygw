@@ -439,6 +439,39 @@ func TestVerifyIAMPolicySessionPolicyCanOnlyNarrowRolePermissions(t *testing.T) 
 		"User: arn:aws:sts::000000000000:assumed-role/role-b/my-session is not authorized to perform: iam:CreateUser because no identity-based policy allows the iam:CreateUser action")
 }
 
+func TestVerifyIAMPolicyAssociationListsResourceScoped(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	access, secret := createTestUserWithAccessKey(t, server, "alice", `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow",
+			"Action": ["iam:ListGroupsForUser", "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole"],
+			"Resource": ["arn:aws:iam::000000000000:user/alice", "arn:aws:iam::000000000000:role/team/demo"]
+		}]
+	}`)
+	createAssumeRoleTestRole(t, server, "demo", validTrustPolicy, url.Values{"Path": {"/team/"}})
+
+	for _, tc := range []struct{ action, param, name string }{
+		{"ListGroupsForUser", "UserName", "alice"},
+		{"ListAttachedRolePolicies", "RoleName", "demo"},
+		{"ListInstanceProfilesForRole", "RoleName", "demo"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			params := url.Values{"Action": {tc.action}, tc.param: {tc.name}}
+			allowed := doSignedIAMActionAs(t, server, access, secret, "", params)
+			if body := readBody(t, allowed); allowed.StatusCode != http.StatusOK {
+				t.Fatalf("within grant: status = %d, body=%s", allowed.StatusCode, body)
+			}
+
+			params.Set(tc.param, "missing")
+			denied := doSignedIAMActionAs(t, server, access, secret, "", params)
+			if body := readBody(t, denied); denied.StatusCode != http.StatusForbidden {
+				t.Fatalf("outside grant: status = %d, body=%s", denied.StatusCode, body)
+			}
+		})
+	}
+}
+
 func TestVerifyIAMPolicyResourceScopedAllowDeniesDifferentResource(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 
