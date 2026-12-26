@@ -154,3 +154,18 @@ type ListUserTagsResult struct {
 	IsTruncated bool
 	Marker      string `xml:",omitempty"`
 }
+
+type ListGroupsForUserResponse struct {
+	XMLName          xml.Name                `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListGroupsForUserResponse"`
+	Result           ListGroupsForUserResult `xml:"ListGroupsForUserResult"`
+	ResponseMetadata ResponseMetadata
+}
+
+func (r *ListGroupsForUserResponse) SetRequestID(requestID string) {
+	r.ResponseMetadata.RequestID = requestID
+}
+
+type ListGroupsForUserResult struct {
+	Groups      struct{} // Emit the empty <Groups/> element.
+	IsTruncated bool
+}

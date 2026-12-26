@@ -56,9 +56,10 @@ const (
 )
 
 var (
-	namePattern   = regexp.MustCompile(`^[A-Za-z0-9+=,.@_-]+$`)
-	tagKeyPattern = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]+$`)
-	tagValPattern = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
+	attachedPolicyPathPrefixPattern = regexp.MustCompile(`^((/[A-Za-z0-9.,+@=_-]+)*)/$`)
+	namePattern                     = regexp.MustCompile(`^[A-Za-z0-9+=,.@_-]+$`)
+	tagKeyPattern                   = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]+$`)
+	tagValPattern                   = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
 )
 
 // RequestParam looks up key first in URL query args, then in the POST body.
@@ -376,6 +377,19 @@ func ValidatePathPrefix(pathPrefix string) error {
 		return iamerr.GetAPIError(iamerr.ErrInvalidPathPrefix)
 	}
 
+	return nil
+}
+
+// ValidateAttachedPolicyPathPrefix accepts the root path or a sequence of
+// non-empty policy path segments ending in a slash.
+func ValidateAttachedPolicyPathPrefix(pathPrefix string) error {
+	if err := ValidatePathPrefix(pathPrefix); err != nil {
+		return err
+	}
+	if !attachedPolicyPathPrefixPattern.MatchString(pathPrefix) {
+		debuglogger.Logf("invalid IAM attached policy path prefix: %q", pathPrefix)
+		return iamerr.GetAPIError(iamerr.ErrInvalidPathPrefix)
+	}
 	return nil
 }
 

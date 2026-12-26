@@ -1469,6 +1469,102 @@ func TestIAMApiControllerDeleteUserPolicyConflict(t *testing.T) {
 
 const validTrustPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}`
 
+func TestIAMApiControllerEmptyAssociationLists(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	create := doIAMAction(t, server, url.Values{"Action": {"CreateUser"}, "UserName": {"alice"}})
+	if body := readBody(t, create); create.StatusCode != http.StatusOK {
+		t.Fatalf("CreateUser status = %d, body=%s", create.StatusCode, body)
+	}
+	createAssumeRoleTestRole(t, server, "demo", validTrustPolicy, nil)
+
+	for _, tc := range []struct {
+		action, param, name, collection string
+		missing                         iamerr.Error
+	}{
+		{"ListGroupsForUser", "UserName", "alice", "Groups", iamerr.NoSuchEntityUser("missing")},
+		{"ListAttachedRolePolicies", "RoleName", "demo", "AttachedPolicies", iamerr.NoSuchEntityRole("missing")},
+		{"ListInstanceProfilesForRole", "RoleName", "demo", "InstanceProfiles", iamerr.NoSuchEntityRole("missing")},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			params := url.Values{"Action": {tc.action}, tc.param: {tc.name}, "MaxItems": {"1"}}
+			resp := doIAMAction(t, server, params)
+			body := readBody(t, resp)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, body=%s", resp.StatusCode, body)
+			}
+
+			empty := fmt.Sprintf("<%s></%s>", tc.collection, tc.collection)
+			if !strings.Contains(body, empty) && !strings.Contains(body, "<"+tc.collection+"/>") {
+				t.Fatalf("expected an empty %s list: %s", tc.collection, body)
+			}
+			if !strings.Contains(body, "<IsTruncated>false</IsTruncated>") {
+				t.Fatalf("expected IsTruncated=false: %s", body)
+			}
+
+			params.Set("MaxItems", "0")
+			requireIAMError(t, doIAMAction(t, server, params), http.StatusBadRequest, "Sender", "ValidationError", iamerr.GetAPIError(iamerr.ErrMaxItemsTooLow).Message)
+			params.Del("MaxItems")
+
+			params.Set(tc.param, "missing")
+			requireIAMError(t, doIAMAction(t, server, params), http.StatusNotFound, "Sender", "NoSuchEntity", tc.missing.Message)
+		})
+	}
+}
+
+func TestIAMApiControllerListAttachedRolePoliciesPathPrefix(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	createAssumeRoleTestRole(t, server, "demo", validTrustPolicy, nil)
+
+	for _, tc := range []struct {
+		name, prefix string
+	}{
+		{"root", "/"},
+		{"single segment", "/abc/"},
+		{"multiple segments with punctuation", "/a.b,c+@=_-/123/"},
+		{"maximum length", "/" + strings.Repeat("x", iamutil.MaxPathLen-2) + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doIAMAction(t, server, url.Values{
+				"Action": {"ListAttachedRolePolicies"}, "RoleName": {"demo"}, "PathPrefix": {tc.prefix},
+			})
+			if body := readBody(t, resp); resp.StatusCode != http.StatusOK {
+				t.Fatalf("PathPrefix %q: status = %d, body=%s", tc.prefix, resp.StatusCode, body)
+			}
+		})
+	}
+
+	want := iamerr.GetAPIError(iamerr.ErrInvalidPathPrefix)
+	for _, tc := range []struct {
+		name, prefix string
+	}{
+		{"empty prefix", ""},
+		{"missing slashes", "invalid"},
+		{"missing trailing slash", "/abc"},
+		{"double slash", "//"},
+		{"empty segment", "/a//b/"},
+		{"exclamation mark", "/a!b/"},
+		{"colon", "/a:b/"},
+		{"exceeds maximum length", "/" + strings.Repeat("x", iamutil.MaxPathLen-1) + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doIAMAction(t, server, url.Values{
+				"Action": {"ListAttachedRolePolicies"}, "RoleName": {"demo"}, "PathPrefix": {tc.prefix},
+			})
+			requireIAMError(t, resp, http.StatusBadRequest, "Sender", want.Code, want.Message)
+		})
+	}
+
+	t.Run("PathPrefix takes precedence over MaxItems", func(t *testing.T) {
+		resp := doIAMAction(t, server, url.Values{
+			"Action":     {"ListAttachedRolePolicies"},
+			"RoleName":   {"demo"},
+			"PathPrefix": {"/abc"},
+			"MaxItems":   {"0"},
+		})
+		requireIAMError(t, resp, http.StatusBadRequest, "Sender", want.Code, want.Message)
+	})
+}
+
 func TestIAMApiControllerRoleLifecycle(t *testing.T) {
 	server := newIAMControllerTestServer(t)
 

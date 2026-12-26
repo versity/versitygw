@@ -65,16 +65,19 @@ import (
 const testAccountID = "000000000000"
 
 const (
-	actGetUser          = "iam:GetUser"
-	actListUsers        = "iam:ListUsers"
-	actListUserPolicies = "iam:ListUserPolicies"
-	actGetUserPolicy    = "iam:GetUserPolicy"
-	actDeleteUserPolicy = "iam:DeleteUserPolicy"
-	actPutUserPolicy    = "iam:PutUserPolicy"
-	actCreateUser       = "iam:CreateUser"
-	actGetRole          = "iam:GetRole"
-	actListRoles        = "iam:ListRoles"
-	actListRolePolicies = "iam:ListRolePolicies"
+	actGetUser                     = "iam:GetUser"
+	actListUsers                   = "iam:ListUsers"
+	actListGroupsForUser           = "iam:ListGroupsForUser"
+	actListUserPolicies            = "iam:ListUserPolicies"
+	actGetUserPolicy               = "iam:GetUserPolicy"
+	actDeleteUserPolicy            = "iam:DeleteUserPolicy"
+	actPutUserPolicy               = "iam:PutUserPolicy"
+	actCreateUser                  = "iam:CreateUser"
+	actGetRole                     = "iam:GetRole"
+	actListRoles                   = "iam:ListRoles"
+	actListRolePolicies            = "iam:ListRolePolicies"
+	actListAttachedRolePolicies    = "iam:ListAttachedRolePolicies"
+	actListInstanceProfilesForRole = "iam:ListInstanceProfilesForRole"
 )
 
 // defaultTestAudience is the OIDC ClientIDList/token-audience pair used by
@@ -656,6 +659,66 @@ func IAMAccessControl_ResourceOneAllowedOneDeniedSameAction(s *S3Conf) error {
 		}
 		_, err = getIAMUser(caller.client, &iam.GetUserInput{UserName: aws.String(deniedName)})
 		return wantDenied(caller.arn, actGetUser, deniedArn, err)
+	})
+}
+
+// IAMAccessControl_ListGroupsForUserResourceScoped verifies a caller can list groups
+// only for the user named in the grant.
+func IAMAccessControl_ListGroupsForUserResourceScoped(s *S3Conf) error {
+	testName := "IAMAccessControl_ListGroupsForUserResourceScoped"
+	return checkAssociationListAccess(s, testName, actListGroupsForUser, newTargetUser, func(client *iam.Client, name string) error {
+		_, err := listIAMGroupsForUser(client, &iam.ListGroupsForUserInput{UserName: &name})
+		return err
+	})
+}
+
+// IAMAccessControl_ListAttachedRolePoliciesResourceScoped verifies a caller can
+// list attached policies only for the role named in the grant.
+func IAMAccessControl_ListAttachedRolePoliciesResourceScoped(s *S3Conf) error {
+	testName := "IAMAccessControl_ListAttachedRolePoliciesResourceScoped"
+	return checkAssociationListAccess(s, testName, actListAttachedRolePolicies, newTargetRole, func(client *iam.Client, name string) error {
+		_, err := listIAMAttachedRolePolicies(client, &iam.ListAttachedRolePoliciesInput{RoleName: &name})
+		return err
+	})
+}
+
+// IAMAccessControl_ListInstanceProfilesForRoleResourceScoped verifies a caller can
+// list instance profiles only for the role named in the grant.
+func IAMAccessControl_ListInstanceProfilesForRoleResourceScoped(s *S3Conf) error {
+	testName := "IAMAccessControl_ListInstanceProfilesForRoleResourceScoped"
+	return checkAssociationListAccess(s, testName, actListInstanceProfilesForRole, newTargetRole, func(client *iam.Client, name string) error {
+		_, err := listIAMInstanceProfilesForRole(client, &iam.ListInstanceProfilesForRoleInput{RoleName: &name})
+		return err
+	})
+}
+
+func checkAssociationListAccess(s *S3Conf, testName, action string,
+	newTarget func(*iam.Client) (string, string, func(), error),
+	list func(*iam.Client, string) error,
+) error {
+	return iamActionHandler(s, testName, func(root *iam.Client) error {
+		allowed, allowedArn, cleanupAllowed, err := newTarget(root)
+		if err != nil {
+			return err
+		}
+		defer cleanupAllowed()
+		denied, deniedArn, cleanupDenied, err := newTarget(root)
+		if err != nil {
+			return err
+		}
+		defer cleanupDenied()
+
+		policy := policyDoc(accessStatement{Effect: "Allow", Action: action, Resource: allowedArn})
+		caller, cleanupCaller, err := newAccessControlCaller(root, s, "", map[string]string{"p": policy})
+		if err != nil {
+			return err
+		}
+		defer cleanupCaller()
+
+		if err := list(caller.client, allowed); err != nil {
+			return wantAllowed(caller.arn, action, allowedArn, err)
+		}
+		return wantDenied(caller.arn, action, deniedArn, list(caller.client, denied))
 	})
 }
 

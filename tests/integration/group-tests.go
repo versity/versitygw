@@ -1658,6 +1658,13 @@ func TestIAMDeleteUserPolicy(ts *TestState) {
 	ts.Run(IAMDeleteUserPolicy_blocks_user_deletion)
 }
 
+func TestIAMListGroupsForUser(ts *TestState) {
+	ts.Run(IAMListGroupsForUser_missing_user_name)
+	ts.Run(IAMListGroupsForUser_non_existing_user)
+	ts.Run(IAMListGroupsForUser_invalid_max_items)
+	ts.Run(IAMListGroupsForUser_empty_result)
+}
+
 func TestIAMListUserPolicies(ts *TestState) {
 	ts.Run(IAMListUserPolicies_missing_user_name)
 	ts.Run(IAMListUserPolicies_non_existing_user)
@@ -1810,6 +1817,21 @@ func TestIAMDeleteRolePolicy(ts *TestState) {
 	ts.Run(IAMDeleteRolePolicy_non_existing_policy)
 	ts.Run(IAMDeleteRolePolicy_success)
 	ts.Run(IAMDeleteRolePolicy_blocks_role_deletion)
+}
+
+func TestIAMListAttachedRolePolicies(ts *TestState) {
+	ts.Run(IAMListAttachedRolePolicies_missing_role_name)
+	ts.Run(IAMListAttachedRolePolicies_non_existing_role)
+	ts.Run(IAMListAttachedRolePolicies_invalid_max_items)
+	ts.Run(IAMListAttachedRolePolicies_invalid_path_prefix)
+	ts.Run(IAMListAttachedRolePolicies_empty_result)
+}
+
+func TestIAMListInstanceProfilesForRole(ts *TestState) {
+	ts.Run(IAMListInstanceProfilesForRole_missing_role_name)
+	ts.Run(IAMListInstanceProfilesForRole_non_existing_role)
+	ts.Run(IAMListInstanceProfilesForRole_invalid_max_items)
+	ts.Run(IAMListInstanceProfilesForRole_empty_result)
 }
 
 func TestIAMListRolePolicies(ts *TestState) {
@@ -2034,6 +2056,9 @@ func TestIAMAccessControl(ts *TestState) {
 	ts.Run(IAMAccessControl_NotActionDenyBlocksEverythingExceptExcluded)
 	ts.Run(IAMAccessControl_ResourceMatchingVariants)
 	ts.Run(IAMAccessControl_ResourceOneAllowedOneDeniedSameAction)
+	ts.Run(IAMAccessControl_ListGroupsForUserResourceScoped)
+	ts.Run(IAMAccessControl_ListAttachedRolePoliciesResourceScoped)
+	ts.Run(IAMAccessControl_ListInstanceProfilesForRoleResourceScoped)
 	ts.Run(IAMAccessControl_ResourceWildcardRequiredForListAction)
 	ts.Run(IAMAccessControl_ResourceExplicitDenyOverridesBroaderAllow)
 	ts.Run(IAMAccessControl_NotResourceExcludesTarget)
@@ -2218,6 +2243,7 @@ func TestIAM(ts *TestState) {
 	TestIAMPutUserPolicy(ts)
 	TestIAMGetUserPolicy(ts)
 	TestIAMDeleteUserPolicy(ts)
+	TestIAMListGroupsForUser(ts)
 	TestIAMListUserPolicies(ts)
 	TestIAMCreateRole(ts)
 	TestIAMGetRole(ts)
@@ -2230,6 +2256,8 @@ func TestIAM(ts *TestState) {
 	TestIAMPutRolePolicy(ts)
 	TestIAMGetRolePolicy(ts)
 	TestIAMDeleteRolePolicy(ts)
+	TestIAMListAttachedRolePolicies(ts)
+	TestIAMListInstanceProfilesForRole(ts)
 	TestIAMListRolePolicies(ts)
 	TestIAMCreateOpenIDConnectProvider(ts)
 	TestIAMGetOpenIDConnectProvider(ts)
@@ -3023,6 +3051,10 @@ func GetIntTests() IntTests {
 		"IAMDeleteUserPolicy_non_existing_policy":                                          IAMDeleteUserPolicy_non_existing_policy,
 		"IAMDeleteUserPolicy_success":                                                      IAMDeleteUserPolicy_success,
 		"IAMDeleteUserPolicy_blocks_user_deletion":                                         IAMDeleteUserPolicy_blocks_user_deletion,
+		"IAMListGroupsForUser_missing_user_name":                                           IAMListGroupsForUser_missing_user_name,
+		"IAMListGroupsForUser_non_existing_user":                                           IAMListGroupsForUser_non_existing_user,
+		"IAMListGroupsForUser_invalid_max_items":                                           IAMListGroupsForUser_invalid_max_items,
+		"IAMListGroupsForUser_empty_result":                                                IAMListGroupsForUser_empty_result,
 		"IAMListUserPolicies_missing_user_name":                                            IAMListUserPolicies_missing_user_name,
 		"IAMListUserPolicies_non_existing_user":                                            IAMListUserPolicies_non_existing_user,
 		"IAMListUserPolicies_invalid_max_items":                                            IAMListUserPolicies_invalid_max_items,
@@ -3141,6 +3173,15 @@ func GetIntTests() IntTests {
 		"IAMDeleteRolePolicy_non_existing_policy":                                          IAMDeleteRolePolicy_non_existing_policy,
 		"IAMDeleteRolePolicy_success":                                                      IAMDeleteRolePolicy_success,
 		"IAMDeleteRolePolicy_blocks_role_deletion":                                         IAMDeleteRolePolicy_blocks_role_deletion,
+		"IAMListAttachedRolePolicies_missing_role_name":                                    IAMListAttachedRolePolicies_missing_role_name,
+		"IAMListAttachedRolePolicies_non_existing_role":                                    IAMListAttachedRolePolicies_non_existing_role,
+		"IAMListAttachedRolePolicies_invalid_max_items":                                    IAMListAttachedRolePolicies_invalid_max_items,
+		"IAMListAttachedRolePolicies_invalid_path_prefix":                                  IAMListAttachedRolePolicies_invalid_path_prefix,
+		"IAMListAttachedRolePolicies_empty_result":                                         IAMListAttachedRolePolicies_empty_result,
+		"IAMListInstanceProfilesForRole_missing_role_name":                                 IAMListInstanceProfilesForRole_missing_role_name,
+		"IAMListInstanceProfilesForRole_non_existing_role":                                 IAMListInstanceProfilesForRole_non_existing_role,
+		"IAMListInstanceProfilesForRole_invalid_max_items":                                 IAMListInstanceProfilesForRole_invalid_max_items,
+		"IAMListInstanceProfilesForRole_empty_result":                                      IAMListInstanceProfilesForRole_empty_result,
 		"IAMListRolePolicies_missing_role_name":                                            IAMListRolePolicies_missing_role_name,
 		"IAMListRolePolicies_non_existing_role":                                            IAMListRolePolicies_non_existing_role,
 		"IAMListRolePolicies_invalid_max_items":                                            IAMListRolePolicies_invalid_max_items,
@@ -3314,6 +3355,9 @@ func GetIntTests() IntTests {
 		"IAMAccessControl_NotActionDenyBlocksEverythingExceptExcluded":                     IAMAccessControl_NotActionDenyBlocksEverythingExceptExcluded,
 		"IAMAccessControl_ResourceMatchingVariants":                                        IAMAccessControl_ResourceMatchingVariants,
 		"IAMAccessControl_ResourceOneAllowedOneDeniedSameAction":                           IAMAccessControl_ResourceOneAllowedOneDeniedSameAction,
+		"IAMAccessControl_ListGroupsForUserResourceScoped":                                 IAMAccessControl_ListGroupsForUserResourceScoped,
+		"IAMAccessControl_ListAttachedRolePoliciesResourceScoped":                          IAMAccessControl_ListAttachedRolePoliciesResourceScoped,
+		"IAMAccessControl_ListInstanceProfilesForRoleResourceScoped":                       IAMAccessControl_ListInstanceProfilesForRoleResourceScoped,
 		"IAMAccessControl_ResourceWildcardRequiredForListAction":                           IAMAccessControl_ResourceWildcardRequiredForListAction,
 		"IAMAccessControl_ResourceExplicitDenyOverridesBroaderAllow":                       IAMAccessControl_ResourceExplicitDenyOverridesBroaderAllow,
 		"IAMAccessControl_NotResourceExcludesTarget":                                       IAMAccessControl_NotResourceExcludesTarget,

@@ -243,6 +243,26 @@ func (c IAMApiController) UpdateUser(ctx fiber.Ctx) (*Response, error) {
 	}}, nil
 }
 
+// ListGroupsForUser returns an empty list because standalone IAM
+// does not support groups.
+func (c IAMApiController) ListGroupsForUser(ctx fiber.Ctx) (*Response, error) {
+	userName, err := iamutil.GetUserName(ctx, "ListGroupsForUser", iamutil.MaxUserLookupLen, iamerr.MissingValue("userName"))
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := iamutil.ParseMaxItems(ctx, "ListGroupsForUser"); err != nil {
+		return nil, err
+	}
+
+	if _, err := c.store.GetUser(ctx.Context(), userName); err != nil {
+		debuglogger.Logf("failed to get IAM user %q for ListGroupsForUser: %v", userName, err)
+		return nil, err
+	}
+
+	return &Response{Data: &types.ListGroupsForUserResponse{}}, nil
+}
+
 // TagUser adds or replaces tags on an existing user. AWS validates the
 // request in full before it ever looks the user up, so a malformed tag on a
 // non-existent user reports the tag error, not NoSuchEntity.
@@ -831,6 +851,52 @@ func (c IAMApiController) UpdateAssumeRolePolicy(ctx fiber.Ctx) (*Response, erro
 	}
 
 	return &Response{Data: &types.UpdateAssumeRolePolicyResponse{}}, nil
+}
+
+// ListAttachedRolePolicies returns an empty list because standalone IAM
+// does not support managed policies.
+func (c IAMApiController) ListAttachedRolePolicies(ctx fiber.Ctx) (*Response, error) {
+	roleName, err := iamutil.GetRoleName(ctx, "ListAttachedRolePolicies", iamutil.MaxRoleNameLen, iamerr.MissingValue("roleName"))
+	if err != nil {
+		return nil, err
+	}
+
+	if pathPrefix, ok := iamutil.RequestParam(ctx, "PathPrefix"); ok {
+		if err := iamutil.ValidateAttachedPolicyPathPrefix(pathPrefix); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := iamutil.ParseMaxItems(ctx, "ListAttachedRolePolicies"); err != nil {
+		return nil, err
+	}
+
+	if _, err := c.store.GetRole(ctx.Context(), roleName); err != nil {
+		debuglogger.Logf("failed to get IAM role %q for ListAttachedRolePolicies: %v", roleName, err)
+		return nil, err
+	}
+
+	return &Response{Data: &types.ListAttachedRolePoliciesResponse{}}, nil
+}
+
+// ListInstanceProfilesForRole returns an empty list because standalone IAM
+// does not support instance profiles.
+func (c IAMApiController) ListInstanceProfilesForRole(ctx fiber.Ctx) (*Response, error) {
+	roleName, err := iamutil.GetRoleName(ctx, "ListInstanceProfilesForRole", iamutil.MaxRoleNameLen, iamerr.MissingValue("roleName"))
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := iamutil.ParseMaxItems(ctx, "ListInstanceProfilesForRole"); err != nil {
+		return nil, err
+	}
+
+	if _, err := c.store.GetRole(ctx.Context(), roleName); err != nil {
+		debuglogger.Logf("failed to get IAM role %q for ListInstanceProfilesForRole: %v", roleName, err)
+		return nil, err
+	}
+
+	return &Response{Data: &types.ListInstanceProfilesForRoleResponse{}}, nil
 }
 
 // TagRole adds or replaces tags on an existing role.
