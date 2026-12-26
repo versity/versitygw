@@ -279,6 +279,23 @@ func TestDeleteNullVersionIdObjectRemovesEmptyVersionDirs(t *testing.T) {
 	assert.ErrorIs(t, err, fs.ErrNotExist, "the empty version directories after the null version is gone")
 }
 
+func TestDeleteNullVersionIdObjectRemovesSidecarMetadataWhenGone(t *testing.T) {
+	t.Chdir(t.TempDir())
+	p := newVersionedTestPosix(t, metaModes(t)["sidecar"])
+	createTestBucket(t, p, "bucket")
+
+	versionPath := filepath.Join(p.genObjVersionPath("bucket", "obj"), nullVersionId)
+	require.NoError(t, os.MkdirAll(filepath.Dir(versionPath), 0o755))
+	require.NoError(t, p.meta.StoreAttribute(nil, versionPath, "", "test-attr", []byte("value")))
+
+	require.NoError(t, p.deleteNullVersionIdObject("bucket", "obj"))
+
+	_, err := p.meta.RetrieveAttribute(nil, versionPath, "", "test-attr")
+	assert.ErrorIs(t, err, meta.ErrNoSuchKey, "the sidecar metadata of the gone null version")
+	_, err = os.Stat(filepath.Dir(versionPath))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "the empty version directories")
+}
+
 // TestLiveObjVersionIdObjectRemoved verifies that a version id lookup for an
 // object removed after the caller's stat reports NoSuchKey, not an internal
 // error: the object is missing, its parent directory is missing, or its

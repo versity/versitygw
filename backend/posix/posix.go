@@ -1596,14 +1596,11 @@ func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 	versionBucketPath := filepath.Join(p.versioningDir, bucket)
 	versionPath := filepath.Join(versionBucketPath, versioningKey)
 
-	gone, err := removeVersionFile(versionPath)
-	if err != nil {
+	if _, err := removeVersionFile(versionPath); err != nil {
 		return err
 	}
-	if !gone {
-		_ = p.meta.DeleteAttributes(versionPath, "")
-	}
 
+	_ = p.meta.DeleteAttributes(versionPath, "")
 	p.removeParents(versionBucketPath, versioningKey)
 	return nil
 }
