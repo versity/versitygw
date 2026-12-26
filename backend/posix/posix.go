@@ -5151,7 +5151,7 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 	buf := p.getIOBuffer()
 	defer p.putIOBuffer(buf)
 
-	_, err = f.copyFrom(tr, buf)
+	written, err := f.copyFrom(tr, buf)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
 			drainBody(tr)
@@ -5166,6 +5166,10 @@ func (p *Posix) UploadPartWithPostFunc(ctx context.Context, input *s3.UploadPart
 			return nil, err
 		}
 		return nil, fmt.Errorf("write part data: %w", err)
+	}
+	if written != length {
+		debuglogger.Logf("part upload ended short: wrote %v of %v bytes", written, length)
+		return nil, s3err.GetAPIError(s3err.ErrIncompleteBody)
 	}
 
 	// Generate the part ETag.

@@ -2626,6 +2626,8 @@ func TestUnsignedStreaminPayloadTrailer(ts *TestState) {
 		ts.Run(UnsignedStreamingPayloadTrailer_incomplete_body)
 		ts.Run(UnsignedStreamingPayloadTrailer_trailer_line_too_long)
 		ts.Run(UnsignedStreamingPayloadTrailer_aborted_connection)
+		ts.Run(UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject)
+		ts.Run(UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked)
 		ts.Run(UnsignedStreamingPayloadTrailer_invalid_chunk_size)
 		ts.Run(UnsignedStreamingPayloadTrailer_content_length_payload_size_mismatch)
 		ts.Run(UnsignedStreamingPayloadTrailer_no_trailer_should_calculate_crc64nvme)
@@ -4494,6 +4496,8 @@ func GetIntTests() IntTests {
 		"RouterInvalidURLEscape":                                                           RouterInvalidURLEscape,
 		"UnsignedStreaminPayloadTrailer_malformed_trailer":                                 UnsignedStreaminPayloadTrailer_malformed_trailer,
 		"UnsignedStreamingPayloadTrailer_aborted_connection":                               UnsignedStreamingPayloadTrailer_aborted_connection,
+		"UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject":                        UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject,
+		"UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked":                       UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked,
 		"UnsignedStreamingPayloadTrailer_missing_invalid_dec_content_length":               UnsignedStreamingPayloadTrailer_missing_invalid_dec_content_length,
 		"UnsignedStreamingPayloadTrailer_invalid_trailing_checksum":                        UnsignedStreamingPayloadTrailer_invalid_trailing_checksum,
 		"UnsignedStreamingPayloadTrailer_incorrect_trailing_checksum":                      UnsignedStreamingPayloadTrailer_incorrect_trailing_checksum,

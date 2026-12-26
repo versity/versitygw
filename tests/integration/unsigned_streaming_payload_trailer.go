@@ -1,12 +1,21 @@
 package integration
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/xml"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
@@ -756,6 +765,208 @@ func UnsignedStreamingPayloadTrailer_aborted_connection(s *S3Conf) error {
 		cancel()
 		if err == nil {
 			return fmt.Errorf("expected the aborted upload to leave no object, but %v exists", object)
+		}
+
+		return nil
+	})
+}
+
+// sendAbortedChunkedPut sends a PUT with Transfer-Encoding: chunked that
+// writes chunkedBody without a terminating HTTP zero-chunk and shuts down the
+// write side of the connection, then reads and parses the gateway's response.
+func sendAbortedChunkedPut(s *S3Conf, rawURL string, chunkedBody []byte, payloadHash string, headers map[string]string) (int, *APIErrorResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, rawURL, nil)
+	if err != nil {
+		return 0, nil, fmt.Errorf("create the request: %w", err)
+	}
+	req.Header.Set("x-amz-content-sha256", payloadHash)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	signer := v4.NewSigner()
+	if err := signer.SignHTTP(ctx,
+		aws.Credentials{AccessKeyID: s.awsID, SecretAccessKey: s.awsSecret},
+		req, payloadHash, "s3", s.awsRegion, time.Now()); err != nil {
+		return 0, nil, fmt.Errorf("sign the request: %w", err)
+	}
+
+	addr := req.URL.Host
+	if req.URL.Port() == "" {
+		port := "80"
+		if req.URL.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(req.URL.Hostname(), port)
+	}
+
+	var conn net.Conn
+	if req.URL.Scheme == "https" {
+		dialer := &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: s.tlsStatus}}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return 0, nil, fmt.Errorf("connect to %v: %w", addr, err)
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(deadline)
+	}
+
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+
+	bw := bufio.NewWriter(conn)
+	if _, err := fmt.Fprintf(bw, "PUT %s HTTP/1.1\r\nHost: %s\r\n", req.URL.RequestURI(), host); err != nil {
+		return 0, nil, fmt.Errorf("write request line: %w", err)
+	}
+	if err := req.Header.Write(bw); err != nil {
+		return 0, nil, fmt.Errorf("write headers: %w", err)
+	}
+	if _, err := bw.WriteString("Transfer-Encoding: chunked\r\n\r\n"); err != nil {
+		return 0, nil, fmt.Errorf("write transfer-encoding header: %w", err)
+	}
+	if _, err := bw.Write(chunkedBody); err != nil {
+		return 0, nil, fmt.Errorf("write chunked body: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, nil, fmt.Errorf("flush request: %w", err)
+	}
+
+	if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		return 0, nil, fmt.Errorf("close the write side: %w", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("read the response: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("read the response body: %w", err)
+	}
+
+	var apiErr APIErrorResponse
+	if len(respBody) > 0 && xml.Unmarshal(respBody, &apiErr) == nil && apiErr.Code != "" {
+		return resp.StatusCode, &apiErr, nil
+	}
+	return resp.StatusCode, nil, nil
+}
+
+// UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject checks that a
+// Transfer-Encoding: chunked STREAMING-UNSIGNED-PAYLOAD-TRAILER PutObject
+// whose connection drops mid-chunk returns 400 IncompleteBody and leaves no
+// object, both with and without x-amz-trailer.
+func UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject(s *S3Conf) error {
+	testName := "UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		decoded, payload, err := constructUnsignedPaylod(65536)
+		if err != nil {
+			return fmt.Errorf("failed to construct the payload: %w", err)
+		}
+		cut := len(payload) / 4
+		// Incomplete HTTP chunk: announces more bytes than delivered, then EOF.
+		chunkedBody := fmt.Appendf(nil, "%x\r\n%s", len(payload), payload[:cut])
+
+		for i, trailer := range []string{"", "x-amz-checksum-crc32", "x-amz-checksum-crc64nvme"} {
+			object := fmt.Sprintf("aborted-chunked-put-%d", i)
+			headers := map[string]string{
+				"x-amz-decoded-content-length": fmt.Sprintf("%v", decoded),
+			}
+			if trailer != "" {
+				headers["x-amz-trailer"] = trailer
+			}
+
+			status, apiErr, err := sendAbortedChunkedPut(s,
+				fmt.Sprintf("%s/%s/%s", s.endpoint, bucket, object),
+				chunkedBody, "STREAMING-UNSIGNED-PAYLOAD-TRAILER", headers)
+			if err != nil {
+				return fmt.Errorf("case %d (%q): %w", i+1, trailer, err)
+			}
+			if status != http.StatusBadRequest {
+				return fmt.Errorf("case %d (%q): expected status 400, got %v (err=%+v)", i+1, trailer, status, apiErr)
+			}
+			if err := compareS3ApiError(s3err.GetAPIError(s3err.ErrIncompleteBody), apiErr); err != nil {
+				return fmt.Errorf("case %d (%q): %w", i+1, trailer, err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: &bucket,
+				Key:    &object,
+			})
+			cancel()
+			if err := checkErrStatusCode(err, http.StatusNotFound); err != nil {
+				return fmt.Errorf("case %d (%q): expected no object (404): %w", i+1, trailer, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked checks that a
+// Transfer-Encoding: chunked STREAMING-UNSIGNED-PAYLOAD-TRAILER UploadPart
+// whose connection drops mid-chunk returns 400 IncompleteBody and commits no
+// part, with a non-CRC64NVME trailer, a CRC64NVME trailer, and no trailer.
+func UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked(s *S3Conf) error {
+	testName := "UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		decoded, payload, err := constructUnsignedPaylod(65536)
+		if err != nil {
+			return fmt.Errorf("failed to construct the payload: %w", err)
+		}
+		cut := len(payload) / 4
+		chunkedBody := fmt.Appendf(nil, "%x\r\n%s", len(payload), payload[:cut])
+
+		for i, trailer := range []string{"x-amz-checksum-crc32", "x-amz-checksum-crc64nvme", ""} {
+			object := fmt.Sprintf("aborted-chunked-part-%d", i)
+			mp, err := createMp(s3client, bucket, object)
+			if err != nil {
+				return fmt.Errorf("case %d (%q): create multipart upload: %w", i+1, trailer, err)
+			}
+
+			headers := map[string]string{
+				"x-amz-decoded-content-length": fmt.Sprintf("%v", decoded),
+			}
+			if trailer != "" {
+				headers["x-amz-trailer"] = trailer
+			}
+
+			uri := fmt.Sprintf("%s/%s/%s?uploadId=%s&partNumber=1", s.endpoint, bucket, object, url.QueryEscape(*mp.UploadId))
+			status, apiErr, err := sendAbortedChunkedPut(s, uri,
+				chunkedBody, "STREAMING-UNSIGNED-PAYLOAD-TRAILER", headers)
+			if err != nil {
+				return fmt.Errorf("case %d (%q): %w", i+1, trailer, err)
+			}
+			if status != http.StatusBadRequest {
+				return fmt.Errorf("case %d (%q): expected status 400, got %v (err=%+v)", i+1, trailer, status, apiErr)
+			}
+			if err := compareS3ApiError(s3err.GetAPIError(s3err.ErrIncompleteBody), apiErr); err != nil {
+				return fmt.Errorf("case %d (%q): %w", i+1, trailer, err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			partsOut, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:   &bucket,
+				Key:      &object,
+				UploadId: mp.UploadId,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("case %d (%q): list parts: %w", i+1, trailer, err)
+			}
+			if len(partsOut.Parts) != 0 {
+				return fmt.Errorf("case %d (%q): expected 0 committed parts, got %d", i+1, trailer, len(partsOut.Parts))
+			}
 		}
 
 		return nil
