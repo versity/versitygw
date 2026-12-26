@@ -2236,3 +2236,24 @@ func PutObject_unsigned_payload_with_aws_chunked_content_encoding(s *S3Conf) err
 		return nil
 	})
 }
+
+func PutObject_missing_content_length(s *S3Conf) error {
+	testName := "PutObject_missing_content_length"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		object := "my-obj"
+		if err := checkMissingContentLength(s, s3client, bucket, fmt.Sprintf("%s/%s", bucket, object)); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &object,
+		})
+		cancel()
+		if err == nil {
+			return fmt.Errorf("expected the rejected uploads to leave no object")
+		}
+		return checkSdkApiErr(err, "NotFound")
+	})
+}

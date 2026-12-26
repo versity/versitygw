@@ -22,7 +22,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -2662,6 +2664,41 @@ func PublicBucket_signed_streaming_payload(s *S3Conf) error {
 		}
 
 		return checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrUnsupportedAnonymousSignedStreaming))
+	})
+}
+
+// PublicBucket_unsigned_streaming_payload_without_content_length checks that an
+// aws-chunked upload may be sent without a Content-Length.
+func PublicBucket_unsigned_streaming_payload_without_content_length(s *S3Conf) error {
+	testName := "PublicBucket_unsigned_streaming_payload_without_content_length"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		err := grantPublicBucketPolicy(s3client, bucket, policyTypeFull)
+		if err != nil {
+			return err
+		}
+
+		// net/http doesn't know the length of a MultiReader and sends the
+		// body with Transfer-Encoding: chunked
+		body := io.MultiReader(strings.NewReader("5\r\nhello\r\n0\r\n\r\n"))
+		req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/%s/%s", s.endpoint, bucket, "obj"), body)
+		if err != nil {
+			return err
+		}
+
+		req.Header.Add("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+		req.Header.Add("x-amz-decoded-content-length", "5")
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("expected response status code to be %v, instead got %v", http.StatusOK, resp.StatusCode)
+		}
+
+		return nil
 	})
 }
 

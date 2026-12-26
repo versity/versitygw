@@ -15,16 +15,22 @@
 package middlewares
 
 import (
+	"bufio"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+	"github.com/versity/versitygw/cumiddleware"
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
 )
@@ -67,4 +73,40 @@ func TestNewChecksumReader_PreservesMetadataThroughHashReader(t *testing.T) {
 		_, err := io.ReadAll(newReader(t, b64(md[:]), b64(otherSha[:])))
 		require.ErrorIs(t, err, s3err.GetChecksumBadDigestErr(types.ChecksumAlgorithmSha256))
 	})
+}
+
+func TestContentLengthHeader(t *testing.T) {
+	app := fiber.New()
+
+	for headers, want := range map[string]string{
+		"Content-Length: 5\r\n\r\nhello":                           "5",
+		"Content-Length: 0\r\n\r\n":                                "0",
+		"content-length:0\r\n\r\n":                                 "0",
+		"X-Content-Length: 0\r\nX-Note: Content-Length: 0\r\n\r\n": "",
+	} {
+		var rctx fasthttp.RequestCtx
+		req := "PUT /object HTTP/1.1\r\nHost: localhost\r\n" + headers
+		require.NoError(t, rctx.Request.Read(bufio.NewReader(strings.NewReader(req))))
+
+		ctx := app.AcquireCtx(&rctx)
+		require.Equal(t, want, contentLengthHeader(ctx), headers)
+		app.ReleaseCtx(ctx)
+	}
+}
+
+func TestContentLengthHeader_RDMA(t *testing.T) {
+	app := fiber.New()
+	app.Use(cumiddleware.CuObjMiddleware)
+	app.Put("/object", func(ctx fiber.Ctx) error {
+		return ctx.SendString(contentLengthHeader(ctx))
+	})
+
+	// sent without a body and without Content-Length
+	req := httptest.NewRequest(http.MethodPut, "/object", nil)
+	req.Header.Set(cumiddleware.HeaderRDMAToken, "1122334455667788:00002000:01020304")
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	length, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "0", string(length))
 }
