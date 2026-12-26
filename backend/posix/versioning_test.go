@@ -270,6 +270,13 @@ func TestDeleteNullVersionIdObjectRemovesEmptyVersionDirs(t *testing.T) {
 	assert.ErrorIs(t, err, fs.ErrNotExist, "the null version")
 	_, err = os.Stat(filepath.Dir(versionPath))
 	assert.ErrorIs(t, err, fs.ErrNotExist, "the empty version directories")
+
+	// The null version may already be gone while its empty version
+	// directories are still there; they are removed too.
+	require.NoError(t, os.MkdirAll(filepath.Dir(versionPath), 0o755))
+	require.NoError(t, p.deleteNullVersionIdObject("bucket", "obj"))
+	_, err = os.Stat(filepath.Dir(versionPath))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "the empty version directories after the null version is gone")
 }
 
 // TestLiveObjVersionIdObjectRemoved verifies that a version id lookup for an

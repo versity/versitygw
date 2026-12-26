@@ -1592,18 +1592,19 @@ func genObjVersionKey(key string) string {
 
 // Removes the null versionId object from versioning directory
 func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
-	versionPath := filepath.Join(p.genObjVersionPath(bucket, key), nullVersionId)
+	versioningKey := filepath.Join(genObjVersionKey(key), nullVersionId)
+	versionBucketPath := filepath.Join(p.versioningDir, bucket)
+	versionPath := filepath.Join(versionBucketPath, versioningKey)
 
 	gone, err := removeVersionFile(versionPath)
 	if err != nil {
 		return err
 	}
-	if gone {
-		return nil
+	if !gone {
+		_ = p.meta.DeleteAttributes(versionPath, "")
 	}
 
-	_ = p.meta.DeleteAttributes(versionPath, "")
-	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), nullVersionId))
+	p.removeParents(versionBucketPath, versioningKey)
 	return nil
 }
 
