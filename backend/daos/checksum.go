@@ -73,7 +73,7 @@ func (d *Daos) storeChecksums(obj Object, ch s3response.Checksum) error {
 func (d *Daos) loadChecksums(obj Object) (s3response.Checksum, error) {
 	var ch s3response.Checksum
 	raw, err := d.fs.GetXattr(obj, attrChecksums)
-	if errors.Is(err, errNotExist) || len(raw) == 0 {
+	if errors.Is(err, errNotExist) || err == nil && len(raw) == 0 {
 		return ch, nil
 	}
 	if err != nil {

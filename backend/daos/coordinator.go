@@ -164,6 +164,7 @@ func (r retiree) remove(fs FS) {
 type coord struct {
 	ns       namespace
 	uploads  uploadLocks
+	parts    namespace // see partLock
 	buckets  [64]sync.RWMutex
 	mu       sync.Mutex           // guards all below
 	readers  map[any]*openObject  // by Info.ID

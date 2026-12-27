@@ -182,15 +182,18 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 }
 
 // relSummary opens one entry relative to its parent and reads the packed
-// attributes, taking the stat from the same lookup. A missing etag means
-// the entry is not an object.
+// attributes, taking the stat from the same lookup. A directory without an
+// etag is not an object.
 func (d *Daos) relSummary(parent Object, name string) (string, Info, error) {
 	obj, info, err := relLookupStat(d.fs, parent, name, openRead)
 	if err != nil {
 		return "", Info{}, err
 	}
 	defer d.fs.Release(obj)
-	etag := d.etagOnly(obj)
+	etag, err := d.etagOnly(obj)
+	if err != nil {
+		return "", Info{}, err
+	}
 	// libdfs reports a nonzero size on a directory (the size of its
 	// internal entry struct); an S3 directory object is always empty.
 	if info.IsDir {
@@ -200,23 +203,23 @@ func (d *Daos) relSummary(parent Object, name string) (string, Info, error) {
 }
 
 // etagOnly reads the ETag of an object only, see loadAttrs.
-func (d *Daos) etagOnly(obj Object) string {
+func (d *Daos) etagOnly(obj Object) (string, error) {
 	raw, err := d.fs.GetXattr(obj, attrPacked)
 	if err == nil && len(raw) > 0 {
 		m, uerr := unmarshalAttrs(raw)
 		if uerr == nil {
-			return m[attrETag]
+			return m[attrETag], nil
 		}
-		return ""
+		return "", nil
 	}
 	if err != nil && !errors.Is(err, errNotExist) {
-		return ""
+		return "", err
 	}
 	raw, err = d.fs.GetXattr(obj, attrETag)
-	if err != nil || len(raw) == 0 {
-		return ""
+	if errors.Is(err, errNotExist) {
+		return "", nil
 	}
-	return string(raw)
+	return string(raw), err
 }
 
 func maxKeys(v *int32) int32 {

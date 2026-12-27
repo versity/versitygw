@@ -123,7 +123,7 @@ func (d *Daos) bucketAlreadyExists(ctx context.Context, bucket string) error {
 		return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, bucket)
 	}
 	raw, err := d.xattr(bucket, attrACL)
-	if errors.Is(err, errNotExist) || len(raw) == 0 {
+	if errors.Is(err, errNotExist) || err == nil && len(raw) == 0 {
 		return s3err.GetBucketErr(s3err.ErrBucketAlreadyExists, bucket)
 	}
 	if err != nil {
@@ -288,7 +288,7 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 		}
 		if !input.IsAdmin {
 			raw, err := d.xattr(name, attrACL)
-			if errors.Is(err, errNotExist) || len(raw) == 0 {
+			if errors.Is(err, errNotExist) || err == nil && len(raw) == 0 {
 				continue
 			}
 			if err != nil {
@@ -627,7 +627,7 @@ func (d *Daos) storeTagHeaderFresh(obj Object, tagging *string, fresh bool) erro
 
 func (d *Daos) copyAttr(src string, dst Object, name string) error {
 	raw, err := d.xattr(src, name)
-	if errors.Is(err, errNotExist) || len(raw) == 0 {
+	if errors.Is(err, errNotExist) || err == nil && len(raw) == 0 {
 		return nil
 	}
 	if err != nil {

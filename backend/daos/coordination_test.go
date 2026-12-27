@@ -1279,3 +1279,167 @@ func TestConditionalCopyOntoADirectory(t *testing.T) {
 		t.Errorf("copied, %v", err)
 	}
 }
+
+// unreadableFS fails to read one attribute.
+type unreadableFS struct {
+	FS
+	name string
+}
+
+func (u unreadableFS) GetXattr(obj Object, name string) ([]byte, error) {
+	if name == u.name {
+		return nil, errInvalid
+	}
+	return u.FS.GetXattr(obj, name)
+}
+
+// stuckFS does not give an upload its name back.
+type stuckFS struct{ FS }
+
+func (s stuckFS) Move(src, dst string) error {
+	if strings.HasSuffix(src, inProgressSuffix) {
+		return errInvalid
+	}
+	return s.FS.Move(src, dst)
+}
+
+// An attribute that cannot be read is not one that is missing.
+func TestUnreadableAttributes(t *testing.T) {
+	ctx, bucket, key, copied, source := context.Background(), "bucket", "obj", "copy", "bucket/obj"
+	d, fs := newTest(t)
+	putBody(t, d, key, []byte("bytes"))
+	upload := startUpload(t, d, "parts").UploadId
+	part := types.CompletedPart{ETag: backend.GetPtrFromString(uploadPart(t, d, "parts", upload, 1, "part"))}
+	part.PartNumber = new(int32)
+	*part.PartNumber = 1
+
+	d.fs = unreadableFS{fs, attrTags}
+	if _, err := d.CopyObject(ctx, s3response.CopyObjectInput{Bucket: &bucket, Key: &copied, CopySource: &source}); err == nil {
+		t.Error("copied without the tags")
+	}
+	parts := "parts"
+	complete := &s3.CompleteMultipartUploadInput{
+		Bucket: &bucket, Key: &parts, UploadId: &upload,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{part}},
+	}
+	if _, _, err := d.CompleteMultipartUpload(ctx, complete); err == nil {
+		t.Error("completed an upload without its tags")
+	}
+	d.fs = fs
+	if list, err := d.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: &bucket}); err != nil || len(list.Uploads) != 1 {
+		t.Errorf("uploads after the error: %d, %v", len(list.Uploads), err)
+	}
+	d.fs = stuckFS{unreadableFS{fs, attrTags}}
+	if _, _, err := d.CompleteMultipartUpload(ctx, complete); err == nil || !d.coord.uploadHeld(upload) {
+		t.Errorf("an upload that cannot get its name back is not held, %v", err)
+	}
+	d.fs = unreadableFS{fs, attrChecksums}
+	if out, err := d.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled}); err == nil {
+		out.Body.Close()
+		t.Error("GET without the checksum that was asked for")
+	}
+}
+
+// A listing does not leave out what it cannot read, or show it without an ETag.
+func TestListingsReportErrors(t *testing.T) {
+	ctx, bucket, key := context.Background(), "bucket", "parts"
+	d, fs := newTest(t)
+	putBody(t, d, "dir/", nil)
+	upload := startUpload(t, d, key).UploadId
+	uploadPart(t, d, key, upload, 1, "part")
+	for _, name := range []string{attrPacked, attrETag} {
+		d.fs = unreadableFS{fs, name}
+		if _, err := d.ListParts(ctx, &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload}); err == nil {
+			t.Errorf("listed a part without %s", name)
+		}
+	}
+	d.fs = unreadableFS{fs, attrPacked}
+	if _, err := d.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket, MaxKeys: int32ptr(10)}); err == nil {
+		t.Error("listed a directory object that cannot be read")
+	}
+	d.fs = unreadableFS{fs, attrObjName}
+	if _, err := d.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: &bucket}); err == nil {
+		t.Error("left out an upload that cannot be read")
+	}
+	d.fs = noStatFS{fs}
+	part := []types.CompletedPart{{PartNumber: int32ptr(1), ETag: backend.GetPtrFromString(emptyMD5)}}
+	_, _, err := d.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket: &bucket, Key: &key, UploadId: &upload, MultipartUpload: &types.CompletedMultipartUpload{Parts: part},
+	})
+	if err == nil || errors.Is(err, s3err.GetNoSuchUploadErr(upload)) {
+		t.Errorf("completing an upload that cannot be read: %v", err)
+	}
+}
+
+// noStatFS finds the directory of an upload only by its first name, and cannot
+// read the other one.
+type noStatFS struct{ FS }
+
+func (n noStatFS) Stat(p string) (Info, error) {
+	if strings.HasSuffix(p, inProgressSuffix) {
+		return Info{}, errInvalid
+	}
+	if strings.Contains(p, "/"+mpDirName+"/") {
+		return Info{}, errNotExist
+	}
+	return n.FS.Stat(p)
+}
+
+// partGapFS replaces a part as dfs_move does: the old one is gone some time
+// before the new one is there. start runs once the parts were listed.
+type partGapFS struct {
+	FS
+	dir   string
+	start func()
+	gone  chan struct{}
+}
+
+func (g *partGapFS) ReadDir(p string) ([]Info, error) {
+	ents, err := g.FS.ReadDir(p)
+	if start := g.start; start != nil && p == g.dir {
+		g.start = nil
+		start()
+	}
+	return ents, err
+}
+
+func (g *partGapFS) Move(src, dst string) error {
+	if dst == g.dir+"/1" {
+		if err := g.Remove(dst, false); err != nil {
+			return err
+		}
+		close(g.gone)
+		time.Sleep(100 * time.Millisecond)
+	}
+	return g.FS.Move(src, dst)
+}
+
+// A part that is uploaded again stays in the list, with what belongs together.
+func TestListPartsWhileAPartIsReplaced(t *testing.T) {
+	bucket, key := "bucket", "parts"
+	d, fs := newTest(t)
+	upload := startUpload(t, d, key).UploadId
+	uploadPart(t, d, key, upload, 1, "old")
+	dir, err := d.uploadDir(bucket, key, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap, done := &partGapFS{FS: fs, dir: dir, gone: make(chan struct{})}, make(chan error, 1)
+	gap.start = func() {
+		go func() {
+			_, err := d.UploadPart(context.Background(), &s3.UploadPartInput{
+				Bucket: &bucket, Key: &key, UploadId: &upload, PartNumber: int32ptr(1), Body: strings.NewReader("longer"),
+			})
+			done <- err
+		}()
+		<-gap.gone
+	}
+	d.fs = gap
+	list, err := d.ListParts(context.Background(), &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload})
+	if err != nil || len(list.Parts) != 1 || list.Parts[0].Size != 6 || list.Parts[0].ETag != fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum([]byte("longer")))) {
+		t.Errorf("listed %+v, %v", list.Parts, err)
+	}
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}

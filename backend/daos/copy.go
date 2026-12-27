@@ -284,7 +284,7 @@ func (d *Daos) copyTagging(input s3response.CopyObjectInput, src Object) (*strin
 		return input.Tagging, nil
 	}
 	raw, err := d.fs.GetXattr(src, attrTags)
-	if errors.Is(err, errNotExist) || len(raw) == 0 {
+	if errors.Is(err, errNotExist) || err == nil && len(raw) == 0 {
 		return nil, nil
 	}
 	if err != nil {

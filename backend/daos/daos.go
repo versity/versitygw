@@ -416,9 +416,7 @@ func (d *Daos) HeadObject(_ context.Context, input *s3.HeadObjectInput) (*s3.Hea
 }
 
 // checkDestPreconditions evaluates the destination conditions of a copy
-// against the object currently at the destination key, if any. A missing
-// destination satisfies both conditions; the shared evaluator handles the
-// present cases.
+// against the object currently at the destination key, if any.
 func (d *Daos) checkDestPreconditions(bucket, key string, ifMatch, ifNoneMatch *string) error {
 	if ifMatch == nil && ifNoneMatch == nil {
 		return nil

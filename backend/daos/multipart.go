@@ -163,12 +163,17 @@ func (d *Daos) UploadPart(_ context.Context, input *s3.UploadPartInput) (*s3.Upl
 func (d *Daos) uploadDirReady(bucket, key, uploadID string) (string, error) {
 	uploadDir := path.Join(mpHashDir(bucket, key), uploadID)
 	if _, err := d.fs.Stat(uploadDir); err != nil {
-		if errors.Is(err, errNotExist) {
-			return "", s3err.GetNoSuchUploadErr(uploadID)
-		}
-		return "", mapFS(err)
+		return "", uploadErr(uploadID, err)
 	}
 	return uploadDir, nil
+}
+
+// uploadErr maps an error in looking for an upload.
+func uploadErr(uploadID string, err error) error {
+	if errors.Is(err, errNotExist) {
+		return s3err.GetNoSuchUploadErr(uploadID)
+	}
+	return mapFS(err)
 }
 
 func (d *Daos) writePart(uploadDir string, partNumber int32, body io.Reader, length *int64, stored s3response.Checksum, hashed partHash) (string, error) {
@@ -205,15 +210,23 @@ func (d *Daos) writePart(uploadDir string, partNumber int32, body io.Reader, len
 		return "", mapFS(err)
 	}
 	partPath := path.Join(uploadDir, strconv.FormatInt(int64(partNumber), 10))
-	if err := d.fs.Move(tmp, partPath); err != nil {
+	unlock := d.coord.parts.lock(partLock(path.Base(uploadDir), int(partNumber)), false)
+	err = d.fs.Move(tmp, partPath)
+	unlock()
+	if err != nil {
 		return "", mapFS(err)
 	}
 	moved = true
 	return etag, nil
 }
 
-func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMultipartUploadInput) (s3response.CompleteMultipartUploadResult, string, error) {
-	var out s3response.CompleteMultipartUploadResult
+// partLock is the name in coord.parts under which a part is replaced and
+// looked at.
+func partLock(uploadID string, partNumber int) string {
+	return uploadID + "." + strconv.Itoa(partNumber)
+}
+
+func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMultipartUploadInput) (out s3response.CompleteMultipartUploadResult, _ string, err error) {
 	bucket := awsString(input.Bucket)
 	key := awsString(input.Key)
 	uploadID := awsString(input.UploadId)
@@ -264,27 +277,25 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 		}
 	} else if !errors.Is(err, errNotExist) {
 		return out, "", mapFS(err)
-	} else if _, statErr := d.fs.Stat(claim); statErr != nil {
-		return out, "", s3err.GetNoSuchUploadErr(uploadID)
+	} else if _, err := d.fs.Stat(claim); err != nil {
+		return out, "", uploadErr(uploadID, err)
 	}
-	// Both paths converge on the claim. An upload part can only be
-	// written under the upload directory's own name, so verifying and
-	// hashing under the claim means the bytes assembled are the bytes
-	// validated, even if a part was replaced while the upload was
-	// still addressable.
-	if uerr := d.verifyParts(claim, uploadID, parts, input.MpuObjectSize); uerr != nil {
-		// A rejection after claiming must not strand the upload
-		// under a name UploadPart cannot reach: restore the upload
-		// directory when the claim is still ours to move back.
-		if rerr := d.fs.Move(claim, uploadDir); rerr != nil {
-			return out, "", d.coord.holdUpload(bucket, key, uploadID, []string{claim, uploadDir})
+	// Parts are written under the name of the upload only. So they do not
+	// change any more under the name of the claim. If the completion fails,
+	// the upload gets its name back, or is held if that fails as well.
+	published := false
+	defer func() {
+		if published {
+			return
 		}
-		return out, "", uerr
+		if rerr := d.fs.Move(claim, uploadDir); rerr != nil {
+			err = d.coord.holdUpload(bucket, key, uploadID, []string{claim, uploadDir})
+		}
+	}()
+	if err := d.verifyParts(claim, uploadID, parts, input.MpuObjectSize); err != nil {
+		return out, "", err
 	}
 	if ch, err = d.objectChecksumFromParts(claim, input, parts); err != nil {
-		if rerr := d.fs.Move(claim, uploadDir); rerr != nil {
-			return out, "", d.coord.holdUpload(bucket, key, uploadID, []string{claim, uploadDir})
-		}
 		return out, "", err
 	}
 	opID := newOpID()
@@ -296,7 +307,6 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	if err != nil {
 		return out, "", mapFS(err)
 	}
-	published := false
 	defer func() {
 		d.fs.Release(obj)
 		if !published {
@@ -320,12 +330,9 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 		return out, "", err
 	}
 	if _, err := d.fs.Stat(claim); err != nil {
-		return out, "", s3err.GetNoSuchUploadErr(uploadID)
+		return out, "", uploadErr(uploadID, err)
 	}
 	if err := d.publish(bucket, key, tmp, nil, nil, recKindMPUPublish, opID); err != nil {
-		// The assembled object is safe in staging; put the upload
-		// back if the claim is still ours, so a retry can run.
-		_ = d.fs.Move(claim, uploadDir)
 		return out, "", err
 	}
 	published = true
@@ -430,16 +437,24 @@ func (d *Daos) ListParts(_ context.Context, input *s3.ListPartsInput) (s3respons
 		if err != nil || pn <= marker {
 			continue
 		}
-		etag, mtime := d.partSummary(path.Join(dir, ent.Name))
-		ch, err := d.loadChecksumsAt(path.Join(dir, ent.Name))
+		unlock := d.coord.parts.share(partLock(uploadID, pn))
+		etag, info, err := d.partSummary(path.Join(dir, ent.Name))
+		var ch s3response.Checksum
+		if err == nil {
+			ch, err = d.loadChecksumsAt(path.Join(dir, ent.Name))
+		}
+		unlock()
+		if errors.Is(err, errNotExist) {
+			continue
+		}
 		if err != nil {
-			return out, err
+			return out, mapFS(err)
 		}
 		part := s3response.Part{
 			PartNumber:   pn,
 			ETag:         etag,
-			Size:         ent.Size,
-			LastModified: time.Unix(mtime, 0).UTC(),
+			Size:         info.Size,
+			LastModified: time.Unix(info.Mtime, 0).UTC(),
 		}
 		fillPartChecksum(&part, ch)
 		parts = append(parts, part)
@@ -501,8 +516,11 @@ func (d *Daos) ListMultipartUploads(_ context.Context, input *s3.ListMultipartUp
 		}
 		hashDir := objectPath(bucket, mpDirName+"/"+ent.Name)
 		nameb, err := d.xattr(hashDir, attrObjName)
-		if err != nil {
+		if errors.Is(err, errNotExist) {
 			continue
+		}
+		if err != nil {
+			return out, mapFS(err)
 		}
 		objectName := string(nameb)
 		if prefix != "" && !strings.HasPrefix(objectName, prefix) {
@@ -515,8 +533,8 @@ func (d *Daos) ListMultipartUploads(_ context.Context, input *s3.ListMultipartUp
 			continue
 		}
 		kids, err := d.fs.ReadDir(hashDir)
-		if err != nil {
-			continue
+		if err != nil && !errors.Is(err, errNotExist) {
+			return out, mapFS(err)
 		}
 		for _, kid := range kids {
 			if !kid.IsDir || strings.HasSuffix(kid.Name, inProgressSuffix) {
@@ -762,23 +780,19 @@ func (d *Daos) loadUserAttrs(p string) (s3response.PutObjectInput, error) {
 	return headers.putInput(meta), err
 }
 
-// partSummary returns the etag and mtime of a stored part, reading the
-// packed attributes in one xattr fetch.
-func (d *Daos) partSummary(p string) (string, int64) {
+// partSummary returns the etag and the stat of a stored part.
+func (d *Daos) partSummary(p string) (string, Info, error) {
 	obj, err := d.fs.Open(p, openRead)
 	if err != nil {
-		return "", 0
+		return "", Info{}, err
 	}
 	defer d.fs.Release(obj)
-	m, err := d.loadAttrs(obj)
+	etag, err := d.etagOnly(obj)
 	if err != nil {
-		return "", 0
+		return "", Info{}, err
 	}
 	info, err := d.fs.StatObj(obj)
-	if err != nil {
-		return m[attrETag], 0
-	}
-	return m[attrETag], info.Mtime
+	return etag, info, err
 }
 
 func (d *Daos) setXattr(p, name string, value []byte) error {
