@@ -142,6 +142,7 @@ type FS interface {
 	ReadDirObj(obj Object) ([]Info, error)
 	Release(obj Object) error
 	StatObj(obj Object) (Info, error)
+	ID(obj Object) any // Info.ID, without a call to DFS
 	SetOclass(obj Object, oclass string) error
 	SetChunkSize(obj Object, n int64) error
 	Close() error

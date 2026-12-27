@@ -805,3 +805,41 @@ func TestLiveListingWhileAFileIsRemoved(t *testing.T) {
 		t.Errorf("%d of %d listings miss objects that nobody removed", short, all)
 	}
 }
+
+func TestLiveListingDuringOverwrites(t *testing.T) {
+	bucket, be := openLive(t)
+	key, bodies := "dir/other", []string{"x", "longer"}
+	if err := tryPut(be, bucket, key, bodies[0]); err != nil {
+		t.Fatal(err)
+	}
+	want := 21
+	if mount := os.Getenv("DAOS_DFUSE"); mount != "" {
+		// A link to the same object.
+		if err := os.Symlink("other", filepath.Join(mount, bucket, "dir", "zlink")); err != nil {
+			t.Fatal(err)
+		}
+		want++
+	}
+	all, short, torn := 0, 0, 0
+	listWhile(t, bucket, be, func(round int) error {
+		return tryPut(be, bucket, key, bodies[round%2])
+	}, func(objs []s3response.Object) {
+		all++
+		if len(objs) != want {
+			short++
+		}
+		for _, obj := range objs {
+			body := bodies[0]
+			if *obj.Size > 1 {
+				body = bodies[1]
+			}
+			// Through a link the ETag can be missing for a moment.
+			if *obj.ETag != fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum([]byte(body)))) && !strings.HasSuffix(*obj.Key, "zlink") {
+				torn++
+			}
+		}
+	})
+	if all == 0 || short > 0 || torn > 0 {
+		t.Errorf("of %d listings %d miss an object, and %d objects have the ETag of another version", all, short, torn)
+	}
+}

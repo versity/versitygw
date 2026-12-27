@@ -544,6 +544,8 @@ func (f *Fake) Kind(p string) (Info, error) {
 	return Info{Name: n.name, IsDir: n.dir, ID: n}, nil
 }
 
+func (f *Fake) ID(obj Object) any { return obj.(fakeObj).n }
+
 func (f *Fake) StatObj(obj Object) (Info, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

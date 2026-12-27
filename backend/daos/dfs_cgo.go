@@ -31,8 +31,6 @@ int versitygw_anchor_eof(daos_anchor_t *anchor) {
 	return daos_anchor_is_eof(anchor);
 }
 
-int64_t versitygw_mtime(const struct stat *st) { return (int64_t)st->st_mtime; }
-int64_t versitygw_size(const struct stat *st) { return (int64_t)st->st_size; }
 int versitygw_isdir(const struct stat *st) { return S_ISDIR(st->st_mode); }
 int versitygw_islnk(const struct stat *st) { return S_ISLNK(st->st_mode); }
 
@@ -248,7 +246,6 @@ func handleID(obj *C.dfs_obj_t) any {
 	return [2]uint64{uint64(oid.hi), uint64(oid.lo)}
 }
 
-// statFromC converts the C stat the lookup calls fill into an Info.
 func statFromC(st *C.struct_stat) Info {
 	return Info{
 		Size:   int64(st.st_size),
@@ -490,13 +487,8 @@ func (f *dfsFS) statLocked(p string) (Info, error) {
 	if err := pathErr(p, dfsErrno(C.dfs_stat(f.dfs, parent, cname, &st))); err != nil {
 		return Info{}, err
 	}
-	info := Info{
-		Name:   name,
-		Size:   int64(C.versitygw_size(&st)),
-		IsDir:  C.versitygw_isdir(&st) != 0,
-		IsLink: C.versitygw_islnk(&st) != 0,
-		Mtime:  int64(C.versitygw_mtime(&st)),
-	}
+	info := statFromC(&st)
+	info.Name = name
 	if strings.HasSuffix(p, "/") && !info.IsDir {
 		return Info{}, errNotExist
 	}
@@ -544,12 +536,9 @@ func (f *dfsFS) StatRel(parent Object, name string) (Info, error) {
 	if err := pathErr(name, dfsErrno(C.dfs_stat(f.dfs, p.obj, cname, &st))); err != nil {
 		return Info{}, err
 	}
-	return Info{
-		Name:  name,
-		Size:  int64(C.versitygw_size(&st)),
-		IsDir: C.versitygw_isdir(&st) != 0,
-		Mtime: int64(C.versitygw_mtime(&st)),
-	}, nil
+	info := statFromC(&st)
+	info.Name = name
+	return info, nil
 }
 
 func (f *dfsFS) SetXattr(obj Object, name string, value []byte) error {
@@ -651,9 +640,10 @@ func (f *dfsFS) readDirObj(obj Object) ([]Info, error) {
 				return nil, err
 			}
 			out = append(out, Info{
-				Name:  name,
-				IsDir: st.st_mode&C.S_IFMT == C.S_IFDIR,
-				Size:  int64(st.st_size),
+				Name:   name,
+				IsDir:  st.st_mode&C.S_IFMT == C.S_IFDIR,
+				IsLink: st.st_mode&C.S_IFMT == C.S_IFLNK,
+				Size:   int64(st.st_size),
 				// glibc exposes st_mtime only as a macro; read the
 				// underlying timespec directly.
 				Mtime: int64(st.st_mtim.tv_sec),
@@ -684,6 +674,15 @@ func (f *dfsFS) releaseLocked(obj Object) error {
 	return dfsErrno(rc)
 }
 
+func (f *dfsFS) ID(obj Object) any {
+	f.gate.RLock()
+	defer f.gate.RUnlock()
+	if o := obj.(*dfsObj); o.obj != nil && f.dfs != nil {
+		return handleID(o.obj)
+	}
+	return nil
+}
+
 func (f *dfsFS) StatObj(obj Object) (Info, error) {
 	f.gate.RLock()
 	defer f.gate.RUnlock()
@@ -698,13 +697,9 @@ func (f *dfsFS) statObjLocked(obj Object) (Info, error) {
 	if err := dfsErrno(C.dfs_ostat(f.dfs, o.obj, &st)); err != nil {
 		return Info{}, err
 	}
-	return Info{
-		ID:     handleID(o.obj),
-		Size:   int64(C.versitygw_size(&st)),
-		IsDir:  C.versitygw_isdir(&st) != 0,
-		IsLink: C.versitygw_islnk(&st) != 0,
-		Mtime:  int64(C.versitygw_mtime(&st)),
-	}, nil
+	info := statFromC(&st)
+	info.ID = handleID(o.obj)
+	return info, nil
 }
 
 func (f *dfsFS) SetOclass(obj Object, oclass string) error {

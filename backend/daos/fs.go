@@ -30,6 +30,7 @@ import (
 // adapter. It does not see the rest of the container.
 type bucketFS struct {
 	dfs    FS
+	coord  *coord
 	bucket string
 }
 
@@ -52,8 +53,9 @@ func (b bucketFS) Open(name string) (fs.File, error) {
 		return nil, fsErr("open", name, err)
 	}
 	return &bucketFile{
-		dfs: b.dfs,
-		obj: obj,
+		dfs:   b.dfs,
+		coord: b.coord,
+		obj:   obj,
 		info: dfsInfo{
 			name:  base,
 			size:  info.Size,
@@ -66,6 +68,7 @@ func (b bucketFS) Open(name string) (fs.File, error) {
 
 type bucketFile struct {
 	dfs    FS
+	coord  *coord
 	obj    Object
 	info   dfsInfo
 	full   string
@@ -97,9 +100,33 @@ func (f *bucketFile) Close() error {
 	return err
 }
 
+// entries lists the directory, with the objects that are being overwritten.
+func (f *bucketFile) entries() ([]Info, error) {
+	w := f.coord.watch(f.dfs.ID(f.obj))
+	infos, err := f.dfs.ReadDirObj(f.obj)
+	names := w.stop()
+	if err != nil {
+		return nil, err
+	}
+	for _, info := range infos {
+		delete(names, info.Name)
+	}
+	for name := range names {
+		unlock := f.coord.ns.share(name)
+		info, serr := f.dfs.StatRel(f.obj, name)
+		unlock()
+		if serr == nil {
+			infos = append(infos, info)
+		} else if !errors.Is(serr, errNotExist) {
+			return nil, serr
+		}
+	}
+	return infos, nil
+}
+
 func (f *bucketFile) ReadDir(n int) ([]fs.DirEntry, error) {
 	if f.kids == nil {
-		infos, err := f.dfs.ReadDirObj(f.obj)
+		infos, err := f.entries()
 		if err != nil {
 			return nil, fsErr("readdir", f.full, err)
 		}
@@ -109,6 +136,7 @@ func (f *bucketFile) ReadDir(n int) ([]fs.DirEntry, error) {
 				name:  info.Name,
 				size:  info.Size,
 				dir:   info.IsDir,
+				link:  info.IsLink,
 				mtime: info.Mtime,
 			})
 		}
@@ -138,6 +166,7 @@ type dfsInfo struct {
 	name  string
 	size  int64
 	dir   bool
+	link  bool
 	mtime int64
 }
 
@@ -146,6 +175,9 @@ func (i dfsInfo) Size() int64  { return i.size }
 func (i dfsInfo) Mode() fs.FileMode {
 	if i.dir {
 		return fs.ModeDir | 0o755
+	}
+	if i.link {
+		return fs.ModeSymlink | 0o644
 	}
 	return 0o644
 }

@@ -169,8 +169,10 @@ type coord struct {
 	uploads  uploadLocks
 	parts    namespace // see partLock
 	buckets  [64]sync.RWMutex
-	mu       sync.Mutex           // guards all below
-	readers  map[any]*openObject  // by Info.ID
+	mu       sync.Mutex          // guards all below
+	readers  map[any]*openObject // by Info.ID
+	freed    map[freedName]bool
+	watches  map[*watch]bool
 	recovery map[string]*opRecord // operations that did not finish, by id
 	hold     map[string]bool      // buckets with other leftovers, and the names of those
 	holdAll  bool                 // the startup scan could not list everything
@@ -179,6 +181,8 @@ type coord struct {
 func newCoord() *coord {
 	return &coord{
 		readers:  map[any]*openObject{},
+		freed:    map[freedName]bool{},
+		watches:  map[*watch]bool{},
 		recovery: map[string]*opRecord{},
 		hold:     map[string]bool{},
 	}
@@ -258,6 +262,69 @@ func (c *coord) hasReaders(id any) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.readers[id] != nil
+}
+
+// freedName is a name that leads nowhere for a moment, because an overwrite has
+// moved the old object aside and not yet put the new one in its place. The
+// directory is identified by its Info.ID, as links give it several paths.
+type freedName struct {
+	dir  any
+	name string
+}
+
+// free announces an overwrite. It is over when done is called, before the name
+// is unlocked.
+func (c *coord) free(dir any, name string) (done func()) {
+	f := freedName{dir, name}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.freed[f] = true
+	for w := range c.watches {
+		if w.dir == dir {
+			w.names[name] = true
+		}
+	}
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.freed, f)
+	}
+}
+
+// watch collects the names in a directory that are free at any time until it
+// is stopped. A listing that ran meanwhile can have missed them, or have read
+// them half before and half after an overwrite. It looks for the ones that it
+// missed, and reads the others again, with the lock of the name.
+type watch struct {
+	c     *coord
+	dir   any
+	names map[string]bool
+}
+
+func (c *coord) watch(dir any) *watch {
+	w := &watch{c: c, dir: dir, names: map[string]bool{}}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.watches[w] = true
+	for f := range c.freed {
+		if f.dir == dir {
+			w.names[f.name] = true
+		}
+	}
+	return w
+}
+
+func (w *watch) saw(name string) bool {
+	w.c.mu.Lock()
+	defer w.c.mu.Unlock()
+	return w.names[name]
+}
+
+func (w *watch) stop() (names map[string]bool) {
+	w.c.mu.Lock()
+	defer w.c.mu.Unlock()
+	delete(w.c.watches, w)
+	return w.names
 }
 
 // holdKey keeps the bucket of an operation that could not be undone from being

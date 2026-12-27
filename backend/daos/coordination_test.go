@@ -500,34 +500,25 @@ func TestReadersDoNotProtectOtherBuckets(t *testing.T) {
 	})
 }
 
-// failRootFS fails one open of the container root once it is armed. Making the
-// parent directories of a key begins with one.
-type failRootFS struct {
-	FS
-	armed bool
-}
+// failMoveInFS does not give a new object its name.
+type failMoveInFS struct{ FS }
 
-func (f *failRootFS) Open(p string, flags int) (Object, error) {
-	if p == "" && f.armed {
-		f.armed = false
-		return nil, errInvalid
+func (f failMoveInFS) Move(src, dst string) error {
+	if strings.Contains(src, "/put-") {
+		return errInvalid
 	}
-	return f.FS.Open(p, flags)
+	return f.FS.Move(src, dst)
 }
 
 // failOverwrite lets an overwrite of obj fail after the old object was moved
 // aside, on top of fs.
 func failOverwrite(t *testing.T, d *Daos, fs FS) {
 	t.Helper()
-	root := &failRootFS{FS: fs}
-	d.fs = &retireHookFS{FS: root, hook: func() { root.armed = true }}
-	if _, err := d.PutObject(context.Background(), s3response.PutObjectInput{
-		Bucket: backend.GetPtrFromString("bucket"),
-		Key:    backend.GetPtrFromString("obj"),
-		Body:   strings.NewReader("lost"),
-	}); err == nil {
+	d.fs = failMoveInFS{fs}
+	if err := tryPut(d, "bucket", "obj", "lost"); err == nil {
 		t.Fatal("the overwrite did not fail")
 	}
+	d.fs = fs
 }
 
 // An overwrite that fails puts the object back, and its readers stay with it.
@@ -2241,6 +2232,178 @@ func TestBucketDeletionDuringAnOverwriteFromAnotherBucket(t *testing.T) {
 		t.Errorf("the bucket deletion: %v", err)
 	}
 	if body, err := tryRead(d, "target", "obj"); err != nil || body != "new" {
+		t.Errorf("read %q, %v", body, err)
+	}
+}
+
+// listed returns the keys, the sizes and the ETags of a listing.
+func listed(d *Daos, prefix string) (objs []string, err error) {
+	out, err := d.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+		Bucket: backend.GetPtrFromString("bucket"), Prefix: &prefix, MaxKeys: int32ptr(100),
+	})
+	for _, obj := range out.Contents {
+		objs = append(objs, fmt.Sprintln(*obj.Key, *obj.Size, *obj.ETag))
+	}
+	return objs, err
+}
+
+// An object that is being replaced has no name for a moment. A listing of its
+// directory shows it all the same, by whatever path it is replaced.
+func TestListingDuringAnOverwrite(t *testing.T) {
+	for _, tt := range []struct {
+		write, prefix string
+		waits         bool
+	}{
+		{"dir/obj", "", true},
+		{"dir/obj", "dir/", true},
+		{"alias/obj", "dir/", true},
+		{"other/obj", "dir/", false},
+	} {
+		d, fs := newTest(t)
+		for _, key := range []string{"dir/a", "dir/obj", "other/obj"} {
+			putBody(t, d, key, []byte("old"))
+		}
+		linkDirectory(fs, "alias", "dir")
+		limit := 200 * time.Millisecond
+		if !tt.waits {
+			limit = 10 * time.Second
+		}
+		var got []string
+		waited, err := duringOverwrite(t, d, tt.write, limit, func() (err error) {
+			got, err = listed(d, tt.prefix)
+			return err
+		})
+		if err != nil || waited != tt.waits {
+			t.Errorf("%+v: waited %v, %v", tt, waited, err)
+		}
+		want, err := listed(d, tt.prefix)
+		if err != nil || len(want) < 2 || !slices.Equal(got, want) {
+			t.Errorf("%+v: listed %q, want %q, %v", tt, got, want, err)
+		}
+	}
+}
+
+// libdfs finds the attributes of an object by its name. If it is replaced after
+// the listing looked at its size, the ETag is that of another object.
+func TestListingShowsOneVersion(t *testing.T) {
+	for _, prefix := range []string{"obj", "latest"} {
+		d, fs := newTest(t)
+		putBody(t, d, "obj", []byte("old"))
+		putBody(t, d, "latest", nil)
+		d.fs = &attrHookFS{FS: listedLinkFS{fs, "latest", "bucket/obj"}, hook: func() { putBody(t, d, "obj", []byte("longer")) }}
+		got, err := listed(d, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want, err := listed(d, prefix); err != nil || len(want) != 1 || !slices.Equal(got, want) {
+			t.Errorf("listed %q, want %q, %v", got, want, err)
+		}
+	}
+}
+
+// listedLinkFS has a link to an object in a directory.
+type listedLinkFS struct {
+	FS
+	name, target string
+}
+
+func (l listedLinkFS) ReadDirObj(obj Object) ([]Info, error) {
+	ents, err := l.FS.ReadDirObj(obj)
+	for i := range ents {
+		if ents[i].Name == l.name {
+			ents[i].IsLink, ents[i].IsDir = true, false
+		}
+	}
+	return ents, err
+}
+
+func (l listedLinkFS) Stat(p string) (Info, error) {
+	info, err := l.FS.Stat(p)
+	if p == "bucket/"+l.name {
+		info.IsLink, info.IsDir = true, false
+	}
+	return info, err
+}
+
+// A link to a directory is an object if the directory is, with a slash at the
+// end of its key.
+func TestListingOfALinkedDirectory(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "data/", nil)
+	putBody(t, d, "data/obj", []byte("bytes"))
+	linkDirectory(fs, "alias", "data")
+	d.fs = listedLinkFS{fs, "alias", "bucket/data"}
+	for prefix, want := range map[string][]string{"alias/": {"alias/", "alias/obj"}, "alias": nil} {
+		objs, err := listed(d, prefix)
+		var keys []string
+		for _, obj := range objs {
+			keys = append(keys, strings.Fields(obj)[0])
+		}
+		if err != nil || !slices.Equal(keys, want) {
+			t.Errorf("prefix %s: listed %q, want %q, %v", prefix, keys, want, err)
+		}
+	}
+
+	// Not if the directory is no object, or if a file has the name by now.
+	putBody(t, d, "plain/obj", []byte("bytes"))
+	putBody(t, d, "file", []byte("bytes"))
+	linkDirectory(fs, "alias", "plain")
+	for _, target := range []string{"bucket/plain", "bucket/file"} {
+		d.fs = listedLinkFS{fs, "alias", target}
+		if objs, err := listed(d, "alias/"); err != nil || len(objs) != 1 || !strings.HasPrefix(objs[0], "alias/obj ") {
+			t.Errorf("%s: listed %q, %v", target, objs, err)
+		}
+	}
+}
+
+func (l listedLinkFS) OpenRel(parent Object, name string, flags int) (Object, error) {
+	if name == l.name {
+		return l.Open(l.target, flags)
+	}
+	return l.FS.OpenRel(parent, name, flags)
+}
+
+// A link shows the object that it leads to, also while that is replaced.
+func TestListingOfALinkDuringAnOverwrite(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "data/obj", []byte("old"))
+	putBody(t, d, "latest", nil)
+	d.fs = listedLinkFS{fs, "latest", "bucket/data/obj"}
+	var got []string
+	waited, err := duringOverwrite(t, d, "data/obj", 200*time.Millisecond, func() (err error) {
+		got, err = listed(d, "latest")
+		return err
+	})
+	if want, werr := listed(d, "latest"); !waited || err != nil || werr != nil || len(want) != 1 || !slices.Equal(got, want) {
+		t.Errorf("waited %v, listed %q, want %q, %v, %v", waited, got, want, err, werr)
+	}
+}
+
+// Listings do not leave anything behind.
+func TestListingsAreForgotten(t *testing.T) {
+	d, _ := newTest(t)
+	putBody(t, d, "dir/obj", []byte("old"))
+	putBody(t, d, "dir/obj", []byte("new"))
+	if _, err := listed(d, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.coord.watches) != 0 || len(d.coord.freed) != 0 {
+		t.Errorf("%d listings, %d names", len(d.coord.watches), len(d.coord.freed))
+	}
+}
+
+// While its only object is replaced a directory is empty, and can be removed
+// through the filesystem.
+func TestDirectoryRemovedDuringAnOverwrite(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "dir/obj", []byte("old"))
+	d.fs = &retireHookFS{FS: fs, hook: func() {
+		if err := fs.Remove("bucket/dir", false); err != nil {
+			t.Error(err)
+		}
+	}}
+	putBody(t, d, "dir/obj", []byte("new"))
+	if body, err := tryRead(d, "bucket", "dir/obj"); err != nil || body != "new" {
 		t.Errorf("read %q, %v", body, err)
 	}
 }

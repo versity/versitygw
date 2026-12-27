@@ -945,9 +945,15 @@ func relLookupStat(fs FS, parent Object, name string, flags int) (Object, Info, 
 }
 
 func (d *Daos) mkdirParents(p string) error {
+	_, err := d.makeParents(p)
+	return err
+}
+
+// makeParents returns what identifies the directory of p.
+func (d *Daos) makeParents(p string) (any, error) {
 	dir := pathDir(p)
 	if dir == "" || dir == "." {
-		return nil
+		return nil, nil
 	}
 	var open []Object
 	defer func() {
@@ -958,7 +964,7 @@ func (d *Daos) mkdirParents(p string) error {
 	// dfs_mkdir fails in a directory that is open for reading only.
 	cur, err := d.fs.Open("", openWrite)
 	if err != nil {
-		return mapFS(err)
+		return nil, mapFS(err)
 	}
 	open = append(open, cur)
 	for i, part := range strings.Split(clean(dir), "/") {
@@ -969,24 +975,24 @@ func (d *Daos) mkdirParents(p string) error {
 		if errors.Is(oerr, errNotExist) && i == 0 {
 			// Only CreateBucket makes a bucket. This one was deleted
 			// since the request looked for it.
-			return s3err.GetBucketErr(s3err.ErrNoSuchBucket, part)
+			return nil, s3err.GetBucketErr(s3err.ErrNoSuchBucket, part)
 		}
 		if errors.Is(oerr, errNotExist) {
 			if mkerr := d.fs.MkdirRel(cur, part); mkerr != nil && !errors.Is(mkerr, errExist) {
-				return mapFS(mkerr)
+				return nil, mapFS(mkerr)
 			}
 			next, isDir, oerr = openRelDir(d.fs, cur, part, openWrite)
 		}
 		if oerr != nil {
-			return mapFS(oerr)
+			return nil, mapFS(oerr)
 		}
 		open = append(open, next)
 		if !isDir {
-			return errNotDir
+			return nil, errNotDir
 		}
 		cur = next
 	}
-	return nil
+	return d.fs.ID(cur), nil
 }
 
 // fsOpenRelDir is an FS that opens a name in a directory and tells whether that

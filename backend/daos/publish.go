@@ -16,6 +16,7 @@ package daos
 
 import (
 	"errors"
+	"path"
 
 	"github.com/versity/versitygw/s3err"
 )
@@ -61,30 +62,29 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	}
 
 	old := retiree{record: recordPath(bucket, rec.ID)}
-	switch {
-	case err == nil && !info.IsDir:
-		// The file keeps its object id, so its readers do not notice.
-		aside, merr := d.moveAside(bucket, key, kind)
-		if merr != nil {
-			d.removeRecord(bucket, rec.ID)
-			if errors.Is(merr, errNotExist) {
-				// Somebody else is changing the name, too. That is
-				// no missing key.
-				return mapFS(merr)
-			}
-			return mapKeyErr(merr)
-		}
-		old.path, old.id = aside.path, aside.id
-	case err == nil:
-		// A directory is not moved aside. The move below fails on it.
-	case !errors.Is(err, errNotExist):
+	if err != nil && !errors.Is(err, errNotExist) {
 		d.removeRecord(bucket, rec.ID)
 		return mapKeyErr(err)
 	}
-
-	err = d.mkdirParents(dst)
+	// A directory is not moved aside. moveIn fails on it.
+	exists := err == nil && !info.IsDir
+	parent, err := d.makeParents(dst)
+	if err == nil && exists {
+		// The file keeps its object id, so its readers do not notice.
+		defer d.coord.free(parent, path.Base(dst))()
+		var aside retiree
+		aside, err = d.moveAside(bucket, key, kind)
+		old.path, old.id = aside.path, aside.id
+	}
 	if err == nil {
 		err = d.moveIn(staging, dst)
+	}
+	if errors.Is(err, errNotExist) && old.path != "" {
+		// Without the object its directory can be empty, and then
+		// somebody can remove it through dfuse.
+		if err = d.mkdirParents(dst); err == nil {
+			err = d.moveIn(staging, dst)
+		}
 	}
 	if err != nil {
 		if old.path != "" {
@@ -93,6 +93,11 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 			}
 		}
 		d.removeRecord(bucket, rec.ID)
+		if errors.Is(err, errNotExist) {
+			// Somebody else is changing the name, too. That is no
+			// missing key.
+			return mapFS(err)
+		}
 		return mapKeyErr(err)
 	}
 	done = d.retire(old)

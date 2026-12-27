@@ -84,7 +84,7 @@ func (d *Daos) walk(ctx context.Context, bucket, prefix, delim, marker string, m
 		return backend.WalkResults{}, err
 	}
 	getObj := d.fileToObj(bucket, fetchOwner)
-	results, err := backend.Walk(ctx, bucketFS{dfs: d.fs, bucket: bucket}, prefix, delim, marker, max, getObj.get, backend.SkipDirs{Root: []string{tmpDirName}})
+	results, err := backend.Walk(ctx, bucketFS{dfs: d.fs, coord: d.coord, bucket: bucket}, prefix, delim, marker, max, getObj.get, backend.SkipDirs{Root: []string{tmpDirName}})
 	getObj.Release()
 	if err != nil {
 		return backend.WalkResults{}, err
@@ -108,6 +108,7 @@ type objResolver struct {
 	owner      bool
 	cachedPath string
 	cachedOpen Object
+	watch      *watch // of the cached parent
 }
 
 func (r *objResolver) parent(objDir string) (Object, error) {
@@ -122,6 +123,7 @@ func (r *objResolver) parent(objDir string) (Object, error) {
 	}
 	r.cachedPath = parentPath
 	r.cachedOpen = parent
+	r.watch = r.d.coord.watch(r.d.fs.ID(parent))
 	return parent, nil
 }
 
@@ -131,6 +133,7 @@ func (r *objResolver) Release() {
 		r.d.fs.Release(r.cachedOpen)
 		r.cachedOpen = nil
 		r.cachedPath = ""
+		r.watch.stop()
 	}
 }
 
@@ -146,6 +149,25 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 		return s3response.Object{}, mapFS(err)
 	}
 	etag, info, rerr := d.relSummary(parent, base)
+	if entry.Type()&fs.ModeSymlink != 0 {
+		// The object has a name of its own, and an overwrite may have
+		// announced that one. See if the link still leads to it. For a
+		// moment while it is replaced, it can show without its ETag, or
+		// with that of the other version.
+		obj, now, err := relLookupStat(d.fs, parent, base, openRead)
+		if err == nil {
+			d.fs.Release(obj)
+		}
+		if err != nil || rerr != nil || now.ID != info.ID {
+			unlock := d.coord.ns.shareAll()
+			etag, info, rerr = d.relSummary(parent, base)
+			unlock()
+		}
+	} else if r.watch.saw(base) {
+		unlock := d.coord.ns.share(base)
+		etag, info, rerr = d.relSummary(parent, base)
+		unlock()
+	}
 	if rerr != nil {
 		if errors.Is(rerr, errNotExist) {
 			// The entry vanished between enumeration and lookup.
@@ -153,14 +175,16 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 		}
 		return s3response.Object{}, mapFS(rerr)
 	}
-	if etag == "" {
-		if entry.IsDir() {
-			return s3response.Object{}, backend.ErrSkipObj
-		}
+	// A link to a directory has a slash at the end if the walker asks for the
+	// directory object. The link itself is no object, and neither is a
+	// directory without an etag.
+	isDir := entry.IsDir() || strings.HasSuffix(objPath, "/")
+	if info.IsDir != isDir || isDir && etag == "" {
+		return s3response.Object{}, backend.ErrSkipObj
 	}
 	key := objPath
 	size := info.Size
-	if entry.IsDir() {
+	if isDir {
 		size = 0
 		if !strings.HasSuffix(key, "/") {
 			key += "/"
