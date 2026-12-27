@@ -132,9 +132,6 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	dst := objectPath(bucket, key)
 	opID := newOpID()
 	rec := opRecord{ID: opID, Kind: recKindDelete, Bucket: bucket, Key: key}
-	if err := d.writeRecord(rec); err != nil {
-		return err
-	}
 
 	gate := d.coord.bucketLock(bucket)
 	gate.RLock()
@@ -145,16 +142,16 @@ func (d *Daos) deleteFile(bucket, key string) error {
 
 	info, err := d.fs.Stat(dst)
 	if errors.Is(err, errNotExist) {
-		d.removeRecord(bucket, opID)
 		return nil // delete of an absent key succeeds
 	}
 	if err != nil {
-		d.removeRecord(bucket, opID)
 		return mapKeyErr(err)
 	}
 	if info.IsDir {
-		d.removeRecord(bucket, opID)
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if err := d.writeRecord(rec); err != nil {
+		return err
 	}
 	rp := retirePathFor(bucket, key)
 	if merr := d.fs.Move(dst, rp); merr != nil {

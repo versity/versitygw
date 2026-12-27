@@ -1094,3 +1094,174 @@ func TestOperationsOnSharedNames(t *testing.T) {
 		t.Errorf("left behind: %q", left)
 	}
 }
+
+// attrHookFS runs a hook before the first read or change of an attribute.
+type attrHookFS struct {
+	FS
+	hook, set func()
+}
+
+func (a *attrHookFS) SetXattr(obj Object, name string, value []byte) error {
+	if hook := a.set; hook != nil {
+		a.set = nil
+		hook()
+	}
+	return a.FS.SetXattr(obj, name, value)
+}
+
+func (a *attrHookFS) GetXattr(obj Object, name string) ([]byte, error) {
+	if hook := a.hook; hook != nil {
+		a.hook = nil
+		hook()
+	}
+	return a.FS.GetXattr(obj, name)
+}
+
+// libdfs finds the attributes of an open object by its name. An overwrite must
+// not come between the two, or the answer has the old bytes and the new ETag.
+func TestOverwriteWaitsForTheAttributes(t *testing.T) {
+	bucket, key := "bucket", "obj"
+	source := bucket + "/" + key
+	for name, read := range map[string]func(*Daos) error{
+		"GET": func(d *Daos) error {
+			out, err := d.GetObject(context.Background(), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+			if err == nil {
+				err = out.Body.Close()
+			}
+			return err
+		},
+		"HEAD": func(d *Daos) error {
+			_, err := d.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &bucket, Key: &key})
+			return err
+		},
+		"tags": func(d *Daos) error {
+			_, err := d.GetObjectTagging(context.Background(), bucket, key, "")
+			return err
+		},
+		"PUT of tags": func(d *Daos) error {
+			return d.PutObjectTagging(context.Background(), bucket, key, "", map[string]string{"a": "b"})
+		},
+		"copy": func(d *Daos) error {
+			_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+				Bucket: &bucket, Key: backend.GetPtrFromString("copy"), CopySource: &source,
+			})
+			return err
+		},
+		"copy onto itself": func(d *Daos) error {
+			_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+				Bucket: &bucket, Key: &key, CopySource: &source, MetadataDirective: types.MetadataDirectiveReplace,
+			})
+			return err
+		},
+		"part copy": func(d *Daos) error {
+			id, part := startUpload(t, d, "parts").UploadId, int32(1)
+			_, err := d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+				Bucket: &bucket, Key: backend.GetPtrFromString("parts"), UploadId: &id, PartNumber: &part, CopySource: &source,
+			})
+			return err
+		},
+	} {
+		d, fs := newTest(t)
+		putBody(t, d, key, []byte("old"))
+		done := make(chan error, 1)
+		hook := func() {
+			go func() { done <- tryPut(d, bucket, key, "new") }()
+			time.Sleep(100 * time.Millisecond)
+			if fs.root.kids[bucket].kids[key] == nil || string(fs.root.kids[bucket].kids[key].data) != "old" {
+				t.Errorf("%s: the object was replaced before its attributes were used", name)
+			}
+		}
+		if name == "PUT of tags" {
+			d.fs = &attrHookFS{FS: fs, set: hook}
+		} else {
+			d.fs = &attrHookFS{FS: fs, hook: hook}
+		}
+		if err := read(d); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := <-done; err != nil {
+			t.Errorf("%s: PUT: %v", name, err)
+		}
+	}
+}
+
+// Other requests must not take an object for missing while it is replaced.
+func TestRequestsDuringAnOverwrite(t *testing.T) {
+	bucket, key := "bucket", "dir/obj"
+	for name, c := range map[string]struct {
+		request func(*Daos) error
+		fails   bool
+		left    bool // the object is there afterwards
+	}{
+		"DELETE": {left: false, request: func(d *Daos) error {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+			return err
+		}},
+		"DELETE of the directory": {left: true, fails: true, request: func(d *Daos) error {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: backend.GetPtrFromString("dir/")})
+			return err
+		}},
+		"PUT of a directory below": {left: true, fails: true, request: func(d *Daos) error {
+			return tryPut(d, bucket, "dir/obj/below/", "")
+		}},
+		"PUT of tags": {left: true, request: func(d *Daos) error {
+			return d.PutObjectTagging(context.Background(), bucket, key, "", map[string]string{"a": "b"})
+		}},
+	} {
+		d, _ := newTest(t)
+		putBody(t, d, key, []byte("old"))
+		waited, err := duringOverwrite(t, d, key, 200*time.Millisecond, func() error { return c.request(d) })
+		if !waited || (err != nil) != c.fails {
+			t.Errorf("%s: waited %v, %v", name, waited, err)
+		}
+		if body, err := tryRead(d, bucket, key); (err == nil) != c.left || c.left && body != "new" {
+			t.Errorf("%s: read %q, %v", name, body, err)
+		}
+	}
+}
+
+// goneFS has no object at a path any more once one was moved there.
+type goneFS struct {
+	FS
+	path string
+	gone bool
+}
+
+func (g *goneFS) Move(src, dst string) error {
+	err := g.FS.Move(src, dst)
+	if err == nil && dst == g.path {
+		g.gone = true
+	}
+	return err
+}
+
+func (g *goneFS) Open(p string, flags int) (Object, error) {
+	if g.gone && p == g.path {
+		return nil, errNotExist
+	}
+	return g.FS.Open(p, flags)
+}
+
+func (g *goneFS) Stat(p string) (Info, error) {
+	if g.gone && p == g.path {
+		return Info{}, errNotExist
+	}
+	return g.FS.Stat(p)
+}
+
+func TestCopyThatIsDeletedAtOnce(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	d.fs = &goneFS{FS: fs, path: "bucket/copy"}
+	out, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+		Bucket:     backend.GetPtrFromString("bucket"),
+		Key:        backend.GetPtrFromString("copy"),
+		CopySource: backend.GetPtrFromString("bucket/obj"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at := out.CopyObjectResult.LastModified; at == nil || time.Since(*at) > time.Minute {
+		t.Errorf("last modified %v", at)
+	}
+}

@@ -20,13 +20,16 @@ package daos
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -618,5 +621,56 @@ func TestLiveGetThroughLinks(t *testing.T) {
 		if err != nil || string(body) != "bytes" || *out.ETag != `"4b3a6218bb3e3a7303e8a171a60fcf92"` {
 			t.Errorf("%s: %q with the ETag %s, %v", key, body, *out.ETag, err)
 		}
+	}
+}
+
+// A key that ends in a slash is a directory. Its DELETE leaves a file alone.
+func TestLiveDeleteOfAFileAsADirectory(t *testing.T) {
+	bucket, be := openLive(t)
+	ctx := context.Background()
+	key, dir := "obj", "obj/"
+	if _, err := be.PutObject(ctx, s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &dir}); err != nil {
+		t.Error(err)
+	}
+	if _, err := be.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+		t.Errorf("the file after DELETE %s: %v", dir, err)
+	}
+}
+
+// An overwrite between the lookup of a GET and the attributes it reads must not
+// change what the GET returns.
+func TestLiveGetDuringAnOverwrite(t *testing.T) {
+	bucket, be := openLive(t)
+	ctx := context.Background()
+	key := "obj"
+	put := func(body string) error {
+		_, err := be.PutObject(ctx, s3response.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader(body)})
+		return err
+	}
+	if err := put("old"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	be.fs = &attrHookFS{FS: be.fs, hook: func() {
+		go func() { done <- put("new") }()
+		time.Sleep(time.Second)
+	}}
+	out, err := be.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(out.Body)
+	out.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(body))); *out.ETag != want {
+		t.Errorf("%q with the ETag %s, want %s", body, *out.ETag, want)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

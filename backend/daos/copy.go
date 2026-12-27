@@ -70,7 +70,7 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 	if err := d.bucketExists(dstBucket); err != nil {
 		return out, err
 	}
-	info, obj, srcLease, err := d.openLive(srcBucket, srcKey, openRead)
+	info, obj, srcLease, unlockSrc, err := d.openLive(srcBucket, srcKey, openRead)
 	if err != nil {
 		return out, err
 	}
@@ -79,6 +79,8 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 		d.fs.Release(obj)
 	}()
 	srcETag, meta, headers, err := d.attrs(obj)
+	tagging, tagErr := d.copyTagging(input, obj)
+	unlockSrc()
 	if err != nil {
 		return out, err
 	}
@@ -94,9 +96,8 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 		input.MetadataDirective != types.MetadataDirectiveReplace {
 		return out, s3err.GetAPIError(s3err.ErrInvalidCopyDest)
 	}
-	tagging, err := d.copyTagging(input, obj)
-	if err != nil {
-		return out, err
+	if tagErr != nil {
+		return out, tagErr
 	}
 	po := putInputFromCopy(input, meta, headers)
 	po.Tagging = tagging
@@ -119,8 +120,16 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 	if err != nil {
 		return out, err
 	}
-	dstInfo, err := d.fs.Stat(objectPath(dstBucket, dstKey))
-	if err != nil {
+	unlock := d.coord.ns.share(dstKey)
+	dst, dstInfo, err := lookupStat(d.fs, objectPath(dstBucket, dstKey), openRead)
+	unlock()
+	switch {
+	case err == nil:
+		d.fs.Release(dst)
+	case errors.Is(err, errNotExist) || errors.Is(err, errNotDir):
+		// The copy was made, and somebody removed it since.
+		dstInfo.Mtime = time.Now().Unix()
+	default:
 		return out, mapFS(err)
 	}
 	etag := putOut.ETag
@@ -179,7 +188,7 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 	if err := d.bucketExists(srcBucket); err != nil {
 		return out, err
 	}
-	info, obj, srcLease, err := d.openLive(srcBucket, srcKey, openRead)
+	info, obj, srcLease, unlockSrc, err := d.openLive(srcBucket, srcKey, openRead)
 	if err != nil {
 		return out, err
 	}
@@ -188,6 +197,7 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 		d.fs.Release(obj)
 	}()
 	srcETag, _, _, err := d.attrs(obj)
+	unlockSrc()
 	if err != nil {
 		return out, err
 	}

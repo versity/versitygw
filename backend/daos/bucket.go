@@ -453,29 +453,34 @@ func (d *Daos) PutObjectTagging(_ context.Context, bucket, object, versionID str
 	if versionID != "" {
 		return s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionID)
 	}
-	p, err := d.objectAttrPath(bucket, object)
+	obj, done, err := d.openTagged(bucket, object)
 	if err != nil {
 		return err
 	}
+	defer done()
 	if tags == nil {
-		return d.removeXattr(p, attrTags)
+		if err := d.fs.RemoveXattr(obj, attrTags); !errors.Is(err, errNotExist) {
+			return mapFS(err)
+		}
+		return nil
 	}
 	raw, err := json.Marshal(tags)
 	if err != nil {
 		return fmt.Errorf("marshal tags: %w", err)
 	}
-	return d.setXattr(p, attrTags, raw)
+	return mapFS(d.fs.SetXattr(obj, attrTags, raw))
 }
 
 func (d *Daos) GetObjectTagging(_ context.Context, bucket, object, versionID string) (map[string]string, error) {
 	if versionID != "" {
 		return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionID)
 	}
-	p, err := d.objectAttrPath(bucket, object)
+	obj, done, err := d.openTagged(bucket, object)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := d.xattr(p, attrTags)
+	defer done()
+	raw, err := d.fs.GetXattr(obj, attrTags)
 	if errors.Is(err, errNotExist) {
 		return map[string]string{}, nil
 	}
@@ -559,20 +564,24 @@ func (d *Daos) getBucketBytes(bucket, name string) ([]byte, error) {
 	return raw, nil
 }
 
-func (d *Daos) objectAttrPath(bucket, object string) (string, error) {
+// openTagged opens an object to read or change its tags. The gateway does not
+// replace or remove the object until done is called.
+func (d *Daos) openTagged(bucket, object string) (obj Object, done func(), err error) {
 	if err := d.bucketExists(bucket); err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	if object == "" {
-		return "", s3err.GetAPIError(s3err.ErrNoSuchKey)
+		return nil, nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
-	if _, obj, lease, err := d.openLive(bucket, object, openRead); err != nil {
-		return "", err
-	} else {
+	_, obj, lease, unlock, err := d.openLive(bucket, object, openRead)
+	if err != nil {
+		return nil, nil, err
+	}
+	return obj, func() {
+		unlock()
 		lease.release(d.fs)
 		d.fs.Release(obj)
-	}
-	return objectPath(bucket, object), nil
+	}, nil
 }
 
 func (d *Daos) removeXattr(p, name string) error {

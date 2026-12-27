@@ -184,10 +184,11 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 	if err := validBucketName(bucket); err != nil {
 		return nil, err
 	}
-	info, obj, lease, err := d.openLive(bucket, key, openRead)
+	info, obj, lease, unlock, err := d.openLive(bucket, key, openRead)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 	release := func() {
 		lease.release(d.fs)
 		d.fs.Release(obj)
@@ -369,10 +370,11 @@ func (d *Daos) HeadObject(_ context.Context, input *s3.HeadObjectInput) (*s3.Hea
 	if err := d.bucketExists(bucket); err != nil {
 		return nil, err
 	}
-	info, obj, lease, err := d.openLive(bucket, key, openRead)
+	info, obj, lease, unlock, err := d.openLive(bucket, key, openRead)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 	defer func() {
 		lease.release(d.fs)
 		d.fs.Release(obj)
@@ -455,32 +457,31 @@ func (d *Daos) DeleteObject(_ context.Context, input *s3.DeleteObjectInput) (*s3
 	if err := d.bucketExists(bucket); err != nil {
 		return nil, err
 	}
-	info, err := d.fs.Stat(objectPath(bucket, key))
-	if errors.Is(err, errNotExist) {
-		return &s3.DeleteObjectOutput{}, nil
+	remove := d.deleteFile
+	if strings.HasSuffix(key, "/") {
+		remove = d.deleteDirectory
 	}
-	if err != nil {
-		return nil, mapKeyErr(err)
-	}
-	if strings.HasSuffix(key, "/") != info.IsDir {
-		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
-	}
-	// A regular file is retired rather than removed: an open GET
-	// reader keeps its bytes, and the delete is still acknowledged
-	// now. Directories keep the nonrecursive remove below.
-	if !info.IsDir {
-		if err := d.deleteFile(bucket, key); err != nil {
-			return nil, err
-		}
-		return &s3.DeleteObjectOutput{}, nil
-	}
-	if err := d.fs.Remove(objectPath(bucket, key), false); err != nil {
-		if errors.Is(err, errNotExist) {
-			return &s3.DeleteObjectOutput{}, nil
-		}
-		return nil, mapKeyErr(err)
+	if err := remove(bucket, key); err != nil {
+		return nil, err
 	}
 	return &s3.DeleteObjectOutput{}, nil
+}
+
+// deleteDirectory removes a directory if it is empty. The lock keeps it from
+// one that only looks empty, because the object in it is being replaced.
+func (d *Daos) deleteDirectory(bucket, key string) error {
+	defer d.coord.ns.lock(key, false)()
+	p := objectPath(bucket, key)
+	// With the slash at the end of the path, Stat does not find a file.
+	// Remove would.
+	_, err := d.fs.Stat(p)
+	if err == nil {
+		err = d.fs.Remove(p, false)
+	}
+	if err != nil && !errors.Is(err, errNotExist) {
+		return mapKeyErr(err)
+	}
+	return nil
 }
 
 func (d *Daos) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
@@ -572,6 +573,7 @@ func (d *Daos) putDirectory(bucket, key string, po s3response.PutObjectInput) (s
 	if err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
+	defer d.coord.ns.lock(key, false)()
 	p := objectPath(bucket, key)
 	if err := d.mkdirParents(p); err != nil {
 		return s3response.PutObjectOutput{}, mapKeyErr(err)
@@ -765,15 +767,19 @@ var attrNames = []string{
 
 // openLive opens the object of a key and counts a reader of it. The caller
 // releases the lease and the object once the data is read.
-func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLease, error) {
+//
+// The gateway does not replace or remove the object until unlock is called.
+// What a request looks up by name has to come before: libdfs finds the
+// attributes of an open object by its name, and not by the handle.
+func (d *Daos) openLive(bucket, key string, flags int) (info Info, obj Object, lease *readerLease, unlock func(), err error) {
 	// The gateway keeps its own files there. Further down in the bucket the
 	// name is like any other.
 	if dir, _, _ := strings.Cut(clean(key), "/"); strings.EqualFold(dir, tmpDirName) {
-		return Info{}, nil, nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
+		return Info{}, nil, nil, nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
 	}
 	p := objectPath(bucket, key)
-	unlock := d.coord.ns.share(key)
-	info, obj, lease, err := d.openLease(p, flags|openNoFollow)
+	unlock = d.coord.ns.share(key)
+	info, obj, lease, err = d.openLease(p, flags|openNoFollow)
 	if err == nil && info.IsLink {
 		// The object it leads to has a name of its own.
 		d.fs.Release(obj)
@@ -781,22 +787,23 @@ func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLea
 		unlock = d.coord.ns.shareAll()
 		info, obj, lease, err = d.openLease(p, flags)
 	}
-	defer unlock()
 	if err != nil {
-		return Info{}, nil, nil, d.mapOpenErr(err, bucket)
+		unlock()
+		return Info{}, nil, nil, nil, d.mapOpenErr(err, bucket)
 	}
 	wantDir := strings.HasSuffix(key, "/")
 	if wantDir != info.IsDir {
+		unlock()
 		lease.release(d.fs)
 		d.fs.Release(obj)
-		return Info{}, nil, nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
+		return Info{}, nil, nil, nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	// libdfs reports a nonzero size on a directory (the size of its
 	// internal entry struct); an S3 directory object is always empty.
 	if info.IsDir {
 		info.Size = 0
 	}
-	return info, obj, lease, nil
+	return info, obj, lease, unlock, nil
 }
 
 // openLease opens p and counts a reader if it is an object.
