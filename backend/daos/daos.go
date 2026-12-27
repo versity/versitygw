@@ -34,6 +34,7 @@ import (
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -441,28 +442,32 @@ func (d *Daos) checkDestPreconditions(bucket, key string, ifMatch, ifNoneMatch *
 }
 
 func (d *Daos) DeleteObject(_ context.Context, input *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) {
-	if input.IfMatch != nil || input.IfMatchLastModifiedTime != nil || input.IfMatchSize != nil {
-		return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
-	}
-	if awsString(input.VersionId) != "" {
-		return nil, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, awsString(input.VersionId))
-	}
-	bucket := awsString(input.Bucket)
-	key := awsString(input.Key)
-	if key == "" {
-		return nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
-	}
-	if err := d.bucketExists(bucket); err != nil {
+	if err := d.bucketExists(awsString(input.Bucket)); err != nil {
 		return nil, err
 	}
-	remove := d.deleteFile
-	if strings.HasSuffix(key, "/") {
-		remove = d.deleteDirectory
-	}
-	if err := remove(bucket, key); err != nil {
+	if err := d.deleteObject(input); err != nil {
 		return nil, err
 	}
 	return &s3.DeleteObjectOutput{}, nil
+}
+
+// deleteObject is DeleteObject in a bucket that was there. If it is gone since,
+// so is the object.
+func (d *Daos) deleteObject(input *s3.DeleteObjectInput) error {
+	if input.IfMatch != nil || input.IfMatchLastModifiedTime != nil || input.IfMatchSize != nil {
+		return s3err.GetAPIError(s3err.ErrNotImplemented)
+	}
+	if awsString(input.VersionId) != "" {
+		return s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, awsString(input.VersionId))
+	}
+	bucket, key := awsString(input.Bucket), awsString(input.Key)
+	if key == "" {
+		return s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if strings.HasSuffix(key, "/") {
+		return d.deleteDirectory(bucket, key)
+	}
+	return d.deleteFile(bucket, key)
 }
 
 // deleteDirectory removes a directory if it is empty. The lock keeps it from
@@ -482,22 +487,52 @@ func (d *Daos) deleteDirectory(bucket, key string) error {
 	return nil
 }
 
-func (d *Daos) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
+// deleteWorkers is how many keys of one DeleteObjects request are deleted at
+// the same time.
+const deleteWorkers = 16
+
+func (d *Daos) DeleteObjects(_ context.Context, input *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
 	if err := d.bucketExists(awsString(input.Bucket)); err != nil {
 		return s3response.DeleteResult{}, err
 	}
+	objects := input.Delete.Objects
+	paths := make([]string, len(objects))
+	for i, obj := range objects {
+		paths[i] = clean(awsString(obj.Key)) + "/"
+	}
+	errs := make([]error, len(objects))
+	for start, end := 0, 0; start < len(objects); start = end {
+		// A key waits for the ones before it if one of them is in a
+		// directory of the other.
+		for end = start + 1; end < len(objects); end++ {
+			if slices.ContainsFunc(paths[start:end], func(p string) bool {
+				return strings.HasPrefix(p, paths[end]) || strings.HasPrefix(paths[end], p)
+			}) {
+				break
+			}
+		}
+		var workers errgroup.Group
+		workers.SetLimit(deleteWorkers)
+		for i, obj := range objects[start:end] {
+			workers.Go(func() error {
+				errs[start+i] = d.deleteObject(&s3.DeleteObjectInput{
+					Bucket:                  input.Bucket,
+					Key:                     obj.Key,
+					VersionId:               obj.VersionId,
+					IfMatch:                 obj.ETag,
+					IfMatchLastModifiedTime: obj.LastModifiedTime,
+					IfMatchSize:             obj.Size,
+				})
+				return nil
+			})
+		}
+		_ = workers.Wait()
+	}
+
 	var result s3response.DeleteResult
-	for _, obj := range input.Delete.Objects {
-		_, err := d.DeleteObject(ctx, &s3.DeleteObjectInput{
-			Bucket:                  input.Bucket,
-			Key:                     obj.Key,
-			VersionId:               obj.VersionId,
-			IfMatch:                 obj.ETag,
-			IfMatchLastModifiedTime: obj.LastModifiedTime,
-			IfMatchSize:             obj.Size,
-		})
-		if err != nil {
-			result.Error = append(result.Error, s3err.ObjectDeleteError(obj.Key, obj.VersionId, err))
+	for i, obj := range objects {
+		if errs[i] != nil {
+			result.Error = append(result.Error, s3err.ObjectDeleteError(obj.Key, obj.VersionId, errs[i]))
 			continue
 		}
 		result.Deleted = append(result.Deleted, types.DeletedObject{Key: obj.Key, VersionId: obj.VersionId})

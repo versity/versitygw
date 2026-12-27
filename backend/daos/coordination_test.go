@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1484,4 +1486,124 @@ func TestRestartAfterAnInterruptedDelete(t *testing.T) {
 	d.fs = keepRetiredFS{fs}
 	deleteKey(t, d, "obj")
 	wantNotEmpty(t, NewWithFS(fs).DeleteBucket(context.Background(), "bucket"))
+}
+
+// pairFS holds every move back until another one has come.
+type pairFS struct {
+	FS
+	came  atomic.Int32
+	alone atomic.Bool
+}
+
+func (p *pairFS) Move(src, dst string) error {
+	p.came.Add(1)
+	for wait := time.Now().Add(10 * time.Second); p.came.Load() < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(wait) {
+			p.alone.Store(true)
+			break
+		}
+	}
+	return p.FS.Move(src, dst)
+}
+
+func deleteAll(t *testing.T, d *Daos, keys ...string) (deleted, failed []string) {
+	t.Helper()
+	in := &s3.DeleteObjectsInput{Bucket: backend.GetPtrFromString("bucket"), Delete: &types.Delete{}}
+	for _, key := range keys {
+		in.Delete.Objects = append(in.Delete.Objects, types.ObjectIdentifier{Key: &key})
+	}
+	res, err := d.DeleteObjects(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range res.Deleted {
+		deleted = append(deleted, *obj.Key)
+	}
+	for _, obj := range res.Error {
+		failed = append(failed, *obj.Key)
+	}
+	return deleted, failed
+}
+
+func TestDeleteObjectsAtTheSameTime(t *testing.T) {
+	d, fs := newTest(t)
+	if d.coord.ns.stripe("one") == d.coord.ns.stripe("two") {
+		t.Fatal("the names share a lock")
+	}
+	putBody(t, d, "one", []byte("1"))
+	putBody(t, d, "two", []byte("2"))
+	pair := &pairFS{FS: fs}
+	d.fs = pair
+	if deleted, failed := deleteAll(t, d, "one", "two"); len(deleted) != 2 || len(failed) != 0 {
+		t.Errorf("deleted %q, failed %q", deleted, failed)
+	}
+	if pair.alone.Load() {
+		t.Error("the second object waited for the first one")
+	}
+}
+
+// A bucket that is deleted during the request takes its objects with it.
+func TestDeleteObjectsWhileTheBucketIsDeleted(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "last", []byte("bytes"))
+	d.fs = &removeHookFS{FS: fs, hook: func() {
+		if err := fs.Remove("bucket", true); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	// The second "last" waits for the first one, and so does all behind it.
+	if deleted, failed := deleteAll(t, d, "last", "last", "gone"); len(deleted) != 3 {
+		t.Errorf("deleted %q, failed %q", deleted, failed)
+	}
+}
+
+// slowMoveFS takes its time to move a file.
+type slowMoveFS struct{ FS }
+
+func (s slowMoveFS) Move(src, dst string) error {
+	time.Sleep(20 * time.Millisecond)
+	return s.FS.Move(src, dst)
+}
+
+// The keys of a request can depend on one another. The result is the same as
+// if they were deleted one after another.
+func TestDeleteObjectsKeepsTheOrder(t *testing.T) {
+	for _, keys := range [][]string{
+		{"dir/a", "dir/b", "dir/sub/c", "dir/sub/", "dir/"},
+		{"dir/", "dir/a", "dir/b", "last"},
+		{"empty/", "empty"},
+		{"empty", "empty/"},
+		{"last", "last/below"},
+		{"last/below", "last"},
+		{"last", "gone", "last", "dir//a", "dir/a"},
+	} {
+		tree := func() (*Daos, *Fake) {
+			d, fs := newTest(t)
+			for _, key := range []string{"dir/", "dir/a", "dir/b", "dir/sub/", "dir/sub/c", "empty/", "last"} {
+				putBody(t, d, key, nil)
+			}
+			d.fs = slowMoveFS{fs}
+			return d, fs
+		}
+		d, want := tree()
+		var wantDeleted, wantFailed []string
+		for _, key := range keys {
+			if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: &key}); err != nil {
+				wantFailed = append(wantFailed, key)
+			} else {
+				wantDeleted = append(wantDeleted, key)
+			}
+		}
+		d, got := tree()
+		deleted, failed := deleteAll(t, d, keys...)
+		if !slices.Equal(deleted, wantDeleted) || !slices.Equal(failed, wantFailed) {
+			t.Errorf("%q: deleted %q, failed %q, want %q and %q", keys, deleted, failed, wantDeleted, wantFailed)
+		}
+		for _, key := range []string{"dir", "dir/a", "dir/b", "dir/sub", "dir/sub/c", "empty", "last"} {
+			_, gotErr := got.Stat("bucket/" + key)
+			if _, wantErr := want.Stat("bucket/" + key); (gotErr == nil) != (wantErr == nil) {
+				t.Errorf("%q: %s: %v, want %v", keys, key, gotErr, wantErr)
+			}
+		}
+	}
 }
