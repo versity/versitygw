@@ -181,13 +181,16 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 	if versionID != "" {
 		return out, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionID)
 	}
+	// See UploadPart.
+	unlock := d.coord.uploads.lockShared(uploadID)
+	defer unlock()
+	if d.coord.uploadHeld(uploadID) {
+		return out, d.coord.holdUpload(bucket, key, uploadID, nil)
+	}
 	uploadDir, err := d.uploadDirReady(bucket, key, uploadID)
 	if err != nil {
 		return out, err
 	}
-	// See UploadPart.
-	unlock := d.coord.uploads.lockShared(uploadID)
-	defer unlock()
 	if err := d.bucketExists(srcBucket); err != nil {
 		return out, err
 	}

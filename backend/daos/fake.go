@@ -386,11 +386,11 @@ func (f *Fake) Move(src, dst string) error {
 	f.moveCount++
 	if f.failMove {
 		f.failMove = false
-		return errNotExist
+		return errInvalid
 	}
 	if f.failMoveAt > 0 && f.moveCount == f.failMoveAt {
 		f.failMoveAt = 0
-		return errNotExist
+		return errInvalid
 	}
 	sp, sb, err := f.parent(src, false)
 	if err != nil {

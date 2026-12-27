@@ -714,3 +714,42 @@ func TestLiveDeleteOfAForeignObject(t *testing.T) {
 		t.Errorf("left in the bucket: %+v, %v", left, err)
 	}
 }
+
+// Run it with DFS_USE_DTX=1 as well.
+func TestLiveLinksCanBeDeleted(t *testing.T) {
+	mount := os.Getenv("DAOS_DFUSE")
+	if mount == "" {
+		t.Skip("DAOS_DFUSE is required")
+	}
+	bucket, be := openLive(t)
+	dir := filepath.Join(mount, bucket)
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"link", "dangling", "replaced"} {
+		target := "file"
+		if name == "dangling" {
+			target = "nowhere"
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"link", "dangling"} {
+		if _, err := be.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+			t.Errorf("DELETE %s: %v", key, err)
+		}
+	}
+	if err := tryPut(be, bucket, "replaced", "new"); err != nil {
+		t.Errorf("PUT onto a link: %v", err)
+	}
+	for key, want := range map[string]string{"replaced": "new", "file": "bytes"} {
+		if body, err := tryRead(be, bucket, key); err != nil || body != want {
+			t.Errorf("%s: read %q, %v", key, body, err)
+		}
+	}
+	left, err := be.fs.ReadDir(bucket)
+	if err != nil || len(left) != 3 {
+		t.Errorf("left in the bucket: %+v, %v", left, err)
+	}
+}

@@ -21,7 +21,8 @@ import (
 )
 
 // PUT, CopyObject and the completion of an upload write a staged file and then
-// give it the name of the object with publish.
+// give it the name of the object with publish. DELETE of a file shares the
+// first half of publish, moveAside.
 
 // publish gives a staged file the name of the key. With the lock of the name it
 // checks the conditions, moves the current object aside and the new one in. If
@@ -62,14 +63,17 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	switch {
 	case err == nil && !info.IsDir:
 		// The file keeps its object id, so its readers do not notice.
-		old.path = retirePathFor(bucket, key)
-		if merr := d.fs.Move(dst, old.path); merr != nil {
+		aside, merr := d.moveAside(bucket, key, kind)
+		if merr != nil {
 			d.removeRecord(bucket, rec.ID)
-			if aerr := d.ambiguousAfter(merr, dst, old.path, rec); aerr != nil {
-				return aerr
+			if errors.Is(merr, errNotExist) {
+				// Somebody else is changing the name, too. That is
+				// no missing key.
+				return mapFS(merr)
 			}
 			return mapKeyErr(merr)
 		}
+		old.path, old.id = aside.path, aside.id
 	case err == nil:
 		// A directory is not moved aside. The move below fails on it.
 	case !errors.Is(err, errNotExist):
@@ -79,12 +83,12 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 
 	err = d.mkdirParents(dst)
 	if err == nil {
-		err = d.fs.Move(staging, dst)
+		err = d.moveIn(staging, dst)
 	}
 	if err != nil {
 		if old.path != "" {
-			if rerr := d.fs.Move(old.path, dst); rerr != nil {
-				return d.coord.holdKey(bucket, key, rec.ID, kind, []string{old.path, staging, dst})
+			if rerr := d.putBack(bucket, key, kind, old.path); rerr != nil {
+				return rerr
 			}
 		}
 		d.removeRecord(bucket, rec.ID)
@@ -94,32 +98,69 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	return nil
 }
 
+// moveAside gives the file or the link of a key a new name in the temporary
+// directory of the bucket, so that its readers keep it. Every such name is new,
+// so two operations on one key never collide.
+//
+// It looks at what has the new name then. Through dfuse anybody can put a
+// directory in the place of the file before it is moved. That goes back. And
+// dfs_move makes the new name before it removes the old one. If it fails in
+// between, both lead to the object, and removing one takes the bytes from the
+// other. So both stay, and the bucket is held.
+//
+// The path is empty if there is nothing at the new name. After a success, that
+// is a link that libdfs did not move, see deleteFile.
+func (d *Daos) moveAside(bucket, key, op string) (retiree, error) {
+	p, aside := objectPath(bucket, key), retirePathFor(bucket, key)
+	merr := d.fs.Move(p, aside)
+	info, err := kind(d.fs, aside)
+	switch {
+	case errors.Is(err, errNotExist):
+		return retiree{}, merr
+	case merr == nil && !info.IsDir: // or unknown, then id is nil
+		return retiree{path: aside, id: info.ID}, nil
+	case merr != nil:
+		return retiree{}, d.coord.holdKey(bucket, key, "", op, []string{p, aside})
+	}
+	if err := d.putBack(bucket, key, op, aside); err != nil {
+		return retiree{}, err
+	}
+	return retiree{}, errFileOverDir
+}
+
+// putBack undoes moveAside. If the name is taken again, both stay where they
+// are, and the bucket is held.
+func (d *Daos) putBack(bucket, key, op, aside string) error {
+	p := objectPath(bucket, key)
+	if _, err := kind(d.fs, p); errors.Is(err, errNotExist) && d.fs.Move(aside, p) == nil {
+		return nil
+	}
+	return d.coord.holdKey(bucket, key, "", op, []string{p, aside})
+}
+
+// moveIn gives a staged file its name. If that fails half way, it takes the
+// name back. The caller removes the staged file, and the name would be left
+// without data.
+func (d *Daos) moveIn(staging, dst string) error {
+	err := d.fs.Move(staging, dst)
+	if err != nil {
+		staged, serr := kind(d.fs, staging)
+		named, nerr := kind(d.fs, dst)
+		if serr == nil && nerr == nil && staged.ID == named.ID {
+			_ = d.fs.Remove(dst, false)
+		}
+	}
+	return err
+}
+
 // retire is the last step of an operation that has committed. It returns
 // r if it can be removed right away. Otherwise the last reader removes it.
 // A file that cannot be identified stays until its bucket is deleted.
 func (d *Daos) retire(r retiree) retiree {
-	if r.path == "" {
-		return r
-	}
-	id, err := d.objectID(r.path)
-	if err != nil || d.coord.retire(id, r) {
+	if r.path != "" && (r.id == nil || d.coord.retire(r.id, r)) {
 		return retiree{}
 	}
 	return r
-}
-
-// objectID identifies the object or the link at p, to find its readers.
-func (d *Daos) objectID(p string) (any, error) {
-	info, err := kind(d.fs, p)
-	return info.ID, err
-}
-
-// ambiguousAfter holds the key if a move failed and may have left both names.
-func (d *Daos) ambiguousAfter(moveErr error, src, dst string, rec opRecord) error {
-	if !errors.Is(moveErr, errAmbiguousMove) {
-		return nil
-	}
-	return d.coord.holdKey(rec.Bucket, rec.Key, rec.ID, rec.Kind, []string{src, dst})
 }
 
 // deleteFile deletes an object that is a file or a link. It does not wait for
@@ -146,17 +187,30 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	}
 	// A record would not add anything. If the gateway stops before the file
 	// is removed, a restart finds the file.
-	rp := retirePathFor(bucket, key)
-	if err := d.mkdirParents(rp); err != nil {
+	if err := d.mkdirParents(objectPath(bucket, tmpDirName) + "/"); err != nil {
 		return err
 	}
-	if merr := d.fs.Move(dst, rp); merr != nil {
-		rec := opRecord{Kind: recKindDelete, Bucket: bucket, Key: key}
-		if aerr := d.ambiguousAfter(merr, dst, rp, rec); aerr != nil {
-			return aerr
+	old, err := d.moveAside(bucket, key, recKindDelete)
+	if err == nil && old.path == "" {
+		// With DFS_USE_DTX, dfs_move in DAOS 2.6 does not commit the move
+		// of a link, and reports success. A link has no bytes that a
+		// reader could lose, so remove it where it is.
+		if info, err = kind(d.fs, dst); err == nil && info.IsLink {
+			err = d.fs.Remove(dst, false)
 		}
-		return mapKeyErr(merr)
 	}
-	done = d.retire(retiree{path: rp})
+	if errors.Is(err, errFileOverDir) {
+		return s3err.GetAPIError(s3err.ErrNoSuchKey)
+	}
+	if errors.Is(err, errNotExist) {
+		// Somebody else may have removed it in the meantime.
+		if _, kerr := kind(d.fs, dst); errors.Is(kerr, errNotExist) {
+			return nil
+		}
+	}
+	if err != nil {
+		return mapKeyErr(err)
+	}
+	done = d.retire(old)
 	return nil
 }

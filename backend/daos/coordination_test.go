@@ -1657,3 +1657,394 @@ func TestRestartThatCannotLookKeepsEmptyBucketsDeletable(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// halfMoveFS stops the move to a name with this prefix half way: the object has
+// both names then.
+type halfMoveFS struct {
+	FS
+	fake   *Fake
+	prefix string
+	done   bool
+}
+
+func (h *halfMoveFS) Move(src, dst string) error {
+	if h.done || !strings.HasPrefix(dst, h.prefix) {
+		return h.FS.Move(src, dst)
+	}
+	h.done = true
+	n, err := h.fake.walk(src, false)
+	if err != nil {
+		return err
+	}
+	parent, base, err := h.fake.parent(dst, false)
+	if err != nil {
+		return err
+	}
+	if old := parent.kids[base]; old != nil {
+		old.deleted = true
+	}
+	parent.kids[base] = n
+	return errInvalid
+}
+
+// If moving an object aside fails half way, removing the new name would take
+// the bytes from the old one, which may be in another bucket by then.
+func TestMoveAsideStopsHalfWay(t *testing.T) {
+	for name, change := range map[string]func(d *Daos) error{
+		"overwrite": func(d *Daos) error { return tryPut(d, "bucket", "obj", "new") },
+		"delete": func(d *Daos) error {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: backend.GetPtrFromString("obj")})
+			return err
+		},
+	} {
+		d, fs := newTest(t)
+		if err := fs.Mkdir("other"); err != nil {
+			t.Fatal(err)
+		}
+		putBody(t, d, "obj", []byte("old"))
+		d.fs = &halfMoveFS{FS: fs, fake: fs, prefix: "bucket/" + tmpDirName + "/retire-"}
+		if err := change(d); err == nil {
+			t.Errorf("%s: succeeded", name)
+		}
+		if body, err := tryRead(d, "bucket", "obj"); err != nil || body != "old" {
+			t.Errorf("%s: then read %q, %v", name, body, err)
+		}
+		if err := fs.Move("bucket/obj", "other/obj"); err != nil {
+			t.Fatal(err)
+		}
+		restarted := NewWithFS(fs)
+		for _, d := range []*Daos{d, restarted} {
+			wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+		}
+		if err := fs.Move("bucket", "renamed"); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []*Daos{d, restarted} {
+			if err := d.DeleteBucket(context.Background(), "renamed"); !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "renamed")) {
+				t.Errorf("%s: deletion of the renamed bucket: %v", name, err)
+			}
+		}
+		if body, err := tryRead(d, "other", "obj"); err != nil || body != "old" {
+			t.Errorf("%s: after the bucket deletion read %q, %v", name, body, err)
+		}
+	}
+}
+
+// A failed PUT must not leave a key without data, and a failed part must not
+// leave a part without data.
+func TestMoveIntoPlaceStopsHalfWay(t *testing.T) {
+	d, fs := newTest(t)
+	d.fs = &halfMoveFS{FS: fs, fake: fs, prefix: "bucket/obj"}
+	if err := tryPut(d, "bucket", "obj", "new"); err == nil {
+		t.Error("the PUT succeeded")
+	}
+	if fs.root.kids["bucket"].kids["obj"] != nil {
+		t.Error("a new key is left")
+	}
+
+	putBody(t, d, "old", []byte("old"))
+	d.fs = &halfMoveFS{FS: fs, fake: fs, prefix: "bucket/old"}
+	if err := tryPut(d, "bucket", "old", "new"); err == nil {
+		t.Error("the overwrite succeeded")
+	}
+	if body, err := tryRead(d, "bucket", "old"); err != nil || body != "old" {
+		t.Errorf("after the overwrite read %q, %v", body, err)
+	}
+
+	d.fs = fs
+	bucket, key := "bucket", "parts"
+	upload := startUpload(t, d, key).UploadId
+	dir, err := d.uploadDir(bucket, key, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.fs = &halfMoveFS{FS: fs, fake: fs, prefix: dir + "/1"}
+	if _, err := d.UploadPart(context.Background(), &s3.UploadPartInput{
+		Bucket: &bucket, Key: &key, UploadId: &upload, PartNumber: int32ptr(1), Body: strings.NewReader("part"),
+	}); err == nil {
+		t.Error("the part succeeded")
+	}
+	if list, err := d.ListParts(context.Background(), &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload}); err != nil || len(list.Parts) != 0 {
+		t.Errorf("parts after the error: %+v, %v", list.Parts, err)
+	}
+}
+
+// Through the filesystem somebody can put a directory in the place of an
+// object, right after the gateway looked at it. It goes back, with everything
+// in it.
+func TestDirectoryIsNotMovedAside(t *testing.T) {
+	d, fs := newTest(t)
+	bucket, key := "bucket", "obj"
+	swap := func() {
+		if err := fs.Remove("bucket/obj", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Mkdir("bucket/obj"); err != nil {
+			t.Fatal(err)
+		}
+		if err := plantFile(fs, "bucket/obj/kept"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(what string, err, want error) {
+		t.Helper()
+		if !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", what, err, want)
+		}
+		if _, err := fs.Stat("bucket/obj/kept"); err != nil {
+			t.Errorf("%s: the file in the directory: %v", what, err)
+		}
+		if left := temporaryNames(t, fs); len(left) != 0 {
+			t.Errorf("%s: left behind: %q", what, left)
+		}
+	}
+	putBody(t, d, key, []byte("old"))
+	d.fs = &beforeRetireFS{FS: fs, hook: swap}
+	_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+	check("DELETE", err, s3err.GetAPIError(s3err.ErrNoSuchKey))
+
+	if err := fs.Remove("bucket/obj", true); err != nil {
+		t.Fatal(err)
+	}
+	d.fs = fs
+	putBody(t, d, key, []byte("old"))
+	d.fs = &beforeRetireFS{FS: fs, hook: swap}
+	check("PUT", tryPut(d, bucket, key, "new"), s3err.GetAPIError(s3err.ErrExistingObjectIsDirectory))
+}
+
+// If the name is taken again by then, the directory stays aside. Neither is
+// lost, and the bucket is not deleted.
+func TestDirectoryThatCannotGoBack(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	d.fs = &retireHookFS{FS: &beforeRetireFS{FS: fs, hook: func() {
+		if err := fs.Remove("bucket/obj", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Mkdir("bucket/obj"); err != nil {
+			t.Fatal(err)
+		}
+	}}, hook: func() {
+		obj, err := fs.Open("bucket/obj", openWrite|openCreate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.Write(obj, []byte("third"), 0); err != nil {
+			t.Fatal(err)
+		}
+		fs.Release(obj)
+	}}
+	if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: backend.GetPtrFromString("obj")}); err == nil {
+		t.Error("the DELETE succeeded")
+	}
+	if body, err := tryRead(d, "bucket", "obj"); err != nil || body != "third" {
+		t.Errorf("read %q, %v", body, err)
+	}
+	if left := temporaryNames(t, fs); len(left) != 1 {
+		t.Errorf("aside: %q, want the directory", left)
+	}
+	d.fs = fs
+	deleteKey(t, d, "obj")
+	wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+	wantNotEmpty(t, NewWithFS(fs).DeleteBucket(context.Background(), "bucket"))
+}
+
+// An object that somebody else removes at the same time is gone, as asked.
+func TestObjectRemovedByAnother(t *testing.T) {
+	d, fs := newTest(t)
+	remove := func() {
+		if err := fs.Remove("bucket/obj", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putBody(t, d, "obj", []byte("old"))
+	d.fs = &beforeRetireFS{FS: fs, hook: remove}
+	deleteKey(t, d, "obj")
+	d.fs = fs
+	putBody(t, d, "obj", []byte("old"))
+	d.fs = &beforeRetireFS{FS: fs, hook: remove}
+	if err := tryPut(d, "bucket", "obj", "new"); err == nil || errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+		t.Errorf("PUT: %v", err)
+	}
+	putBody(t, d, "obj", []byte("new"))
+	if body, err := tryRead(d, "bucket", "obj"); err != nil || body != "new" {
+		t.Errorf("read %q, %v", body, err)
+	}
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Errorf("left behind: %q", left)
+	}
+}
+
+// stillLinkFS has a link at a path. Moving it does nothing and reports success,
+// as libdfs does in a transaction.
+type stillLinkFS struct {
+	*Fake
+	path string
+}
+
+func (s stillLinkFS) Kind(p string) (Info, error) {
+	info, err := s.Fake.Kind(p)
+	info.IsLink = p == s.path
+	return info, err
+}
+
+func (s stillLinkFS) Move(src, dst string) error {
+	if src == s.path {
+		return nil
+	}
+	return s.Fake.Move(src, dst)
+}
+
+// lostPartFS fails to replace a part after the bytes of the old one are gone.
+type lostPartFS struct {
+	FS
+	fake *Fake
+	part string
+}
+
+func (l lostPartFS) Move(src, dst string) error {
+	if dst != l.part {
+		return l.FS.Move(src, dst)
+	}
+	n, err := l.fake.walk(dst, false)
+	if err != nil {
+		return err
+	}
+	n.data = nil
+	return errInvalid
+}
+
+// An upload is not completed with a part that has lost its bytes.
+func TestPartThatLostItsBytes(t *testing.T) {
+	bucket, key := "bucket", "parts"
+	d, fs := newTest(t)
+	upload := startUpload(t, d, key).UploadId
+	part := types.CompletedPart{PartNumber: int32ptr(1), ETag: backend.GetPtrFromString(uploadPart(t, d, key, upload, 1, "part"))}
+	dir, err := d.uploadDir(bucket, key, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.fs = lostPartFS{fs, fs, dir + "/1"}
+	if _, err := d.UploadPart(context.Background(), &s3.UploadPartInput{
+		Bucket: &bucket, Key: &key, UploadId: &upload, PartNumber: int32ptr(1), Body: strings.NewReader("again"),
+	}); err == nil {
+		t.Error("the part succeeded")
+	}
+	d.fs = fs
+	if list, err := d.ListParts(context.Background(), &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload}); err != nil || len(list.Parts) != 0 {
+		t.Errorf("listed %+v, %v", list.Parts, err)
+	}
+	if _, _, err := d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+		Bucket: &bucket, Key: &key, UploadId: &upload,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{part}},
+	}); !errors.Is(err, s3err.GetInvalidPartErr(upload, 1, *part.ETag)) {
+		t.Errorf("completed: %v", err)
+	}
+}
+
+// keepClaimFS cannot remove the directory of a completed upload.
+type keepClaimFS struct{ FS }
+
+func (k keepClaimFS) Remove(p string, force bool) error {
+	if strings.HasSuffix(p, inProgressSuffix) {
+		return errInvalid
+	}
+	return k.FS.Remove(p, force)
+}
+
+// If its directory stays after a completion, a second one does not replace what
+// was written in between.
+func TestCompletedUploadThatStays(t *testing.T) {
+	bucket, key := "bucket", "parts"
+	d, fs := newTest(t)
+	upload := startUpload(t, d, key).UploadId
+	part := types.CompletedPart{PartNumber: int32ptr(1), ETag: backend.GetPtrFromString(uploadPart(t, d, key, upload, 1, "part"))}
+	d.fs = keepClaimFS{fs}
+	complete := func(d *Daos) error {
+		_, _, err := d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+			Bucket: &bucket, Key: &key, UploadId: &upload,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{part}},
+		})
+		return err
+	}
+	if err := complete(d); err != nil {
+		t.Fatal(err)
+	}
+	putBody(t, d, key, []byte("later"))
+	for _, d := range []*Daos{d, NewWithFS(fs)} {
+		if err := complete(d); !errors.Is(err, s3err.GetNoSuchUploadErr(upload)) {
+			t.Errorf("completed again: %v", err)
+		}
+		if list, err := d.ListParts(context.Background(), &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload}); !errors.Is(err, s3err.GetNoSuchUploadErr(upload)) {
+			t.Errorf("listed %+v, %v", list.Parts, err)
+		}
+	}
+	if body, err := tryRead(d, bucket, key); err != nil || body != "later" {
+		t.Errorf("read %q, %v", body, err)
+	}
+}
+
+// An upload whose directory got its new name only half way can lack its tags
+// there. It is not completed.
+func TestClaimStopsHalfWay(t *testing.T) {
+	bucket, key := "bucket", "parts"
+	d, fs := newTest(t)
+	upload := startUpload(t, d, key).UploadId
+	part := types.CompletedPart{PartNumber: int32ptr(1), ETag: backend.GetPtrFromString(uploadPart(t, d, key, upload, 1, "part"))}
+	dir, err := d.uploadDir(bucket, key, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.fs = &halfMoveFS{FS: fs, fake: fs, prefix: dir + "."}
+	if _, _, err := d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+		Bucket: &bucket, Key: &key, UploadId: &upload,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{part}},
+	}); err == nil || !d.coord.uploadHeld(upload) {
+		t.Errorf("held %v, %v", d.coord.uploadHeld(upload), err)
+	}
+	if fs.root.kids[bucket].kids[key] != nil {
+		t.Error("the object is there")
+	}
+	d.fs = fs
+	putBody(t, d, "src", []byte("bytes"))
+	if _, err := d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+		Bucket: &bucket, Key: &key, UploadId: &upload, PartNumber: int32ptr(2), CopySource: backend.GetPtrFromString("bucket/src"),
+	}); err == nil {
+		t.Error("a part was copied to the held upload")
+	}
+}
+
+func TestDeleteOfALinkThatDoesNotMove(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "link", nil)
+	d.fs = stillLinkFS{fs, "bucket/link"}
+	deleteKey(t, d, "link")
+	if fs.root.kids["bucket"].kids["link"] != nil {
+		t.Error("the link is still there")
+	}
+
+	// A file that has taken the name since is not removed like a link.
+	putBody(t, d, "link", nil)
+	d.fs = linkOnceFS{stillLinkFS{fs, "bucket/link"}, new(bool)}
+	deleteKey(t, d, "link")
+	if fs.root.kids["bucket"].kids["link"] == nil {
+		t.Error("the file is gone")
+	}
+}
+
+// linkOnceFS has a file in the place of the link once that was not moved.
+type linkOnceFS struct {
+	stillLinkFS
+	file *bool
+}
+
+func (l linkOnceFS) Kind(p string) (Info, error) {
+	info, err := l.stillLinkFS.Kind(p)
+	info.IsLink = info.IsLink && !*l.file
+	return info, err
+}
+
+func (l linkOnceFS) Move(src, dst string) error {
+	*l.file = *l.file || src == l.path
+	return l.stillLinkFS.Move(src, dst)
+}

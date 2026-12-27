@@ -476,7 +476,9 @@ func (d *Daos) deleteDirectory(bucket, key string) error {
 	defer d.coord.ns.lock(key, false)()
 	p := objectPath(bucket, key)
 	// With the slash at the end of the path, Stat does not find a file.
-	// Remove would.
+	// Remove would. If somebody puts one there through dfuse right now, it
+	// is lost, as it is with an rmdir through dfuse. libdfs has no call that
+	// only removes a directory.
 	_, err := d.fs.Stat(p)
 	if err == nil {
 		err = d.fs.Remove(p, false)

@@ -183,26 +183,26 @@ func (d *Daos) clearTemporary(bucket string) error {
 	if err != nil {
 		return mapFS(err)
 	}
-	var left []string
+	var left, names []string
 	for _, ent := range ents {
 		if !ent.IsDir && (strings.HasPrefix(ent.Name, "put-") || strings.HasPrefix(ent.Name, "retire-") || strings.HasPrefix(ent.Name, "op-")) {
-			left = append(left, path.Join(tmp, ent.Name))
+			left, names = append(left, path.Join(tmp, ent.Name)), append(names, ent.Name)
 		}
 	}
 	// Files of an operation that did not finish, or of an object that a GET
 	// still reads, keep the bucket.
-	if len(left) > 0 && d.coord.bucketHeld(bucket) {
+	if len(left) > 0 && d.coord.bucketHeld(bucket, names...) {
 		return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 	}
 	for _, p := range left {
 		if !strings.HasPrefix(path.Base(p), "retire-") {
 			continue
 		}
-		id, err := d.objectID(p)
+		info, err := kind(d.fs, p)
 		if err != nil && !errors.Is(err, errNotExist) {
 			return mapFS(err)
 		}
-		if err == nil && d.coord.hasReaders(id) {
+		if err == nil && d.coord.hasReaders(info.ID) {
 			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 		}
 	}

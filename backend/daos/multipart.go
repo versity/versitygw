@@ -131,12 +131,12 @@ func (d *Daos) UploadPart(_ context.Context, input *s3.UploadPartInput) (*s3.Upl
 	if backend.HasSSEC(input.SSECustomerAlgorithm, input.SSECustomerKey, input.SSECustomerKeyMD5) {
 		return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
-	if d.coord.uploadHeld(uploadID) {
-		return nil, d.coord.holdUpload(bucket, key, uploadID, nil)
-	}
 	// The directory of the upload keeps its name until the part is written.
 	unlock := d.coord.uploads.lockShared(uploadID)
 	defer unlock()
+	if d.coord.uploadHeld(uploadID) {
+		return nil, d.coord.holdUpload(bucket, key, uploadID, nil)
+	}
 	uploadDir, err := d.uploadDirReady(bucket, key, uploadID)
 	if err != nil {
 		return nil, err
@@ -211,13 +211,19 @@ func (d *Daos) writePart(uploadDir string, partNumber int32, body io.Reader, len
 	}
 	partPath := path.Join(uploadDir, strconv.FormatInt(int64(partNumber), 10))
 	unlock := d.coord.parts.lock(partLock(path.Base(uploadDir), int(partNumber)), false)
-	err = d.fs.Move(tmp, partPath)
+	err = d.moveIn(tmp, partPath)
 	unlock()
 	if err != nil {
 		return "", mapFS(err)
 	}
 	moved = true
 	return etag, nil
+}
+
+// lostBytes tells a part that cannot be used any more. dfs_move takes the bytes
+// of what it replaces first, and if it fails then, the old part is empty.
+func lostBytes(etag string, info Info) bool {
+	return info.Size == 0 && !backend.AreEtagsSame(etag, emptyMD5)
 }
 
 // partLock is the name in coord.parts under which a part is replaced and
@@ -256,28 +262,32 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	if err := partOrder(parts); err != nil {
 		return out, "", err
 	}
+	unlock := d.coord.uploads.lock(uploadID)
+	defer unlock()
 	if d.coord.uploadHeld(uploadID) {
 		return out, "", d.coord.holdUpload(bucket, key, uploadID, nil)
 	}
-	unlock := d.coord.uploads.lock(uploadID)
-	defer unlock()
 	hashDir := mpHashDir(bucket, key)
 	uploadDir := path.Join(hashDir, uploadID)
 	claim := path.Join(hashDir, uploadID+"."+strings.Trim(etag, `"`)+inProgressSuffix)
 	var ch s3response.Checksum
 	if _, err := d.fs.Stat(uploadDir); err == nil {
 		if err := d.fs.Move(uploadDir, claim); err != nil {
-			// Both names may lead to the parts now.
-			if aerr := d.ambiguousAfter(err, uploadDir, claim, recordForUpload(bucket, key, uploadID)); aerr != nil {
-				return out, "", aerr
+			if _, statErr := d.fs.Stat(claim); !errors.Is(statErr, errNotExist) {
+				// It failed half way. Both names lead to the parts,
+				// but the claim can lack the tags and the metadata.
+				return out, "", d.coord.holdUpload(bucket, key, uploadID, []string{claim, uploadDir})
 			}
-			if _, statErr := d.fs.Stat(claim); statErr != nil {
-				return out, "", s3err.GetNoSuchUploadErr(uploadID)
-			}
+			return out, "", uploadErr(uploadID, err)
 		}
 	} else if !errors.Is(err, errNotExist) {
 		return out, "", mapFS(err)
 	} else if _, err := d.fs.Stat(claim); err != nil {
+		return out, "", uploadErr(uploadID, err)
+	} else if _, err := d.fs.Stat(recordPath(bucket, uploadID)); err != nil {
+		// Without its record the upload is complete, and only its
+		// directory could not be removed. Completing it again would
+		// replace what has been written since.
 		return out, "", uploadErr(uploadID, err)
 	}
 	// Parts are written under the name of the upload only. So they do not
@@ -357,11 +367,11 @@ func (d *Daos) AbortMultipartUpload(_ context.Context, input *s3.AbortMultipartU
 	if err := validUploadID(uploadID); err != nil {
 		return err
 	}
+	unlock := d.coord.uploads.lock(uploadID)
+	defer unlock()
 	if d.coord.uploadHeld(uploadID) {
 		return d.coord.holdUpload(bucket, key, uploadID, nil)
 	}
-	unlock := d.coord.uploads.lock(uploadID)
-	defer unlock()
 	hashDir := mpHashDir(bucket, key)
 	removed := false
 	if err := d.fs.Remove(path.Join(hashDir, uploadID), true); err == nil {
@@ -449,6 +459,9 @@ func (d *Daos) ListParts(_ context.Context, input *s3.ListPartsInput) (s3respons
 		}
 		if err != nil {
 			return out, mapFS(err)
+		}
+		if lostBytes(etag, info) {
+			continue
 		}
 		part := s3response.Part{
 			PartNumber:   pn,
@@ -634,14 +647,14 @@ func (d *Daos) verifyParts(dir, uploadID string, parts []types.CompletedPart, ob
 		if !backend.AreEtagsSame(string(got), awsString(part.ETag)) {
 			return s3err.GetInvalidPartErr(uploadID, *part.PartNumber, awsString(part.ETag))
 		}
-		last := i == len(parts)-1
-		if last && objectSize == nil {
-			break
-		}
 		info, err := d.fs.Stat(pp)
 		if err != nil {
 			return mapFS(err)
 		}
+		if lostBytes(string(got), info) {
+			return s3err.GetInvalidPartErr(uploadID, *part.PartNumber, awsString(part.ETag))
+		}
+		last := i == len(parts)-1
 		if !last && info.Size < backend.MinPartSize {
 			return s3err.GetEntityTooSmallErr(info.Size, backend.MinPartSize)
 		}
@@ -671,6 +684,10 @@ func (d *Daos) uploadDir(bucket, key, uploadID string) (string, error) {
 	prefix := uploadID + "."
 	for _, ent := range ents {
 		if ent.IsDir && strings.HasPrefix(ent.Name, prefix) && strings.HasSuffix(ent.Name, inProgressSuffix) {
+			// See CompleteMultipartUpload.
+			if _, err := d.fs.Stat(recordPath(bucket, uploadID)); err != nil {
+				return "", uploadErr(uploadID, err)
+			}
 			return path.Join(hashDir, ent.Name), nil
 		}
 	}

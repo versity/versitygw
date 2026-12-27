@@ -144,7 +144,10 @@ type openObject struct {
 
 // retiree is what an operation leaves to be removed: the file that it moved
 // aside and its record. Either can be missing.
-type retiree struct{ path, record string }
+type retiree struct {
+	path, record string
+	id           any // of the file, nil if unknown
+}
 
 // remove removes the file and then the record, which stays if the file
 // does.
@@ -256,8 +259,8 @@ func (c *coord) hasReaders(id any) bool {
 	return c.readers[id] != nil
 }
 
-// holdKey keeps a key from being changed after an operation on it failed half way
-// and could not be undone.
+// holdKey keeps the bucket of an operation that could not be undone from being
+// deleted, as it still has files of the operation.
 func (c *coord) holdKey(bucket, key, opID, kind string, artifacts []string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -276,15 +279,15 @@ func (c *coord) holdUpload(bucket, key, uploadID string, artifacts []string) err
 }
 
 // bucketHeld reports whether the bucket has files of an operation that did not
-// finish.
-func (c *coord) bucketHeld(bucket string) bool {
+// finish. The names of its temporary files tell it if it was renamed since.
+func (c *coord) bucketHeld(bucket string, names ...string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.holdAll || c.hold[bucket] {
+	if c.holdAll || c.hold[bucket] || slices.ContainsFunc(names, func(n string) bool { return c.hold[n] }) {
 		return true
 	}
 	for _, r := range c.recovery {
-		if r.Bucket == bucket {
+		if r.Bucket == bucket || slices.ContainsFunc(r.Artifacts, func(p string) bool { return slices.Contains(names, path.Base(p)) }) {
 			return true
 		}
 	}
@@ -295,12 +298,7 @@ func (c *coord) bucketHeld(bucket string) bool {
 func (c *coord) uploadHeld(uploadID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, r := range c.recovery {
-		if r.ID == uploadID || r.Kind == "upload-session" && r.ID == uploadID {
-			return true
-		}
-	}
-	return false
+	return c.recovery[uploadID] != nil
 }
 
 // findLeftovers looks for what an earlier gateway left in the temporary
@@ -343,7 +341,7 @@ func (c *coord) findLeftovers(fs FS) {
 				}
 				holds = append(holds, b.Name)
 			case strings.HasPrefix(ent.Name, "retire-"), strings.HasPrefix(ent.Name, "put-"):
-				holds = append(holds, b.Name)
+				holds = append(holds, b.Name, ent.Name)
 			}
 		}
 	}
@@ -380,10 +378,6 @@ func parseRecord(fs FS, p string) (*opRecord, bool) {
 	}
 	return &r, true
 }
-
-// errAmbiguousMove is a move that failed and may have left both names. dfs_move
-// makes the new one before it removes the old one.
-var errAmbiguousMove = errors.New("daos: move outcome ambiguous; both names may exist")
 
 // newOpID returns the id of a new operation.
 func newOpID() string {
