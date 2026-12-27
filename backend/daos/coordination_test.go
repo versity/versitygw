@@ -2048,3 +2048,52 @@ func (l linkOnceFS) Move(src, dst string) error {
 	*l.file = *l.file || src == l.path
 	return l.stillLinkFS.Move(src, dst)
 }
+
+// namedLinkFS has a link at path.
+type namedLinkFS struct {
+	FS
+	path string
+}
+
+func (l namedLinkFS) Kind(p string) (Info, error) {
+	info, err := kind(l.FS, p)
+	info.IsLink = p == l.path
+	return info, err
+}
+
+func (l namedLinkFS) Stat(p string) (Info, error) {
+	info, err := l.FS.Stat(p)
+	info.IsLink = p == l.path
+	return info, err
+}
+
+// The way to another key can lead through a link. That key does not change
+// while the link does.
+func TestLinksChangeAlone(t *testing.T) {
+	for name, change := range map[string]func(*Daos) error{
+		"PUT": func(d *Daos) error { return tryPut(d, "bucket", "second", "new") },
+		"DELETE": func(d *Daos) error {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: backend.GetPtrFromString("second")})
+			return err
+		},
+	} {
+		d, fs := newTest(t)
+		putBody(t, d, "second", nil)
+		done, waited := make(chan error, 1), false
+		d.fs = namedLinkFS{&retireHookFS{FS: fs, hook: func() {
+			go func() { done <- tryPut(d, "bucket", "first/obj", "bytes") }()
+			select {
+			case err := <-done:
+				done <- err
+			case <-time.After(100 * time.Millisecond):
+				waited = true
+			}
+		}}, "bucket/second"}
+		if err := change(d); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := <-done; err != nil || !waited {
+			t.Errorf("%s: PUT of the other key: waited %v, %v", name, waited, err)
+		}
+	}
+}

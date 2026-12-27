@@ -113,7 +113,7 @@ type Info struct {
 	Name  string
 	Size  int64
 	IsDir bool
-	// IsLink is only set for a handle that was opened with openNoFollow.
+	// IsLink is not set if a link was followed.
 	IsLink bool
 	Mtime  int64
 	// ID is comparable and tells objects apart whatever name they were

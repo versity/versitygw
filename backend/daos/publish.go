@@ -49,9 +49,11 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	defer func() { done.remove(d.fs) }()
 	// Conditions look at the object of the key. If the key is a link, that
 	// is one of another name.
-	defer d.coord.ns.lock(key, ifMatch != nil || ifNoneMatch != nil)()
+	conditions := ifMatch != nil || ifNoneMatch != nil
+	unlock, info, err := d.lockDest(key, conditions, func() (Info, error) { return d.fs.Stat(dst) })
+	defer unlock()
 
-	if ifMatch != nil || ifNoneMatch != nil {
+	if conditions {
 		if err := d.checkDestPreconditions(bucket, key, ifMatch, ifNoneMatch); err != nil {
 			d.removeRecord(bucket, rec.ID)
 			return err
@@ -59,7 +61,6 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	}
 
 	old := retiree{record: recordPath(bucket, rec.ID)}
-	info, err := d.fs.Stat(dst)
 	switch {
 	case err == nil && !info.IsDir:
 		// The file keeps its object id, so its readers do not notice.
@@ -96,6 +97,20 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	}
 	done = d.retire(old)
 	return nil
+}
+
+// lockDest takes the lock of a destination and looks at it. If it is a link,
+// the way to other keys can lead through it. So no other name changes then
+// until unlock is called.
+func (d *Daos) lockDest(key string, all bool, look func() (Info, error)) (unlock func(), info Info, err error) {
+	unlock = d.coord.ns.lock(key, all)
+	info, err = look()
+	if err == nil && info.IsLink && !all {
+		unlock()
+		unlock = d.coord.ns.lock(key, true)
+		info, err = look()
+	}
+	return unlock, info, err
 }
 
 // moveAside gives the file or the link of a key a new name in the temporary
@@ -173,9 +188,9 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	defer gate.RUnlock()
 	var done retiree // removed once the namespace lock is released
 	defer func() { done.remove(d.fs) }()
-	defer d.coord.ns.lock(key, false)()
+	unlock, info, err := d.lockDest(key, false, func() (Info, error) { return kind(d.fs, dst) })
+	defer unlock()
 
-	info, err := kind(d.fs, dst)
 	if errors.Is(err, errNotExist) {
 		return nil // delete of an absent key succeeds
 	}

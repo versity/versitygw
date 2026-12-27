@@ -491,10 +491,11 @@ func (f *dfsFS) statLocked(p string) (Info, error) {
 		return Info{}, err
 	}
 	info := Info{
-		Name:  name,
-		Size:  int64(C.versitygw_size(&st)),
-		IsDir: C.versitygw_isdir(&st) != 0,
-		Mtime: int64(C.versitygw_mtime(&st)),
+		Name:   name,
+		Size:   int64(C.versitygw_size(&st)),
+		IsDir:  C.versitygw_isdir(&st) != 0,
+		IsLink: C.versitygw_islnk(&st) != 0,
+		Mtime:  int64(C.versitygw_mtime(&st)),
 	}
 	if strings.HasSuffix(p, "/") && !info.IsDir {
 		return Info{}, errNotExist
