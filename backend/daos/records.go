@@ -73,7 +73,7 @@ func (d *Daos) writeRecord(r opRecord) error {
 	}
 	obj, err := d.fs.Open(recordPath(r.Bucket, r.ID), openWrite|openCreate|openExcl)
 	if err != nil {
-		return mapFS(err)
+		return d.inBucket(r.Bucket, err)
 	}
 	defer d.fs.Release(obj)
 	raw, err := json.Marshal(r)

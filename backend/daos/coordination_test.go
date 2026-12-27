@@ -2097,3 +2097,123 @@ func TestLinksChangeAlone(t *testing.T) {
 		}
 	}
 }
+
+// afterCheckFS calls hook once, right after the gateway saw that the bucket
+// exists.
+type afterCheckFS struct {
+	*Fake
+	hook func()
+}
+
+func (a *afterCheckFS) Kind(p string) (Info, error) {
+	info, err := a.Fake.Kind(p)
+	if hook := a.hook; hook != nil && p == "bucket" {
+		a.hook = nil
+		hook()
+	}
+	return info, err
+}
+
+// A bucket that is deleted while something is written to it stays deleted. It
+// would come back without its owner and its ACL.
+func TestWritesDoNotBringABucketBack(t *testing.T) {
+	ctx, bucket, key := context.Background(), "bucket", "obj"
+	for name, write := range map[string]func(d *Daos) error{
+		"PUT":           func(d *Daos) error { return tryPut(d, bucket, key, "bytes") },
+		"PUT directory": func(d *Daos) error { return tryPut(d, bucket, "dir/", "") },
+		"multipart upload": func(d *Daos) error {
+			_, err := d.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{Bucket: &bucket, Key: &key})
+			return err
+		},
+	} {
+		d, fs := newTest(t)
+		d.fs = &afterCheckFS{Fake: fs, hook: func() {
+			if err := NewWithFS(fs).DeleteBucket(ctx, bucket); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		if err := write(d); err == nil || err.Error() != s3err.GetBucketErr(s3err.ErrNoSuchBucket, bucket).Error() {
+			t.Errorf("%s: %v", name, err)
+		} else if _, ok := err.(s3err.S3Error); !ok {
+			t.Errorf("%s: %T would be sent as an internal error", name, err)
+		}
+		if fs.root.kids[bucket] != nil {
+			t.Errorf("%s: the bucket is back", name)
+		}
+	}
+}
+
+// mkdirHookFS calls hook before a directory is made by its path.
+type mkdirHookFS struct {
+	FS
+	hook func()
+}
+
+func (m mkdirHookFS) Mkdir(p string) error {
+	m.hook()
+	return m.FS.Mkdir(p)
+}
+
+// DeleteBucket does not take a bucket for empty while a directory object or an
+// upload is made in it.
+func TestBucketLockIsHeldForDirectories(t *testing.T) {
+	d, fs := newTest(t)
+	gate, made := d.coord.bucketLock("bucket"), 0
+	d.fs = mkdirHookFS{fs, func() {
+		made++
+		if gate.TryLock() {
+			gate.Unlock()
+			t.Error("a directory is made without the lock")
+		}
+	}}
+	if err := tryPut(d, "bucket", "dir/", ""); err != nil {
+		t.Error(err)
+	}
+	startUpload(t, d, "obj")
+	if made != 2 {
+		t.Errorf("%d directories made", made)
+	}
+}
+
+// beforeStagingFS calls hook once, right before a new object is staged.
+type beforeStagingFS struct {
+	FS
+	hook func()
+}
+
+func (b *beforeStagingFS) Open(p string, flags int) (Object, error) {
+	if hook := b.hook; hook != nil && strings.Contains(p, "/put-") {
+		b.hook = nil
+		hook()
+	}
+	// Open does not make directories.
+	if _, err := b.FS.Stat(pathDir(p)); err != nil && pathDir(p) != "" {
+		return nil, err
+	}
+	return b.FS.Open(p, flags)
+}
+
+func TestPutToABucketThatIsDeletedMeanwhile(t *testing.T) {
+	d, fs := newTest(t)
+	d.fs = &beforeStagingFS{FS: fs, hook: func() {
+		if err := NewWithFS(fs).DeleteBucket(context.Background(), "bucket"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := tryPut(d, "bucket", "obj", "bytes"); !errors.Is(err, s3err.GetBucketErr(s3err.ErrNoSuchBucket, "bucket")) {
+		t.Error(err)
+	}
+	if fs.root.kids["bucket"] != nil {
+		t.Error("the bucket is back")
+	}
+	// If only the temporary directory is gone, the bucket is not missing.
+	d, fs = newTest(t)
+	d.fs = &beforeStagingFS{FS: fs, hook: func() {
+		if err := fs.Remove("bucket/"+tmpDirName, false); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := tryPut(d, "bucket", "obj", "bytes"); err == nil || errors.Is(err, s3err.GetBucketErr(s3err.ErrNoSuchBucket, "bucket")) {
+		t.Errorf("without the temporary directory: %v", err)
+	}
+}

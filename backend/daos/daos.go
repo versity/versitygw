@@ -557,7 +557,7 @@ func (d *Daos) putFileConds(bucket, key string, body io.Reader, po s3response.Pu
 	}
 	obj, err := d.fs.Open(tmp, openWrite|openCreate|openExcl)
 	if err != nil {
-		return s3response.PutObjectOutput{}, mapFS(err)
+		return s3response.PutObjectOutput{}, d.inBucket(bucket, err)
 	}
 	moved := false
 	defer func() {
@@ -608,6 +608,9 @@ func (d *Daos) putDirectory(bucket, key string, po s3response.PutObjectInput) (s
 	if err != nil {
 		return s3response.PutObjectOutput{}, err
 	}
+	gate := d.coord.bucketLock(bucket)
+	gate.RLock()
+	defer gate.RUnlock()
 	defer d.coord.ns.lock(key, false)()
 	p := objectPath(bucket, key)
 	if err := d.mkdirParents(p); err != nil {
@@ -958,11 +961,16 @@ func (d *Daos) mkdirParents(p string) error {
 		return mapFS(err)
 	}
 	open = append(open, cur)
-	for _, part := range strings.Split(clean(dir), "/") {
+	for i, part := range strings.Split(clean(dir), "/") {
 		if part == "" {
 			continue
 		}
 		next, isDir, oerr := openRelDir(d.fs, cur, part, openWrite)
+		if errors.Is(oerr, errNotExist) && i == 0 {
+			// Only CreateBucket makes a bucket. This one was deleted
+			// since the request looked for it.
+			return s3err.GetBucketErr(s3err.ErrNoSuchBucket, part)
+		}
 		if errors.Is(oerr, errNotExist) {
 			if mkerr := d.fs.MkdirRel(cur, part); mkerr != nil && !errors.Is(mkerr, errExist) {
 				return mapFS(mkerr)
@@ -1004,7 +1012,21 @@ func openRelDir(fs FS, parent Object, name string, flags int) (Object, bool, err
 	return obj, info.IsDir, nil
 }
 
+// inBucket maps the error of a call in a directory that mkdirParents has just
+// made. If that is gone, the bucket may have been deleted.
+func (d *Daos) inBucket(bucket string, err error) error {
+	if errors.Is(err, errNotExist) {
+		if gone := d.bucketExists(bucket); gone != nil {
+			return gone
+		}
+	}
+	return mapFS(err)
+}
+
 func mapKeyErr(err error) error {
+	if _, ok := err.(s3err.S3Error); ok {
+		return err
+	}
 	if errors.Is(err, errNotExist) {
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}

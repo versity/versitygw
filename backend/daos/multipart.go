@@ -65,6 +65,9 @@ func (d *Daos) CreateMultipartUpload(_ context.Context, input s3response.CreateM
 	}
 	uploadID := uuid.NewString()
 	uploadDir := path.Join(mpHashDir(bucket, key), uploadID)
+	gate := d.coord.bucketLock(bucket)
+	gate.RLock()
+	defer gate.RUnlock()
 	// An upload is open as long as it has a record, see
 	// CompleteMultipartUpload.
 	if err := d.writeRecord(recordForUpload(bucket, key, uploadID)); err != nil {
@@ -76,7 +79,7 @@ func (d *Daos) CreateMultipartUpload(_ context.Context, input s3response.CreateM
 	}
 	if err := d.fs.Mkdir(uploadDir); err != nil {
 		d.removeRecord(bucket, uploadID)
-		return out, mapFS(err)
+		return out, d.inBucket(bucket, err)
 	}
 	if err := d.setXattr(path.Dir(uploadDir), attrObjName, []byte(key)); err != nil {
 		_ = d.fs.Remove(uploadDir, true)
@@ -315,7 +318,7 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	}
 	obj, err := d.fs.Open(tmp, openWrite|openCreate|openExcl)
 	if err != nil {
-		return out, "", mapFS(err)
+		return out, "", d.inBucket(bucket, err)
 	}
 	defer func() {
 		d.fs.Release(obj)

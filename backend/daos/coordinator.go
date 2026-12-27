@@ -186,8 +186,9 @@ func newCoord() *coord {
 
 // bucketLock picks the lock of a bucket. An operation that moves an
 // object aside holds it shared until it has committed or put the
-// object back. DeleteBucket holds it exclusively, so that it does not
-// take the bucket for empty in between.
+// object back, and one that makes a directory until it is made.
+// DeleteBucket holds it exclusively, so that it does not take the bucket
+// for empty in between.
 func (c *coord) bucketLock(bucket string) *sync.RWMutex {
 	h := fnv.New32a()
 	h.Write([]byte(bucket))
