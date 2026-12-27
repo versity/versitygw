@@ -514,7 +514,6 @@ func (d *Daos) putFile(bucket, key string, body io.Reader, po s3response.PutObje
 // putFileConds is putFile with the conditions of a copy on the object that it
 // replaces. It writes the data to a temporary file first, see publish.
 func (d *Daos) putFileConds(bucket, key string, body io.Reader, po s3response.PutObjectInput, ifMatch, ifNoneMatch *string) (s3response.PutObjectOutput, error) {
-	// The staged file has the id of the record.
 	opID := newOpID()
 	tmp := objectPath(bucket, tmpDirName+"/put-"+opID)
 	if err := d.mkdirParents(tmp); err != nil {
@@ -1035,13 +1034,6 @@ func awsString(v *string) string {
 		return ""
 	}
 	return *v
-}
-
-func readBody(r io.Reader) ([]byte, error) {
-	if r == nil {
-		return nil, nil
-	}
-	return io.ReadAll(r)
 }
 
 func objectRange(spec *string, size int64) (int64, int64, bool, error) {

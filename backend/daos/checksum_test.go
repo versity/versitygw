@@ -202,25 +202,6 @@ func TestMultipartChecksumComposite(t *testing.T) {
 	}
 }
 
-type shortHashReader struct {
-	body []byte
-	alg  string
-	sum  string
-}
-
-func (r *shortHashReader) Read(p []byte) (int, error) {
-	if len(r.body) == 0 {
-		return 0, nil
-	}
-	n := copy(p, r.body)
-	r.body = r.body[n:]
-	return n, nil
-}
-
-func (r *shortHashReader) Algorithm() string { return r.alg }
-
-func (r *shortHashReader) Checksum() string { return r.sum }
-
 func crc32Chunk(body, trailer string) string {
 	return fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:%s\r\n\r\n", len(body), body, trailer)
 }

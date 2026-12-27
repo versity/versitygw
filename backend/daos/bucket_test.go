@@ -31,6 +31,7 @@ import (
 )
 
 func ownerCtx(owner string) context.Context {
+	//lint:ignore SA1029 the gateway sets the account under this string
 	return context.WithValue(context.Background(), "bucket-owner", auth.Account{Access: owner})
 }
 

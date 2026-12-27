@@ -18,19 +18,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"path"
 
 	"github.com/google/uuid"
 )
 
-// An operation that changes an object writes a record first, and removes it when
-// it is done. After a restart, the records tell what did not finish. Nothing is
-// restored.
+// Operation records. An operation writes its record before it changes the
+// name of an object. The record goes when the operation is done and the
+// file it moved aside is gone. The restart scan (findLeftovers) reads
+// what an interrupted operation left and never restores anything.
 
 // What an operation does.
 const (
 	recKindPut           = "put"
-	recKindCopy          = "copy"
 	recKindMPUPublish    = "mpu-publish"
 	recKindDelete        = "delete"
 	recKindUploadSession = "upload-session"
@@ -44,8 +43,6 @@ type opRecord struct {
 	Bucket    string   `json:"bucket"`
 	Key       string   `json:"key"`
 	Staging   string   `json:"staging,omitempty"`
-	Retire    string   `json:"retire,omitempty"`
-	UploadID  string   `json:"upload_id,omitempty"`
 	Artifacts []string `json:"artifacts,omitempty"`
 }
 
@@ -62,7 +59,7 @@ func retireName(key string) string {
 	return "retire-" + hex.EncodeToString(sum[:8]) + "-" + uuid.NewString()
 }
 
-// retirePath places a retire name under the bucket's temporary root.
+// retirePathFor places a retire name under the bucket's temporary root.
 func retirePathFor(bucket, key string) string {
 	return objectPath(bucket, tmpDirName+"/"+retireName(key))
 }
@@ -70,9 +67,6 @@ func retirePathFor(bucket, key string) string {
 // writeRecord stores one complete record. An operation must not go on
 // without it.
 func (d *Daos) writeRecord(r opRecord) error {
-	if r.ID == "" {
-		r.ID = uuid.NewString()
-	}
 	if err := d.mkdirParents(recordPath(r.Bucket, r.ID)); err != nil {
 		return err
 	}
@@ -99,42 +93,5 @@ func (d *Daos) removeRecord(bucket, id string) {
 
 // recordForUpload is the record of an upload while it is open.
 func recordForUpload(bucket, key, uploadID string) opRecord {
-	return opRecord{
-		ID:       uploadID,
-		Kind:     recKindUploadSession,
-		Bucket:   bucket,
-		Key:      key,
-		UploadID: uploadID,
-	}
-}
-
-// amendRecord writes a record that replaces another one, and names it.
-func (d *Daos) amendRecord(old opRecord, next opRecord) error {
-	if next.ID == "" || next.ID == old.ID {
-		next.ID = uuid.NewString()
-	}
-	next.Artifacts = append([]string{recordPath(old.Bucket, old.ID)}, next.Artifacts...)
-	return d.writeRecord(next)
-}
-
-// claimUploadName is the name of an upload directory while it is completed.
-func claimUploadName(uploadID, etag string) string {
-	return uploadID + "." + trimETagQuotes(etag) + inProgressSuffix
-}
-
-func trimETagQuotes(etag string) string {
-	if len(etag) >= 2 && etag[0] == '"' && etag[len(etag)-1] == '"' {
-		return etag[1 : len(etag)-1]
-	}
-	return etag
-}
-
-// stagingName returns a new name for a staged file.
-func stagingName(bucket string) string {
-	return objectPath(bucket, tmpDirName+"/put-"+uuid.NewString())
-}
-
-// partTmpName returns a new name for a part that is not complete.
-func partTmpName(uploadDir string) string {
-	return path.Join(uploadDir, ".part-"+uuid.NewString())
+	return opRecord{ID: uploadID, Kind: recKindUploadSession, Bucket: bucket, Key: key}
 }

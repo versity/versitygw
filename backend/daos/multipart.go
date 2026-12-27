@@ -874,12 +874,3 @@ func anyString(vals ...*string) bool {
 	}
 	return false
 }
-
-func optionalString(fs FS, obj Object, name string) *string {
-	b, err := fs.GetXattr(obj, name)
-	if err != nil || len(b) == 0 {
-		return nil
-	}
-	s := string(b)
-	return &s
-}

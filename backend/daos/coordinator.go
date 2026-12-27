@@ -61,7 +61,6 @@ func (n *namespace) stripeFor(bucket, key string) *sync.Mutex {
 // lock of their upload. Completing an upload renames its directory and aborting
 // removes it, so they hold the lock alone.
 type uploadLocks struct {
-	mu      sync.Mutex
 	stripes [64]sync.RWMutex
 }
 
@@ -331,8 +330,6 @@ func parseRecord(fs FS, p string) (*opRecord, bool) {
 	}
 	return &r, true
 }
-
-var errBucketHeld = errors.New("daos: the bucket has files of an operation that did not finish")
 
 // errAmbiguousMove is a move that failed and may have left both names. dfs_move
 // makes the new one before it removes the old one.
