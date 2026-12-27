@@ -416,21 +416,22 @@ func TestObjectReplacedBeforeItIsRetired(t *testing.T) {
 	}
 }
 
-// The record of an operation explains the file it moved aside. Both go when
-// the last reader closes.
+// The file that an operation moved aside goes when the last reader closes.
+// With an overwrite, so does its record. A DELETE has none.
 func TestLastReaderRemovesTheRecord(t *testing.T) {
 	for name, change := range map[string]func(*testing.T, *Daos){
 		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
 		"delete":    func(t *testing.T, d *Daos) { deleteKey(t, d, "obj") },
 	} {
+		want := map[string]int{"overwrite": 2, "delete": 1}[name]
 		t.Run(name, func(t *testing.T) {
 			d, fs := newTest(t)
 			putBody(t, d, "obj", []byte("old"))
 			bodySurvives(t, d, "obj", "old", func() {
 				change(t, d)
 				wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
-				if left := temporaryNames(t, fs); len(left) != 2 {
-					t.Fatalf("with a reader: %q, want the retired file and its record", left)
+				if left := temporaryNames(t, fs); len(left) != want {
+					t.Fatalf("with a reader: %q, want %d", left, want)
 				}
 			})
 			if left := temporaryNames(t, fs); len(left) != 0 {
@@ -594,13 +595,14 @@ func TestUnidentifiedFileStays(t *testing.T) {
 		"overwrite": func(t *testing.T, d *Daos) { putBody(t, d, "obj", []byte("new")) },
 		"delete":    func(t *testing.T, d *Daos) { deleteKey(t, d, "obj") },
 	} {
+		want := map[string]int{"overwrite": 2, "delete": 1}[name]
 		t.Run(name, func(t *testing.T) {
 			d, fs := newTest(t)
 			d.fs = hideRetiredFS{fs}
 			putBody(t, d, "obj", []byte("old"))
 			bodySurvives(t, d, "obj", "old", func() { change(t, d) })
-			if left := temporaryNames(t, fs); len(left) != 2 {
-				t.Fatalf("left %q, want the retired file and its record", left)
+			if left := temporaryNames(t, fs); len(left) != want {
+				t.Fatalf("left %q, want %d", left, want)
 			}
 			d.fs = fs
 			deleteKey(t, d, "obj")
@@ -1442,4 +1444,44 @@ func TestListPartsWhileAPartIsReplaced(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Error(err)
 	}
+}
+
+// Objects can come from the filesystem side. The first request to the bucket
+// may then be a DELETE, before the gateway has made its own directory.
+func TestDeleteInABucketWithoutTemporaryFiles(t *testing.T) {
+	d, fs := newTest(t)
+	obj, err := fs.Open("bucket/obj", openWrite|openCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.Release(obj)
+	deleteKey(t, d, "obj")
+	if fs.root.kids["bucket"].kids["obj"] != nil {
+		t.Error("the object is still there")
+	}
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Errorf("left behind: %q", left)
+	}
+}
+
+func TestAFileIsNotABucket(t *testing.T) {
+	d, fs := newTest(t)
+	obj, err := fs.Open("file", openWrite|openCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.Release(obj)
+	if err := d.bucketExists("file"); !errors.Is(err, s3err.GetBucketErr(s3err.ErrNoSuchBucket, "file")) {
+		t.Errorf("a file at the top: %v", err)
+	}
+}
+
+// A gateway that stops in the middle of a DELETE leaves the file that it moved
+// aside. The next one does not delete the bucket with it.
+func TestRestartAfterAnInterruptedDelete(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("bytes"))
+	d.fs = keepRetiredFS{fs}
+	deleteKey(t, d, "obj")
+	wantNotEmpty(t, NewWithFS(fs).DeleteBucket(context.Background(), "bucket"))
 }

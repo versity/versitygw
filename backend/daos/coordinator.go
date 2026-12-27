@@ -142,8 +142,8 @@ type openObject struct {
 	retired []retiree // removed by the last reader
 }
 
-// retiree is a file that was moved aside by an overwrite or a DELETE, and
-// the record of that operation.
+// retiree is what an operation leaves to be removed: the file that it moved
+// aside and its record. Either can be missing.
 type retiree struct{ path, record string }
 
 // remove removes the file and then the record, which stays if the file

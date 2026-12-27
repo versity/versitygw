@@ -833,7 +833,7 @@ func (d *Daos) bucketExists(bucket string) error {
 	if err := validBucketName(bucket); err != nil {
 		return err
 	}
-	info, err := d.fs.Stat(bucket)
+	info, err := kind(d.fs, bucket)
 	if errors.Is(err, errNotExist) || (err == nil && !info.IsDir) {
 		return s3err.GetBucketErr(s3err.ErrNoSuchBucket, bucket)
 	}
@@ -865,6 +865,26 @@ func lookupStat(fs FS, path string, flags int) (Object, Info, error) {
 		return nil, Info{}, serr
 	}
 	return obj, info, nil
+}
+
+// fsKind is an FS that looks an object up without its size and times, which take
+// DFS more round trips.
+type fsKind interface {
+	Kind(path string) (Info, error)
+}
+
+// kind returns the type and the identity of what is at path, also if it is a
+// link.
+func kind(fs FS, path string) (Info, error) {
+	if k, ok := fs.(fsKind); ok {
+		return k.Kind(path)
+	}
+	obj, info, err := lookupStat(fs, path, openRead|openNoFollow)
+	if err != nil {
+		return Info{}, err
+	}
+	fs.Release(obj)
+	return info, nil
 }
 
 // relLookupStat is lookupStat for a name in an open directory.

@@ -110,12 +110,8 @@ func (d *Daos) retire(r retiree) retiree {
 
 // objectID identifies the object or the link at p, to find its readers.
 func (d *Daos) objectID(p string) (any, error) {
-	obj, info, err := lookupStat(d.fs, p, openRead|openNoFollow)
-	if err != nil {
-		return nil, err
-	}
-	d.fs.Release(obj)
-	return info.ID, nil
+	info, err := kind(d.fs, p)
+	return info.ID, err
 }
 
 // ambiguousAfter holds the key if a move failed and may have left both names.
@@ -130,8 +126,6 @@ func (d *Daos) ambiguousAfter(moveErr error, src, dst string, rec opRecord) erro
 // readers of the object. The last one removes the data.
 func (d *Daos) deleteFile(bucket, key string) error {
 	dst := objectPath(bucket, key)
-	opID := newOpID()
-	rec := opRecord{ID: opID, Kind: recKindDelete, Bucket: bucket, Key: key}
 
 	gate := d.coord.bucketLock(bucket)
 	gate.RLock()
@@ -140,7 +134,7 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	defer func() { done.remove(d.fs) }()
 	defer d.coord.ns.lock(key, false)()
 
-	info, err := d.fs.Stat(dst)
+	info, err := kind(d.fs, dst)
 	if errors.Is(err, errNotExist) {
 		return nil // delete of an absent key succeeds
 	}
@@ -150,17 +144,19 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	if info.IsDir {
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
-	if err := d.writeRecord(rec); err != nil {
+	// A record would not add anything. If the gateway stops before the file
+	// is removed, a restart finds the file.
+	rp := retirePathFor(bucket, key)
+	if err := d.mkdirParents(rp); err != nil {
 		return err
 	}
-	rp := retirePathFor(bucket, key)
 	if merr := d.fs.Move(dst, rp); merr != nil {
+		rec := opRecord{Kind: recKindDelete, Bucket: bucket, Key: key}
 		if aerr := d.ambiguousAfter(merr, dst, rp, rec); aerr != nil {
 			return aerr
 		}
-		d.removeRecord(bucket, opID)
 		return mapKeyErr(merr)
 	}
-	done = d.retire(retiree{rp, recordPath(bucket, opID)})
+	done = d.retire(retiree{path: rp})
 	return nil
 }

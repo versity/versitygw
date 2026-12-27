@@ -400,7 +400,7 @@ func (f *Fake) Move(src, dst string) error {
 	if !ok {
 		return errNotExist
 	}
-	dp, db, err := f.parent(dst, true)
+	dp, db, err := f.parent(dst, false)
 	if err != nil {
 		return err
 	}
@@ -531,6 +531,17 @@ func (f *Fake) Release(Object) error {
 		f.handles--
 	}
 	return nil
+}
+
+// Kind returns what kind of node is at p, without a size.
+func (f *Fake) Kind(p string) (Info, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.walk(p, false)
+	if err != nil {
+		return Info{}, err
+	}
+	return Info{Name: n.name, IsDir: n.dir, ID: n}, nil
 }
 
 func (f *Fake) StatObj(obj Object) (Info, error) {

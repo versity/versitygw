@@ -502,6 +502,37 @@ func (f *dfsFS) statLocked(p string) (Info, error) {
 	return info, nil
 }
 
+// Kind looks p up without its size and times. It does not follow a link.
+func (f *dfsFS) Kind(p string) (Info, error) {
+	f.gate.RLock()
+	defer f.gate.RUnlock()
+	parent, name, release, err := f.parent(p, C.O_RDONLY)
+	if err != nil {
+		return Info{}, err
+	}
+	defer release()
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	var obj *C.dfs_obj_t
+	var mode C.mode_t
+	rc := C.dfs_lookup_rel(f.dfs, parent, cname, C.O_RDONLY|C.O_NOFOLLOW, &obj, &mode, nil)
+	if rc == C.EIO || rc == C.E2BIG {
+		// libdfs reads the length of a link, and then the target. They do
+		// not fit if somebody replaces the link in between.
+		rc = C.dfs_lookup_rel(f.dfs, parent, cname, C.O_RDONLY|C.O_NOFOLLOW, &obj, &mode, nil)
+	}
+	if err := pathErr(p, dfsErrno(rc)); err != nil {
+		return Info{}, err
+	}
+	defer C.dfs_release(obj)
+	return Info{
+		Name:   name,
+		IsDir:  mode&C.S_IFMT == C.S_IFDIR,
+		IsLink: mode&C.S_IFMT == C.S_IFLNK,
+		ID:     handleID(obj),
+	}, nil
+}
+
 func (f *dfsFS) StatRel(parent Object, name string) (Info, error) {
 	f.gate.RLock()
 	defer f.gate.RUnlock()

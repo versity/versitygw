@@ -674,3 +674,43 @@ func TestLiveGetDuringAnOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// kind has to agree with the calls that also return the size, and a DELETE has
+// to work in a bucket that the gateway never wrote to.
+func TestLiveDeleteOfAForeignObject(t *testing.T) {
+	mount := os.Getenv("DAOS_DFUSE")
+	if mount == "" {
+		t.Skip("DAOS_DFUSE is required")
+	}
+	bucket, be := openLive(t)
+	dir := filepath.Join(mount, bucket)
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("file", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{bucket, bucket + "/file", bucket + "/link"} {
+		obj, want, err := lookupStat(be.fs, p, openRead|openNoFollow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.fs.Release(obj)
+		got, err := kind(be.fs, p)
+		if err != nil || got.IsDir != want.IsDir || got.IsLink != want.IsLink || got.ID != want.ID {
+			t.Errorf("%s: %+v, %v, want %+v", p, got, err, want)
+		}
+	}
+	if _, err := kind(be.fs, bucket+"/gone"); !errors.Is(err, errNotExist) {
+		t.Errorf("a missing file: %v", err)
+	}
+	for _, key := range []string{"link", "file", "gone"} {
+		if _, err := be.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+			t.Errorf("DELETE %s: %v", key, err)
+		}
+	}
+	left, err := be.fs.ReadDir(bucket)
+	if err != nil || len(left) != 1 || left[0].Name != tmpDirName {
+		t.Errorf("left in the bucket: %+v, %v", left, err)
+	}
+}

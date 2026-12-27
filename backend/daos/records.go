@@ -22,10 +22,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// Operation records. An operation writes its record before it changes the
-// name of an object. The record goes when the operation is done and the
-// file it moved aside is gone. The restart scan (findLeftovers) reads
-// what an interrupted operation left and never restores anything.
+// Operation records. An operation that writes an object writes its record
+// before it changes the name of one. The record goes when the operation is
+// done and the file it moved aside is gone. A DELETE only leaves that file.
+// The restart scan (findLeftovers) reads what an interrupted operation left
+// and never restores anything.
 
 // What an operation does.
 const (
