@@ -2407,3 +2407,61 @@ func TestDirectoryRemovedDuringAnOverwrite(t *testing.T) {
 		t.Errorf("read %q, %v", body, err)
 	}
 }
+
+// halfBackFS stops the move of an upload directory back to its own name half
+// way.
+type halfBackFS struct{ *halfMoveFS }
+
+func (h halfBackFS) Move(src, dst string) error {
+	if dst != h.prefix {
+		return h.FS.Move(src, dst)
+	}
+	return h.halfMoveFS.Move(src, dst)
+}
+
+// An upload that was refused and got its own name back only half way can lack
+// its tags there. It is not completed, also after a restart, but aborted.
+func TestUploadThatCameBackHalfWay(t *testing.T) {
+	bucket, key := "bucket", "parts"
+	d, fs := newTest(t)
+	upload := startUpload(t, d, key).UploadId
+	etag := uploadPart(t, d, key, upload, 1, "part")
+	dir, err := d.uploadDir(bucket, key, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete := func(d *Daos, etag string) error {
+		_, _, err := d.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+			Bucket: &bucket, Key: &key, UploadId: &upload,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: int32ptr(1), ETag: &etag}}},
+		})
+		return err
+	}
+	d.fs = halfBackFS{&halfMoveFS{FS: fs, fake: fs, prefix: dir}}
+	if err := complete(d, emptyMD5); err == nil {
+		t.Error("completed with another part")
+	}
+	d.fs = fs
+	for name, d := range map[string]*Daos{"before": d, "after": NewWithFS(fs)} {
+		if err := complete(d, etag); err == nil {
+			t.Errorf("completed %s the restart", name)
+		}
+	}
+	if fs.root.kids[bucket].kids[key] != nil {
+		t.Error("the object is there")
+	}
+	d = NewWithFS(fs)
+	// Another upload of the same key is not held up by it.
+	first := upload
+	upload = startUpload(t, d, key).UploadId
+	if err := complete(d, uploadPart(t, d, key, upload, 1, "other")); err != nil {
+		t.Errorf("the other upload: %v", err)
+	}
+	upload = first
+	if err := d.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{Bucket: &bucket, Key: &key, UploadId: &upload}); err != nil {
+		t.Errorf("abort: %v", err)
+	}
+	if err := complete(d, etag); !errors.Is(err, s3err.GetNoSuchUploadErr(upload)) {
+		t.Errorf("completed after the abort: %v", err)
+	}
+}

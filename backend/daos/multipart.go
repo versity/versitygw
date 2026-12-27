@@ -275,6 +275,15 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	claim := path.Join(hashDir, uploadID+"."+strings.Trim(etag, `"`)+inProgressSuffix)
 	var ch s3response.Checksum
 	if _, err := d.fs.Stat(uploadDir); err == nil {
+		other, err := d.claimOf(hashDir, uploadID)
+		if err != nil {
+			return out, "", mapFS(err)
+		}
+		if other != "" {
+			// A move between the two names stopped half way, maybe before
+			// a restart. The tags and the metadata can be missing here.
+			return out, "", d.coord.holdUpload(bucket, key, uploadID, []string{other, uploadDir})
+		}
 		if err := d.fs.Move(uploadDir, claim); err != nil {
 			if _, statErr := d.fs.Stat(claim); !errors.Is(statErr, errNotExist) {
 				// It failed half way. Both names lead to the parts,
@@ -677,24 +686,33 @@ func (d *Daos) uploadDir(bucket, key, uploadID string) (string, error) {
 	} else if !errors.Is(err, errNotExist) {
 		return "", mapFS(err)
 	}
-	ents, err := d.fs.ReadDir(hashDir)
-	if errors.Is(err, errNotExist) {
-		return "", s3err.GetNoSuchUploadErr(uploadID)
+	claim, err := d.claimOf(hashDir, uploadID)
+	if err == nil && claim == "" {
+		err = errNotExist
+	}
+	if err == nil {
+		// See CompleteMultipartUpload.
+		_, err = d.fs.Stat(recordPath(bucket, uploadID))
 	}
 	if err != nil {
-		return "", mapFS(err)
+		return "", uploadErr(uploadID, err)
 	}
-	prefix := uploadID + "."
+	return claim, nil
+}
+
+// claimOf returns the directory of an upload under the name that a completion
+// gives it, or nothing.
+func (d *Daos) claimOf(hashDir, uploadID string) (string, error) {
+	ents, err := d.fs.ReadDir(hashDir)
+	if err != nil {
+		return "", err
+	}
 	for _, ent := range ents {
-		if ent.IsDir && strings.HasPrefix(ent.Name, prefix) && strings.HasSuffix(ent.Name, inProgressSuffix) {
-			// See CompleteMultipartUpload.
-			if _, err := d.fs.Stat(recordPath(bucket, uploadID)); err != nil {
-				return "", uploadErr(uploadID, err)
-			}
+		if ent.IsDir && strings.HasPrefix(ent.Name, uploadID+".") && strings.HasSuffix(ent.Name, inProgressSuffix) {
 			return path.Join(hashDir, ent.Name), nil
 		}
 	}
-	return "", s3err.GetNoSuchUploadErr(uploadID)
+	return "", nil
 }
 
 // transferBufPool keeps the buffers of writeBody and WriteTo for other requests.
