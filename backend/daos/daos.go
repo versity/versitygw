@@ -771,17 +771,23 @@ func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLea
 	if dir, _, _ := strings.Cut(clean(key), "/"); strings.EqualFold(dir, tmpDirName) {
 		return Info{}, nil, nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
 	}
-	d.coord.ns.stripeFor(bucket, key).Lock()
-	defer d.coord.ns.stripeFor(bucket, key).Unlock()
-	d.coord.opens.RLock()
-	defer d.coord.opens.RUnlock()
 	p := objectPath(bucket, key)
-	obj, info, err := lookupStat(d.fs, p, flags)
+	unlock := d.coord.ns.share(key)
+	info, obj, lease, err := d.openLease(p, flags|openNoFollow)
+	if err == nil && info.IsLink {
+		// The object it leads to has a name of its own.
+		d.fs.Release(obj)
+		unlock()
+		unlock = d.coord.ns.shareAll()
+		info, obj, lease, err = d.openLease(p, flags)
+	}
+	defer unlock()
 	if err != nil {
 		return Info{}, nil, nil, d.mapOpenErr(err, bucket)
 	}
 	wantDir := strings.HasSuffix(key, "/")
 	if wantDir != info.IsDir {
+		lease.release(d.fs)
 		d.fs.Release(obj)
 		return Info{}, nil, nil, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
@@ -790,11 +796,16 @@ func (d *Daos) openLive(bucket, key string, flags int) (Info, Object, *readerLea
 	if info.IsDir {
 		info.Size = 0
 	}
-	var lease *readerLease
-	if !info.IsDir {
-		lease = d.coord.acquire(info.ID)
-	}
 	return info, obj, lease, nil
+}
+
+// openLease opens p and counts a reader if it is an object.
+func (d *Daos) openLease(p string, flags int) (Info, Object, *readerLease, error) {
+	obj, info, err := lookupStat(d.fs, p, flags)
+	if err != nil || info.IsDir || info.IsLink {
+		return info, obj, nil, err
+	}
+	return info, obj, d.coord.acquire(info.ID), nil
 }
 
 // mapOpenErr maps an error in opening an object. The key can be missing because

@@ -34,6 +34,7 @@ int versitygw_anchor_eof(daos_anchor_t *anchor) {
 int64_t versitygw_mtime(const struct stat *st) { return (int64_t)st->st_mtime; }
 int64_t versitygw_size(const struct stat *st) { return (int64_t)st->st_size; }
 int versitygw_isdir(const struct stat *st) { return S_ISDIR(st->st_mode); }
+int versitygw_islnk(const struct stat *st) { return S_ISLNK(st->st_mode); }
 
 int versitygw_dfs_read(dfs_t *dfs, dfs_obj_t *obj, void *buf, size_t len,
 		       uint64_t off, uint64_t *nread) {
@@ -194,11 +195,25 @@ func (f *dfsFS) OpenStat(p string, flags int) (Object, Info, error) {
 		}
 		return obj, info, nil
 	}
-	cpath := C.CString(absPath(p))
-	defer C.free(unsafe.Pointer(cpath))
 	var obj *C.dfs_obj_t
 	var st C.struct_stat
-	rc := C.dfs_lookup(f.dfs, cpath, openMode(flags), &obj, nil, &st)
+	var rc C.int
+	if flags&openNoFollow != 0 {
+		// dfs_lookup would also stop at a link that a link further up in
+		// the path leads to.
+		parent, name, release, err := f.parent(p, C.O_RDONLY)
+		if err != nil {
+			return nil, Info{}, err
+		}
+		defer release()
+		cname := C.CString(name)
+		defer C.free(unsafe.Pointer(cname))
+		rc = C.dfs_lookup_rel(f.dfs, parent, cname, openMode(flags), &obj, nil, &st)
+	} else {
+		cpath := C.CString(absPath(p))
+		defer C.free(unsafe.Pointer(cpath))
+		rc = C.dfs_lookup(f.dfs, cpath, openMode(flags), &obj, nil, &st)
+	}
 	if err := pathErr(p, dfsErrno(rc)); err != nil {
 		return nil, Info{}, err
 	}
@@ -236,9 +251,10 @@ func handleID(obj *C.dfs_obj_t) any {
 // statFromC converts the C stat the lookup calls fill into an Info.
 func statFromC(st *C.struct_stat) Info {
 	return Info{
-		Size:  int64(st.st_size),
-		IsDir: C.versitygw_isdir(st) != 0,
-		Mtime: int64(st.st_mtim.tv_sec),
+		Size:   int64(st.st_size),
+		IsDir:  C.versitygw_isdir(st) != 0,
+		IsLink: C.versitygw_islnk(st) != 0,
+		Mtime:  int64(st.st_mtim.tv_sec),
 	}
 }
 
@@ -643,10 +659,11 @@ func (f *dfsFS) statObjLocked(obj Object) (Info, error) {
 		return Info{}, err
 	}
 	return Info{
-		ID:    handleID(o.obj),
-		Size:  int64(C.versitygw_size(&st)),
-		IsDir: C.versitygw_isdir(&st) != 0,
-		Mtime: int64(C.versitygw_mtime(&st)),
+		ID:     handleID(o.obj),
+		Size:   int64(C.versitygw_size(&st)),
+		IsDir:  C.versitygw_isdir(&st) != 0,
+		IsLink: C.versitygw_islnk(&st) != 0,
+		Mtime:  int64(C.versitygw_mtime(&st)),
 	}, nil
 }
 

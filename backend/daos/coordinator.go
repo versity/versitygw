@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 
@@ -31,30 +32,81 @@ import (
 // locks, and it moves a file that is replaced or deleted aside until the last
 // reader is done. This works within one gateway process.
 //
-// Locks are taken in this order: upload, bucket, name, opens. coord.mu is
+// Locks are taken in this order: upload, bucket, name. coord.mu is
 // never held while waiting for another lock or for DFS.
 
 // namespace keeps two requests from changing the same name at once. A lock is
 // held while the conditions of a request are checked and names change, and
 // while a reader looks up its object. The data is written before.
 //
-// There are 64 locks, see stripeFor.
+// Locks go by name. A destination holds its own name alone, which is the
+// last component of its key, and shares the names of the directories
+// above it. So two destinations exclude each other if they are the same,
+// or if one is a directory of the other. A key that leads through a
+// directory link ends in the same name as the key without the link, in
+// whatever bucket, and takes the same lock.
 type namespace struct {
-	stripes [64]sync.Mutex
+	stripes [1024]sync.RWMutex
 }
 
-// stripeFor picks the lock of a key.
-func (n *namespace) stripeFor(bucket, key string) *sync.Mutex {
-	rest := strings.TrimPrefix(canonicalKey(bucket, key), clean(bucket+"/"))
-	first := rest
-	if i := strings.IndexByte(first, '/'); i >= 0 {
-		first = first[:i]
-	}
+func (n *namespace) stripe(name string) int {
 	h := fnv.New32a()
-	h.Write([]byte(bucket))
-	h.Write([]byte{0})
-	h.Write([]byte(first))
-	return &n.stripes[h.Sum32()%uint32(len(n.stripes))]
+	h.Write([]byte(name))
+	return int(h.Sum32() % uint32(len(n.stripes)))
+}
+
+// lock takes the locks of a destination, in the order of the stripes. With
+// all it shares every name, and no other destination changes meanwhile.
+func (n *namespace) lock(key string, all bool) (unlock func()) {
+	names := strings.Split(clean(key), "/")
+	own := n.stripe(names[len(names)-1])
+	var order []int
+	if all {
+		for i := range n.stripes {
+			order = append(order, i)
+		}
+	} else {
+		for _, name := range names {
+			order = append(order, n.stripe(name))
+		}
+		slices.Sort(order)
+		order = slices.Compact(order)
+	}
+	for _, i := range order {
+		if i == own {
+			n.stripes[i].Lock()
+		} else {
+			n.stripes[i].RLock()
+		}
+	}
+	return func() {
+		for _, i := range order {
+			if i == own {
+				n.stripes[i].Unlock()
+			} else {
+				n.stripes[i].RUnlock()
+			}
+		}
+	}
+}
+
+// share lets a lookup of the key wait for a change of the destination.
+func (n *namespace) share(key string) (unlock func()) {
+	s := &n.stripes[n.stripe(path.Base(clean(key)))]
+	s.RLock()
+	return s.RUnlock
+}
+
+// shareAll waits for every destination that is changing.
+func (n *namespace) shareAll() (unlock func()) {
+	for i := range n.stripes {
+		n.stripes[i].RLock()
+	}
+	return func() {
+		for i := range n.stripes {
+			n.stripes[i].RUnlock()
+		}
+	}
 }
 
 // uploadLocks has the locks of multipart uploads. Requests for parts share the
@@ -113,7 +165,6 @@ type coord struct {
 	ns       namespace
 	uploads  uploadLocks
 	buckets  [64]sync.RWMutex
-	opens    sync.RWMutex         // shared from finding an object to its lease
 	mu       sync.Mutex           // guards all below
 	readers  map[any]*openObject  // by Info.ID
 	recovery map[string]*opRecord // operations that did not finish, by id
@@ -136,12 +187,6 @@ func (c *coord) bucketLock(bucket string) *sync.RWMutex {
 	h := fnv.New32a()
 	h.Write([]byte(bucket))
 	return &c.buckets[h.Sum32()%uint32(len(c.buckets))]
-}
-
-// canonicalKey is the path of an object, which is the same for every spelling of
-// its key.
-func canonicalKey(bucket, key string) string {
-	return clean(objectPath(bucket, key))
 }
 
 // readerLease keeps the bytes of an object while they stream.
@@ -190,12 +235,9 @@ func (l *readerLease) release(fs FS) {
 
 // retire leaves the removal of a retired file to the last reader of its
 // object. It reports false if there is none, and the caller removes the
-// file.
+// file. A request that found the object before it was moved has its lease,
+// because it held the name until then.
 func (c *coord) retire(id any, r retiree) bool {
-	// An open that found the object before it was moved has its lease by
-	// the time this lock is granted.
-	c.opens.Lock()
-	defer c.opens.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	o := c.readers[id]
@@ -206,10 +248,7 @@ func (c *coord) retire(id any, r retiree) bool {
 	return true
 }
 
-// hasReaders also counts the opens under way, like retire.
 func (c *coord) hasReaders(id any) bool {
-	c.opens.Lock()
-	defer c.opens.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.readers[id] != nil

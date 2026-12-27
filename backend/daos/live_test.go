@@ -588,3 +588,35 @@ func TestLiveOverwriteOfALink(t *testing.T) {
 		}
 	}
 }
+
+// Links made on the filesystem lead to the object, however many there are.
+func TestLiveGetThroughLinks(t *testing.T) {
+	mount := os.Getenv("DAOS_DFUSE")
+	if mount == "" {
+		t.Skip("DAOS_DFUSE is required")
+	}
+	bucket, be := openLive(t)
+	ctx := context.Background()
+	if _, err := be.PutObject(ctx, s3response.PutObjectInput{
+		Bucket: &bucket, Key: backend.GetPtrFromString("data/obj"), Body: strings.NewReader("bytes"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"second": "data", "first": "second", "file": "data/obj", "alias": "file"} {
+		if err := os.Symlink(target, filepath.Join(mount, bucket, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"data/obj", "second/obj", "first/obj", "file", "alias"} {
+		out, err := be.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+		if err != nil {
+			t.Errorf("%s: %v", key, err)
+			continue
+		}
+		body, err := io.ReadAll(out.Body)
+		out.Body.Close()
+		if err != nil || string(body) != "bytes" || *out.ETag != `"4b3a6218bb3e3a7303e8a171a60fcf92"` {
+			t.Errorf("%s: %q with the ETag %s, %v", key, body, *out.ETag, err)
+		}
+	}
+}

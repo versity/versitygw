@@ -46,9 +46,9 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	// released, so that unrelated publishers do not wait for it.
 	var done retiree
 	defer func() { done.remove(d.fs) }()
-	stripe := d.coord.ns.stripeFor(bucket, key)
-	stripe.Lock()
-	defer stripe.Unlock()
+	// Conditions look at the object of the key. If the key is a link, that
+	// is one of another name.
+	defer d.coord.ns.lock(key, ifMatch != nil || ifNoneMatch != nil)()
 
 	if ifMatch != nil || ifNoneMatch != nil {
 		if err := d.checkDestPreconditions(bucket, key, ifMatch, ifNoneMatch); err != nil {
@@ -141,9 +141,7 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	defer gate.RUnlock()
 	var done retiree // removed once the namespace lock is released
 	defer func() { done.remove(d.fs) }()
-	stripe := d.coord.ns.stripeFor(bucket, key)
-	stripe.Lock()
-	defer stripe.Unlock()
+	defer d.coord.ns.lock(key, false)()
 
 	info, err := d.fs.Stat(dst)
 	if errors.Is(err, errNotExist) {

@@ -17,18 +17,21 @@ package daos
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
+	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3response"
-
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 func putBody(t *testing.T, d *Daos, key string, body []byte) {
@@ -650,80 +653,6 @@ func TestReadersAreForgotten(t *testing.T) {
 	}
 }
 
-// slowOpenFS calls hook once, between finding an object and returning it.
-type slowOpenFS struct {
-	FS
-	hook func()
-}
-
-func (s *slowOpenFS) StatObj(obj Object) (Info, error) {
-	info, err := s.FS.StatObj(obj)
-	if hook := s.hook; hook != nil && !info.IsDir {
-		s.hook = nil
-		hook()
-	}
-	return info, err
-}
-
-// A reader counts from the moment it found the object. retire waits for the
-// opens that are under way, in whatever bucket.
-func TestOpensAreUnderTheLock(t *testing.T) {
-	d, fs := newTest(t)
-	putBody(t, d, "obj", []byte("bytes"))
-	d.fs = &slowOpenFS{FS: fs, hook: func() {
-		if d.coord.opens.TryLock() {
-			d.coord.opens.Unlock()
-			t.Error("an open does not hold the lock")
-		}
-	}}
-	bodySurvives(t, d, "obj", "bytes", func() {})
-}
-
-// awaitWriter returns once somebody waits for the lock that the opens share. It
-// is called with an open under way.
-func awaitWriter(t *testing.T, d *Daos) {
-	t.Helper()
-	for end := time.Now().Add(5 * time.Second); d.coord.opens.TryRLock(); time.Sleep(time.Millisecond) {
-		d.coord.opens.RUnlock()
-		if time.Now().After(end) {
-			t.Error("nobody waits for the open")
-			return
-		}
-	}
-}
-
-// A GET through a link can be about to count as a reader when the object and
-// then its bucket are deleted.
-func TestBucketDeletionDuringAnOpen(t *testing.T) {
-	d, fs := newTest(t)
-	if err := fs.Mkdir("linked"); err != nil {
-		t.Fatal(err)
-	}
-	putBody(t, d, "obj", []byte("bytes"))
-	fs.root.kids["linked"].kids["latest"] = fs.root.kids["bucket"].kids["obj"]
-	deleted := make(chan error, 1)
-	d.fs = &slowOpenFS{FS: fs, hook: func() {
-		// The DELETE cannot identify the file and leaves it.
-		d.fs = hideRetiredFS{fs}
-		deleteKey(t, d, "obj")
-		d.fs = fs
-		go func() { deleted <- d.DeleteBucket(context.Background(), "bucket") }()
-		awaitWriter(t, d)
-	}}
-	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: backend.GetPtrFromString("linked"),
-		Key:    backend.GetPtrFromString("latest"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Body.Close()
-	wantNotEmpty(t, <-deleted)
-	if body, err := io.ReadAll(out.Body); err != nil || string(body) != "bytes" {
-		t.Fatalf("open body = %q, %v", body, err)
-	}
-}
-
 // A DELETE moves the object aside for its readers. With none, nothing stays.
 func TestDeleteLeavesNoTemporaryFile(t *testing.T) {
 	d, fs := newTest(t)
@@ -822,45 +751,6 @@ func TestReaderOfARenamedObject(t *testing.T) {
 	}
 }
 
-// A GET through a link to another bucket does not wait for a DELETE there. It
-// still gets the bytes of the object it found.
-func TestDeleteDuringAnOpenThroughAnotherBucket(t *testing.T) {
-	d, fs := newTest(t)
-	if err := fs.Mkdir("linked"); err != nil {
-		t.Fatal(err)
-	}
-	putBody(t, d, "dir/obj", []byte("bytes"))
-	fs.root.kids["linked"].kids["dir"] = fs.root.kids["bucket"].kids["dir"]
-	deleted := make(chan error, 1)
-	d.fs = &slowOpenFS{FS: fs, hook: func() {
-		go func() {
-			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{
-				Bucket: backend.GetPtrFromString("bucket"),
-				Key:    backend.GetPtrFromString("dir/obj"),
-			})
-			deleted <- err
-		}()
-		awaitWriter(t, d)
-	}}
-	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: backend.GetPtrFromString("linked"),
-		Key:    backend.GetPtrFromString("dir/obj"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := <-deleted; err != nil {
-		t.Fatal(err)
-	}
-	if body, err := io.ReadAll(out.Body); err != nil || string(body) != "bytes" {
-		t.Fatalf("open body = %q, %v", body, err)
-	}
-	out.Body.Close()
-	if left := temporaryNames(t, fs); len(left) != 0 {
-		t.Fatalf("left behind: %q", left)
-	}
-}
-
 // After a restart, the record of an operation that did not finish keeps the
 // bucket.
 func TestRestartReadsARecord(t *testing.T) {
@@ -933,5 +823,274 @@ func TestOpenUploadSurvivesARestart(t *testing.T) {
 				t.Fatalf("bucket with nothing left in it: %v", err)
 			}
 		})
+	}
+}
+
+func tryPut(d *Daos, bucket, key, body string) error {
+	_, err := d.PutObject(context.Background(), s3response.PutObjectInput{
+		Bucket: &bucket, Key: &key, Body: strings.NewReader(body),
+	})
+	return err
+}
+
+func tryRead(d *Daos, bucket, key string) (string, error) {
+	out, err := d.GetObject(context.Background(), &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		return "", err
+	}
+	defer out.Body.Close()
+	body, err := io.ReadAll(out.Body)
+	return string(body), err
+}
+
+// duringOverwrite runs f while the object of the key is moved aside and the
+// new one is not there yet. It reports whether f was still waiting for the
+// overwrite after the time that it got.
+func duringOverwrite(t *testing.T, d *Daos, key string, limit time.Duration, f func() error) (waited bool, err error) {
+	t.Helper()
+	done, started := make(chan error, 1), make(chan struct{})
+	fs := d.fs
+	d.fs = &retireHookFS{FS: fs, hook: func() {
+		go func() { close(started); done <- f() }()
+		<-started
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(limit):
+			waited = true
+		}
+	}}
+	putBody(t, d, key, []byte("new"))
+	err = <-done
+	d.fs = fs
+	return waited, err
+}
+
+func TestUnrelatedKeysDoNotWait(t *testing.T) {
+	for _, keys := range [][2]string{{"one", "two"}, {"data/run/one", "data/run/two"}, {"a/one", "b/two"}} {
+		d, _ := newTest(t)
+		putBody(t, d, keys[0], []byte("old"))
+		waited, err := duringOverwrite(t, d, keys[0], 10*time.Second, func() error { return tryPut(d, "bucket", keys[1], "x") })
+		if waited || err != nil {
+			t.Errorf("%v: waited %v, %v", keys, waited, err)
+		}
+	}
+}
+
+// linkFS makes the file at one path a link to an object of another name.
+type linkFS struct {
+	FS
+	link, target string
+	itself       Object
+}
+
+func (l *linkFS) Open(p string, flags int) (Object, error) {
+	if p == l.link && flags&openNoFollow == 0 {
+		p = l.target
+	}
+	obj, err := l.FS.Open(p, flags)
+	if p == l.link {
+		l.itself = obj
+	}
+	return obj, err
+}
+
+func (l *linkFS) StatObj(obj Object) (Info, error) {
+	info, err := l.FS.StatObj(obj)
+	info.IsLink = obj == l.itself
+	return info, err
+}
+
+// slowOpenFS calls hook once, between finding an object and returning it.
+type slowOpenFS struct {
+	FS
+	hook func()
+}
+
+func (s *slowOpenFS) StatObj(obj Object) (Info, error) {
+	info, err := s.FS.StatObj(obj)
+	if hook := s.hook; hook != nil && !info.IsDir && !info.IsLink {
+		s.hook = nil
+		hook()
+	}
+	return info, err
+}
+
+// A DELETE must not remove an object that a GET has found and does not read
+// yet, by whatever name.
+func TestDeleteWaitsForAnOpen(t *testing.T) {
+	bucket, key := "bucket", "dir/obj"
+	for _, name := range [][2]string{{"bucket", "dir/obj"}, {"linked", "dir/obj"}, {"linked", "latest"}} {
+		d, fs := newTest(t)
+		if err := fs.Mkdir("linked"); err != nil {
+			t.Fatal(err)
+		}
+		putBody(t, d, key, []byte("bytes"))
+		fs.root.kids["linked"].kids["dir"] = fs.root.kids[bucket].kids["dir"]
+		if err := tryPut(d, "linked", "latest", ""); err != nil {
+			t.Fatal(err)
+		}
+		deleted := make(chan error, 1)
+		d.fs = &slowOpenFS{FS: &linkFS{FS: fs, link: "linked/latest", target: "bucket/dir/obj"}, hook: func() {
+			go func() {
+				_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+				deleted <- err
+			}()
+			time.Sleep(100 * time.Millisecond)
+			if fs.root.kids[bucket].kids["dir"].kids["obj"] == nil {
+				t.Errorf("%v: the object was moved before the GET counted", name)
+			}
+		}}
+		out, err := d.GetObject(context.Background(), &s3.GetObjectInput{Bucket: &name[0], Key: &name[1]})
+		if err != nil {
+			t.Fatalf("%v: %v", name, err)
+		}
+		if err := <-deleted; err != nil {
+			t.Errorf("%v: DELETE: %v", name, err)
+		}
+		if body, err := io.ReadAll(out.Body); err != nil || string(body) != "bytes" {
+			t.Errorf("%v: open body = %q, %v", name, body, err)
+		}
+		out.Body.Close()
+		if left := temporaryNames(t, fs); len(left) != 0 {
+			t.Errorf("%v: left behind: %q", name, left)
+		}
+	}
+}
+
+// A GET must not find a key missing while its object is replaced, by whatever
+// name it asks for it.
+func TestGetWaitsForAnOverwrite(t *testing.T) {
+	d, fs := newTest(t)
+	if err := fs.Mkdir("other"); err != nil {
+		t.Fatal(err)
+	}
+	putBody(t, d, "data/obj", []byte("old"))
+	linkDirectory(fs, "current", "data")
+	fs.root.kids["other"].kids["far"] = fs.root.kids["bucket"].kids["data"]
+	putBody(t, d, "latest", nil)
+	d.fs = &linkFS{FS: fs, link: "bucket/latest", target: "bucket/data/obj"}
+	for _, name := range [][2]string{{"bucket", "data/obj"}, {"bucket", "current/obj"}, {"other", "far/obj"}, {"bucket", "latest"}} {
+		var body string
+		waited, err := duringOverwrite(t, d, "data/obj", 200*time.Millisecond, func() (err error) {
+			body, err = tryRead(d, name[0], name[1])
+			return err
+		})
+		if !waited || err != nil || body != "new" {
+			t.Errorf("%v: waited %v, read %q, %v", name, waited, body, err)
+		}
+	}
+}
+
+// The condition of a copy is checked once an overwrite of the key is over.
+func TestConditionWaitsForAnOverwrite(t *testing.T) {
+	d, _ := newTest(t)
+	putBody(t, d, "source", []byte("copied"))
+	putBody(t, d, "obj", []byte("old"))
+	waited, err := duringOverwrite(t, d, "obj", 200*time.Millisecond, func() error {
+		_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+			Bucket:     backend.GetPtrFromString("bucket"),
+			Key:        backend.GetPtrFromString("obj"),
+			CopySource: backend.GetPtrFromString("bucket/source"),
+			IfMatch:    backend.GetPtrFromString(fmt.Sprintf("%x", md5.Sum([]byte("new")))),
+		})
+		return err
+	})
+	if !waited || err != nil {
+		t.Errorf("waited %v, %v", waited, err)
+	}
+}
+
+// The condition of a copy onto a link is about the object the link leads to.
+func TestConditionOnALinkWaitsForAnOverwrite(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "source", []byte("copied"))
+	putBody(t, d, "obj", []byte("new"))
+	putBody(t, d, "latest", nil)
+	d.fs = &linkFS{FS: fs, link: "bucket/latest", target: "bucket/obj"}
+	waited, err := duringOverwrite(t, d, "obj", 200*time.Millisecond, func() error {
+		_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+			Bucket:     backend.GetPtrFromString("bucket"),
+			Key:        backend.GetPtrFromString("latest"),
+			CopySource: backend.GetPtrFromString("bucket/source"),
+			IfMatch:    backend.GetPtrFromString(fmt.Sprintf("%x", md5.Sum([]byte("new")))),
+		})
+		return err
+	})
+	if !waited || err != nil {
+		t.Errorf("waited %v, %v", waited, err)
+	}
+}
+
+// If a/b made a directory of a while the file a is replaced, the overwrite
+// could neither finish nor be undone.
+func TestFileAndDirectoryOfOneName(t *testing.T) {
+	d, _ := newTest(t)
+	putBody(t, d, "a", []byte("old"))
+	waited, err := duringOverwrite(t, d, "a", 200*time.Millisecond, func() error { return tryPut(d, "bucket", "a/b", "x") })
+	if !waited || err == nil {
+		t.Errorf("a/b beside the file a: waited %v, %v", waited, err)
+	}
+	if body, err := tryRead(d, "bucket", "a"); err != nil || body != "new" {
+		t.Errorf("a = %q, %v", body, err)
+	}
+	if n := len(d.coord.recovery); n != 0 {
+		t.Errorf("%d unresolved operations", n)
+	}
+}
+
+// A GET of obj/ finds the file obj and is refused. It must not count as a
+// reader after that.
+func TestRefusedGetIsNoReader(t *testing.T) {
+	d, fs := newTest(t)
+	putBody(t, d, "obj", []byte("old"))
+	if body, err := tryRead(d, "bucket", "obj/"); err == nil {
+		t.Fatalf("obj/ = %q", body)
+	}
+	putBody(t, d, "obj", []byte("new"))
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Errorf("left behind: %q", left)
+	}
+}
+
+// Many operations on few names, each of which is an object of one key and a
+// directory of another.
+func TestOperationsOnSharedNames(t *testing.T) {
+	d, fs := newTest(t)
+	keys := []string{"x/a/b", "x/b/a", "y/a/c/b", "y/b/c/a", "z/c", "z/a/b/c"}
+	whole := func(body string) bool { return len(body) == 64 && strings.Trim(body, body[:1]) == "" }
+	for _, key := range keys {
+		putBody(t, d, key, bytes.Repeat([]byte("0"), 64))
+	}
+	linkDirectory(fs, "link", "x")
+	keys = append(keys, "link/a/b", "link/b/a")
+	var workers sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for i := 0; i < 200; i++ {
+				key := keys[(i*(w+1)+w)%len(keys)]
+				if i%3 == w%3 {
+					if err := tryPut(d, "bucket", key, strings.Repeat(strconv.Itoa(w), 64)); err != nil {
+						t.Errorf("PUT %s: %v", key, err)
+						return
+					}
+				} else if body, err := tryRead(d, "bucket", key); err != nil || !whole(body) {
+					t.Errorf("GET %s: %q, %v", key, body, err)
+					return
+				}
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the operations wait for each other")
+	}
+	if left := temporaryNames(t, fs); len(left) != 0 {
+		t.Errorf("left behind: %q", left)
 	}
 }
