@@ -99,6 +99,7 @@ type dfsFS struct {
 	dfs  *C.dfs_t
 	ref  initRef
 	gate callGate
+	mem  chan []byte // transfer buffers for the next calls, see takeMem
 }
 
 type dfsObj struct {
@@ -129,7 +130,8 @@ func openContainer(pool, sys, cont string) (*dfsFS, error) {
 		return nil, errors.Join(err, rel)
 	}
 	slots := newCallSlots(runtime.GOMAXPROCS(0))
-	return &dfsFS{dfs: dfs, ref: ref, gate: callGate{slots: slots}}, nil
+	mem := make(chan []byte, cap(slots))
+	return &dfsFS{dfs: dfs, ref: ref, gate: callGate{slots: slots}, mem: mem}, nil
 }
 
 func (f *dfsFS) Close() error {
@@ -138,6 +140,10 @@ func (f *dfsFS) Close() error {
 	}
 	f.gate.Lock()
 	defer f.gate.Unlock()
+	for len(f.mem) > 0 {
+		freeMem(<-f.mem)
+	}
+	f.mem = nil
 	dfs := f.dfs
 	f.dfs = nil
 	return f.ref.release(func() error {
@@ -303,12 +309,14 @@ func (f *dfsFS) Read(obj Object, buf []byte, off int64) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
+	mem := f.takeMem(len(buf))
+	defer f.putMem(mem)
 	var n C.uint64_t
-	rc := C.versitygw_dfs_read(o.fs.dfs, o.obj, unsafe.Pointer(&buf[0]), C.size_t(len(buf)), C.uint64_t(off), &n)
+	rc := C.versitygw_dfs_read(o.fs.dfs, o.obj, unsafe.Pointer(&mem[0]), C.size_t(len(buf)), C.uint64_t(off), &n)
 	if err := dfsErrno(rc); err != nil {
 		return 0, err
 	}
-	return int(n), nil
+	return copy(buf, mem[:n]), nil
 }
 
 func (f *dfsFS) Write(obj Object, buf []byte, off int64) (int, error) {
@@ -318,12 +326,53 @@ func (f *dfsFS) Write(obj Object, buf []byte, off int64) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
-	rc := C.versitygw_dfs_write(o.fs.dfs, o.obj, unsafe.Pointer(&buf[0]), C.size_t(len(buf)), C.uint64_t(off))
+	mem := f.takeMem(len(buf))
+	defer f.putMem(mem)
+	copy(mem, buf)
+	rc := C.versitygw_dfs_write(o.fs.dfs, o.obj, unsafe.Pointer(&mem[0]), C.size_t(len(buf)), C.uint64_t(off))
 	if err := dfsErrno(rc); err != nil {
 		return 0, err
 	}
 	return len(buf), nil
 }
+
+// takeMem returns a buffer of at least n bytes for one transfer.
+//
+// It comes from malloc because the network library below libdfs can keep a
+// buffer registered and use the registration again for the same address.
+// It learns from hooks in libc when the pages behind the address go away.
+// The Go runtime returns idle memory to the kernel without libc, so a
+// later transfer with a Go buffer could use pages that are not its own any
+// more, and read or write zeros.
+func (f *dfsFS) takeMem(n int) []byte {
+	size := minTransferBuf
+	for size < n {
+		size *= 2
+	}
+	select {
+	case mem := <-f.mem:
+		if len(mem) >= size {
+			return mem
+		}
+		freeMem(mem)
+	default:
+	}
+	return unsafe.Slice((*byte)(C.malloc(C.size_t(size))), size)
+}
+
+// putMem keeps the buffer for another transfer.
+func (f *dfsFS) putMem(mem []byte) {
+	if len(mem) <= maxTransferBuf {
+		select {
+		case f.mem <- mem:
+			return
+		default:
+		}
+	}
+	freeMem(mem)
+}
+
+func freeMem(mem []byte) { C.free(unsafe.Pointer(&mem[0])) }
 
 func (f *dfsFS) Mkdir(p string) error {
 	f.gate.RLock()
@@ -464,10 +513,8 @@ func (f *dfsFS) SetXattr(obj Object, name string, value []byte) error {
 	o := obj.(*dfsObj)
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	var ptr unsafe.Pointer
-	if len(value) > 0 {
-		ptr = unsafe.Pointer(&value[0])
-	}
+	ptr := C.CBytes(value) // see takeMem
+	defer C.free(ptr)
 	return dfsErrno(C.dfs_setxattr(o.fs.dfs, o.obj, cname, ptr, C.daos_size_t(len(value)), 0))
 }
 

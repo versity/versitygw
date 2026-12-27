@@ -69,3 +69,47 @@ func TestCloseWaitsForCalls(t *testing.T) {
 		t.Fatal("write lock never acquired after readers drained")
 	}
 }
+
+// Transfer buffers are used again, up to the number of calls at once.
+func TestTransferMemory(t *testing.T) {
+	f := &dfsFS{mem: make(chan []byte, 1)}
+	take := func(n int) []byte {
+		t.Helper()
+		mem := f.takeMem(n)
+		if len(mem) < n {
+			t.Fatalf("%d bytes for %d", len(mem), n)
+		}
+		mem[n-1] = 1
+		return mem
+	}
+	small := take(1)
+	f.putMem(small)
+	if again := take(minTransferBuf); &again[0] != &small[0] {
+		t.Error("a buffer that is large enough was not used again")
+	}
+	f.putMem(small)
+	large := take(minTransferBuf + 1)
+	if len(f.mem) != 0 {
+		t.Error("the buffer that was too small is still there")
+	}
+	f.putMem(large)
+	f.putMem(take(maxTransferBuf + 1)) // larger than what is worth keeping
+	if len(f.mem) != 0 {
+		t.Errorf("%d buffers kept", len(f.mem))
+	}
+	one, two := take(1), take(1)
+	f.putMem(one)
+	f.putMem(two)
+	if len(f.mem) != 1 {
+		t.Errorf("%d buffers kept, want 1", len(f.mem))
+	}
+	freeMem(<-f.mem)
+
+	f.putMem(take(1))
+	f.gate.slots = newCallSlots(1)
+	f.Close()
+	f.putMem(take(1))
+	if len(f.mem) != 0 {
+		t.Error("a buffer is kept after Close")
+	}
+}
