@@ -135,6 +135,7 @@ jobs:
           WEBSITE_DOMAIN: localhost
           WEBSITE: :8071
           VERSITY_LOG_FILE: /home/tester/test-files/versity.log
+          DIRECT: false
         run: |
           cat > /home/tester/test-files/.env <<EOF
           IAM_TYPE=$IAM_TYPE
@@ -179,6 +180,7 @@ jobs:
           WEBSITE_DOMAIN=$WEBSITE_DOMAIN
           WEBSITE=$WEBSITE
           VERSITY_LOG_FILE=$VERSITY_LOG_FILE
+          DIRECT=$DIRECT
           EOF
           sudo chown tester:tester /home/tester/test-files/.env
           sudo chmod 600 /home/tester/test-files/.env

@@ -23,7 +23,7 @@ source ./tests/env.sh
 source ./tests/setup_unit.sh
 
 # tags: unit
-@test "docker host log path - translates only a guest directory prefix" {
+@test "docker log path - properly translates guest log path to host log path" {
   TEST_LOG_FOLDER_GUEST_MOUNT_FOLDER="/container/logs/"
   HOST_LOG_FOLDER="/host/logs/"
   TEST_LOG_FILE="/container/logs/nested/test.log"
