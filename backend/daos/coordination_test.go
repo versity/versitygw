@@ -1607,3 +1607,53 @@ func TestDeleteObjectsKeepsTheOrder(t *testing.T) {
 		}
 	}
 }
+
+// unlistedFS cannot list one directory.
+type unlistedFS struct {
+	FS
+	path string
+}
+
+func (u unlistedFS) ReadDir(p string) ([]Info, error) {
+	if p == u.path {
+		return nil, errInvalid
+	}
+	return u.FS.ReadDir(p)
+}
+
+// What the restart scan cannot see may still be there. A bucket is not deleted
+// with it.
+func TestRestartThatCannotLookForFiles(t *testing.T) {
+	for _, tt := range []struct{ bucket, unlisted string }{
+		{"bucket", "bucket/" + tmpDirName},
+		{"bucket", "."},
+		{".hidden", ""},
+	} {
+		d, fs := newTest(t)
+		if err := fs.Mkdir(tt.bucket); err != nil && !errors.Is(err, errExist) {
+			t.Fatal(err)
+		}
+		if err := tryPut(d, tt.bucket, "obj", "bytes"); err != nil {
+			t.Fatal(err)
+		}
+		d.fs = keepRetiredFS{fs}
+		if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &tt.bucket, Key: backend.GetPtrFromString("obj")}); err != nil {
+			t.Fatal(err)
+		}
+		d = NewWithFS(unlistedFS{fs, tt.unlisted})
+		d.fs = fs
+		if err := d.DeleteBucket(context.Background(), tt.bucket); !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, tt.bucket)) {
+			t.Errorf("%+v: %v", tt, err)
+		}
+	}
+}
+
+// A bucket without temporary files is not held, whatever the scan could see.
+func TestRestartThatCannotLookKeepsEmptyBucketsDeletable(t *testing.T) {
+	_, fs := newTest(t)
+	d := NewWithFS(unlistedFS{fs, "."})
+	d.fs = fs
+	if err := d.DeleteBucket(context.Background(), "bucket"); err != nil {
+		t.Error(err)
+	}
+}

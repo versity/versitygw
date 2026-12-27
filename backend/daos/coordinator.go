@@ -170,6 +170,7 @@ type coord struct {
 	readers  map[any]*openObject  // by Info.ID
 	recovery map[string]*opRecord // operations that did not finish, by id
 	hold     map[string]bool      // buckets with other leftovers, and the names of those
+	holdAll  bool                 // the startup scan could not list everything
 }
 
 func newCoord() *coord {
@@ -279,7 +280,7 @@ func (c *coord) holdUpload(bucket, key, uploadID string, artifacts []string) err
 func (c *coord) bucketHeld(bucket string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.hold[bucket] {
+	if c.holdAll || c.hold[bucket] {
 		return true
 	}
 	for _, r := range c.recovery {
@@ -303,20 +304,29 @@ func (c *coord) uploadHeld(uploadID string) bool {
 }
 
 // findLeftovers looks for what an earlier gateway left in the temporary
-// directories, before this one serves requests. It restores nothing.
+// directories, before this one serves requests. It restores nothing. A record
+// of an operation, a moved or staged file, or a record that cannot be read
+// keeps its bucket from being deleted. If a directory cannot be listed, any
+// bucket with temporary files is kept. The record of an open upload does not
+// count, as uploads outlive the gateway.
 func (c *coord) findLeftovers(fs FS) {
 	buckets, err := fs.ReadDir(".")
 	if err != nil {
+		c.holdAll = true
 		return
 	}
 	var holds []string
 	for _, b := range buckets {
-		if !b.IsDir || strings.HasPrefix(b.Name, ".") {
+		if !b.IsDir {
 			continue
 		}
 		tmp := objectPath(b.Name, tmpDirName)
 		ents, err := fs.ReadDir(tmp)
+		if errors.Is(err, errNotExist) {
+			continue
+		}
 		if err != nil {
+			c.holdAll = true
 			continue
 		}
 		for _, ent := range ents {
