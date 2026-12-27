@@ -108,6 +108,9 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 		if !info.IsDir && info.Size > 0 {
 			return out, s3err.GetAPIError(s3err.ErrDirectoryObjectContainsData)
 		}
+		if input.IfMatch != nil || input.IfNoneMatch != nil {
+			return out, s3err.GetAPIError(s3err.ErrNotImplemented)
+		}
 		putOut, err = d.putDirectory(dstBucket, dstKey, po)
 	} else {
 		if info.IsDir || info.Size <= 0 {
@@ -307,9 +310,8 @@ func unsupportedCopy(in s3response.CopyObjectInput) bool {
 	if in.ObjectLockMode != "" || in.ObjectLockLegalHoldStatus != "" || lockDateSet(in.ObjectLockRetainUntilDate) {
 		return true
 	}
-	// Destination write conditions need the object at the destination
-	// key; they are evaluated rather than rejected, so they do not
-	// belong here.
+	// Destination write conditions do not belong here. They are evaluated
+	// if the destination is a file.
 	if in.ACL != "" || in.ServerSideEncryption != "" || (in.StorageClass != "" && in.StorageClass != types.StorageClassStandard) {
 		return true
 	}

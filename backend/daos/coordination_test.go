@@ -1265,3 +1265,17 @@ func TestCopyThatIsDeletedAtOnce(t *testing.T) {
 		t.Errorf("last modified %v", at)
 	}
 }
+
+// Conditions of a copy onto a directory are not supported. They must not be
+// ignored.
+func TestConditionalCopyOntoADirectory(t *testing.T) {
+	bucket, key, source, star := "bucket", "dir/", "bucket/empty", "*"
+	d, fs := newTest(t)
+	putBody(t, d, "empty", nil)
+	_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+		Bucket: &bucket, Key: &key, CopySource: &source, IfNoneMatch: &star,
+	})
+	if !errors.Is(err, s3err.GetAPIError(s3err.ErrNotImplemented)) || fs.root.kids[bucket].kids["dir"] != nil {
+		t.Errorf("copied, %v", err)
+	}
+}
