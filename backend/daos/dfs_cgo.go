@@ -628,10 +628,10 @@ func (f *dfsFS) readDirObj(obj Object) ([]Info, error) {
 	var anchor C.daos_anchor_t
 	var out []Info
 	var dirs [64]C.struct_dirent
-	var stats [64]C.struct_stat
+	var st C.struct_stat
 	for {
 		nr := C.uint32_t(len(dirs))
-		rc := C.dfs_readdirplus(f.dfs, o.obj, &anchor, &nr, &dirs[0], &stats[0])
+		rc := C.dfs_readdir(f.dfs, o.obj, &anchor, &nr, &dirs[0])
 		if err := dfsErrno(rc); err != nil {
 			return nil, err
 		}
@@ -640,15 +640,23 @@ func (f *dfsFS) readDirObj(obj Object) ([]Info, error) {
 			if name == "" || name == "." || name == ".." {
 				continue
 			}
+			// dfs_readdirplus does the same calls, but fails with ENOENT
+			// if one entry was removed since. That looks as if the
+			// directory did not exist.
+			err := dfsErrno(C.dfs_stat(f.dfs, o.obj, &dirs[i].d_name[0], &st))
+			if errors.Is(err, errNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
 			out = append(out, Info{
-				Name: name,
-				// dfs_readdirplus fills only d_name in the dirent;
-				// the type lives in the accompanying struct stat.
-				IsDir: stats[i].st_mode&C.S_IFMT == C.S_IFDIR,
-				Size:  int64(stats[i].st_size),
+				Name:  name,
+				IsDir: st.st_mode&C.S_IFMT == C.S_IFDIR,
+				Size:  int64(st.st_size),
 				// glibc exposes st_mtime only as a macro; read the
 				// underlying timespec directly.
-				Mtime: int64(stats[i].st_mtim.tv_sec),
+				Mtime: int64(st.st_mtim.tv_sec),
 			})
 		}
 		if C.versitygw_anchor_eof(&anchor) != 0 || nr == 0 {

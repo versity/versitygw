@@ -753,3 +753,55 @@ func TestLiveLinksCanBeDeleted(t *testing.T) {
 		t.Errorf("left in the bucket: %+v, %v", left, err)
 	}
 }
+
+// listWhile lists a directory of 20 objects again and again for some seconds,
+// while change runs in a loop. check gets every listing.
+func listWhile(t *testing.T, bucket string, be *Daos, change func(round int) error, check func([]s3response.Object)) {
+	t.Helper()
+	for i := range 20 {
+		if err := tryPut(be, bucket, fmt.Sprintf("dir/obj%02d", i), "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end, done := time.Now().Add(8*time.Second), make(chan error, 1)
+	go func() {
+		for n := 0; time.Now().Before(end); n++ {
+			if err := change(n); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for time.Now().Before(end) {
+		out, err := be.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: &bucket, MaxKeys: int32ptr(100)})
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		check(out.Contents)
+	}
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
+func TestLiveListingWhileAFileIsRemoved(t *testing.T) {
+	bucket, be := openLive(t)
+	key, all, short := "dir/other", 0, 0
+	listWhile(t, bucket, be, func(int) error {
+		if err := tryPut(be, bucket, key, "x"); err != nil {
+			return err
+		}
+		_, err := be.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+		return err
+	}, func(objs []s3response.Object) {
+		all++
+		if len(objs) < 20 {
+			short++
+		}
+	})
+	if all == 0 || short > 0 {
+		t.Errorf("%d of %d listings miss objects that nobody removed", short, all)
+	}
+}
