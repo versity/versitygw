@@ -90,18 +90,15 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
-	"sync"
 	"unsafe"
 )
 
 type dfsFS struct {
-	dfs *C.dfs_t
-	ref initRef
-	// gate lets Close wait out in-flight libdfs calls before the
-	// container is disconnected. Readers take RLock for the duration
-	// of one cgo call; Close takes the write lock.
-	gate sync.RWMutex
+	dfs  *C.dfs_t
+	ref  initRef
+	gate callGate
 }
 
 type dfsObj struct {
@@ -131,7 +128,8 @@ func openContainer(pool, sys, cont string) (*dfsFS, error) {
 		rel := ref.release(nil, func() error { return dfsErrno(C.dfs_fini()) })
 		return nil, errors.Join(err, rel)
 	}
-	return &dfsFS{dfs: dfs, ref: ref}, nil
+	slots := newCallSlots(runtime.GOMAXPROCS(0))
+	return &dfsFS{dfs: dfs, ref: ref, gate: callGate{slots: slots}}, nil
 }
 
 func (f *dfsFS) Close() error {
@@ -185,7 +183,7 @@ func (f *dfsFS) OpenStat(p string, flags int) (Object, Info, error) {
 		}
 		info, serr := f.statObjLocked(obj)
 		if serr != nil {
-			f.Release(obj)
+			f.releaseLocked(obj)
 			return nil, Info{}, serr
 		}
 		return obj, info, nil
@@ -269,6 +267,9 @@ func (f *dfsFS) openRelDirLocked(parent Object, name string, flags int) (Object,
 func (f *dfsFS) ChunkSize(obj Object) (int64, error) {
 	f.gate.RLock()
 	defer f.gate.RUnlock()
+	if f.dfs == nil { // closed
+		return 0, errInvalid
+	}
 	o := obj.(*dfsObj)
 	var sz C.daos_size_t
 	if err := dfsErrno(C.dfs_get_chunk_size(o.obj, &sz)); err != nil {
@@ -572,7 +573,7 @@ func (f *dfsFS) Release(obj Object) error {
 // must already hold it.
 func (f *dfsFS) releaseLocked(obj Object) error {
 	o := obj.(*dfsObj)
-	if o.obj == nil {
+	if o.obj == nil || f.dfs == nil { // released already, or closed
 		return nil
 	}
 	rc := C.dfs_release(o.obj)

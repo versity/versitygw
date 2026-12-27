@@ -25,7 +25,7 @@ import (
 
 // Close waits for a call that is under way.
 func TestCloseWaitsForCalls(t *testing.T) {
-	f := &dfsFS{}
+	f := &dfsFS{gate: callGate{slots: newCallSlots(1)}}
 	var releaseRan atomic.Bool
 	var inRead atomic.Bool
 
@@ -49,9 +49,8 @@ func TestCloseWaitsForCalls(t *testing.T) {
 
 	closed := make(chan struct{})
 	go func() {
-		f.gate.Lock()
+		f.Close()
 		releaseRan.Store(true)
-		f.gate.Unlock()
 		close(closed)
 	}()
 

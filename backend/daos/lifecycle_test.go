@@ -17,7 +17,10 @@ package daos
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestInitRefPairsEachAttempt(t *testing.T) {
@@ -58,4 +61,64 @@ func TestInitRefPairsEachAttempt(t *testing.T) {
 	if !b.held || finis != 2 {
 		t.Fatalf("other held %v finis %d", b.held, finis)
 	}
+}
+
+// Two calls per CPU are under way at once, not more. Close waits for them and
+// for the others that came before it.
+func TestCallGate(t *testing.T) {
+	g := callGate{slots: newCallSlots(2)}
+	const most = 4
+	var came, now, peak, ended atomic.Int32
+	var calls sync.WaitGroup
+	var once sync.Once
+	full, leave := make(chan struct{}), make(chan struct{})
+	for i := 0; i < 5*most; i++ {
+		calls.Add(1)
+		go func() {
+			defer calls.Done()
+			came.Add(1)
+			g.RLock()
+			defer g.RUnlock()
+			n := now.Add(1)
+			defer now.Add(-1)
+			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
+			if n == most {
+				once.Do(func() { close(full) })
+			}
+			<-leave
+			ended.Add(1)
+		}()
+	}
+	select {
+	case <-full:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("only %d calls at once", peak.Load())
+	}
+	for came.Load() < 5*most {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // for the last ones to queue up
+	if n := peak.Load(); n != most {
+		t.Errorf("%d calls at once, want %d", n, most)
+	}
+	closed := make(chan struct{})
+	go func() {
+		g.Lock()
+		defer g.Unlock()
+		if n := ended.Load(); n < 5*most/2 {
+			t.Errorf("closed after %d calls, with others in the queue", n)
+		}
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Error("closed during calls")
+	case <-time.After(50 * time.Millisecond):
+	}
+	for i := 0; i < 5*most; i++ {
+		leave <- struct{}{}
+	}
+	calls.Wait()
+	<-closed
 }

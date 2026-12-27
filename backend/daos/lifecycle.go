@@ -15,7 +15,10 @@
 
 package daos
 
-import "errors"
+import (
+	"errors"
+	"sync"
+)
 
 // initRef is one successful dfs_init owned by one connection attempt.
 type initRef struct {
@@ -47,3 +50,31 @@ func (r *initRef) release(disconnect, fini func() error) error {
 	}
 	return errors.Join(derr, ferr)
 }
+
+// callGate is held shared by every libdfs call, and alone by Close, which
+// so waits for the calls under way.
+//
+// It also limits their number. A call polls for its answer and keeps a CPU
+// busy meanwhile. With many more calls than CPUs, all of them can stall
+// for seconds.
+type callGate struct {
+	mu    sync.RWMutex
+	slots chan struct{}
+}
+
+func newCallSlots(cpus int) chan struct{} { return make(chan struct{}, 2*cpus) }
+
+// RLock waits for a slot last, so that Close also waits for the calls in
+// the queue. A call that holds it must not take it again.
+func (g *callGate) RLock() {
+	g.mu.RLock()
+	g.slots <- struct{}{}
+}
+
+func (g *callGate) RUnlock() {
+	<-g.slots
+	g.mu.RUnlock()
+}
+
+func (g *callGate) Lock()   { g.mu.Lock() }
+func (g *callGate) Unlock() { g.mu.Unlock() }
