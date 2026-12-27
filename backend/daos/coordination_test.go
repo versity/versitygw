@@ -2217,3 +2217,30 @@ func TestPutToABucketThatIsDeletedMeanwhile(t *testing.T) {
 		t.Errorf("without the temporary directory: %v", err)
 	}
 }
+
+// Through a link, an overwrite in one bucket can move the only object of
+// another one aside. That bucket is not empty in the meantime.
+func TestBucketDeletionDuringAnOverwriteFromAnotherBucket(t *testing.T) {
+	d, fs := newTest(t)
+	if err := fs.Mkdir("target"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryPut(d, "target", "obj", "old"); err != nil {
+		t.Fatal(err)
+	}
+	fs.root.kids["bucket"].kids["alias"] = fs.root.kids["target"]
+	done := make(chan error, 1)
+	d.fs = &retireHookFS{FS: fs, hook: func() {
+		go func() { done <- d.DeleteBucket(context.Background(), "target") }()
+		time.Sleep(100 * time.Millisecond)
+	}}
+	if err := tryPut(d, "bucket", "alias/obj", "new"); err != nil {
+		t.Errorf("the overwrite: %v", err)
+	}
+	if err := <-done; !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "target")) {
+		t.Errorf("the bucket deletion: %v", err)
+	}
+	if body, err := tryRead(d, "target", "obj"); err != nil || body != "new" {
+		t.Errorf("read %q, %v", body, err)
+	}
+}

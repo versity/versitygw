@@ -144,6 +144,9 @@ func (d *Daos) DeleteBucket(_ context.Context, bucket string) error {
 	gate := d.coord.bucketLock(bucket)
 	gate.Lock()
 	defer gate.Unlock()
+	// Through a link, an operation in another bucket can have moved an object
+	// of this one aside.
+	defer d.coord.ns.shareAll()()
 	if err := d.bucketExists(bucket); err != nil {
 		return err
 	}
