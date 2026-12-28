@@ -938,6 +938,9 @@ func TestWebsiteHosting(ts *TestState) {
 	ts.Run(WebsiteHosting_object_redirect_location)
 	ts.Run(WebsiteHosting_index_document)
 	ts.Run(WebsiteHosting_folder_without_trailing_slash)
+	ts.Run(WebsiteHosting_folder_index_document_access_denied)
+	ts.Run(WebsiteHosting_folder_only_access_granted)
+	ts.Run(WebsiteHosting_folder_redirect_precedence)
 	ts.Run(WebsiteHosting_index_error_document_and_routing_rules)
 	ts.Run(WebsiteHosting_get_cors_headers)
 	ts.Run(WebsiteHosting_head_cors_headers)
@@ -4056,6 +4059,9 @@ func GetIntTests() IntTests {
 		"WebsiteHosting_object_redirect_location":                                          WebsiteHosting_object_redirect_location,
 		"WebsiteHosting_index_document":                                                    WebsiteHosting_index_document,
 		"WebsiteHosting_folder_without_trailing_slash":                                     WebsiteHosting_folder_without_trailing_slash,
+		"WebsiteHosting_folder_index_document_access_denied":                               WebsiteHosting_folder_index_document_access_denied,
+		"WebsiteHosting_folder_only_access_granted":                                        WebsiteHosting_folder_only_access_granted,
+		"WebsiteHosting_folder_redirect_precedence":                                        WebsiteHosting_folder_redirect_precedence,
 		"WebsiteHosting_index_error_document_and_routing_rules":                            WebsiteHosting_index_error_document_and_routing_rules,
 		"WebsiteHosting_get_cors_headers":                                                  WebsiteHosting_get_cors_headers,
 		"WebsiteHosting_head_cors_headers":                                                 WebsiteHosting_head_cors_headers,

@@ -216,6 +216,7 @@ const (
 	ErrRequestHeaderSectionTooLarge
 	ErrUnsupportedAuthorizationMechanism
 	ErrNoBucketInRequest
+	ErrResourceFound
 	ErrServiceUnavailable
 
 	// Non-AWS errors
@@ -866,6 +867,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "WebsiteRedirect",
 		Description:    "Request does not contain a bucket name.",
 		HTTPStatusCode: http.StatusMovedPermanently,
+	},
+	ErrResourceFound: {
+		Code:           "Found",
+		Description:    "Resource Found",
+		HTTPStatusCode: http.StatusFound,
 	},
 
 	// non aws errors

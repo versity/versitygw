@@ -540,21 +540,8 @@ func WebsiteHosting_folder_without_trailing_slash(s *S3Conf) error {
 			return err
 		}
 
-		for _, request := range []func(*S3Conf, string, string, map[string]string) (*http.Response, error){
-			websiteGet,
-			websiteHead,
-		} {
-			resp, err := request(s, bucket, "docs?lang=en", nil)
-			if err != nil {
-				return err
-			}
-			if got := resp.Header.Get("Location"); got != "/docs/?lang=en" {
-				resp.Body.Close()
-				return fmt.Errorf("expected Location %q, got %q", "/docs/?lang=en", got)
-			}
-			if err := checkWebsiteResponse(resp, http.StatusFound, nil); err != nil {
-				return err
-			}
+		if err := checkWebsiteFolderRedirect(s, bucket, "docs?lang=en", "/docs/"); err != nil {
+			return err
 		}
 
 		resp, err := websiteGet(s, bucket, "images", nil)
@@ -562,6 +549,122 @@ func WebsiteHosting_folder_without_trailing_slash(s *S3Conf) error {
 			return err
 		}
 		return checkWebsiteErrorResponse(resp, s3err.GetAPIError(s3err.ErrNoSuchKey))
+	})
+}
+
+// WebsiteHosting_folder_index_document_access_denied tests that a request for a
+// folder without the trailing slash gets a 403 when the bucket policy denies
+// the index document of the folder.
+func WebsiteHosting_folder_index_document_access_denied(s *S3Conf) error {
+	testName := "WebsiteHosting_folder_index_document_access_denied"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		err := putBucketWebsiteConfig(s3client, bucket, &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{
+				Suffix: getPtr("index.html"),
+			},
+		})
+		if err != nil {
+			return err
+		}
+		policy := fmt.Sprintf(`{
+			"Statement": [
+				{
+					"Effect": "Allow",
+					"Principal": "*",
+					"Action": "s3:GetObject",
+					"Resource": "arn:aws:s3:::%s/*"
+				},
+				{
+					"Effect": "Deny",
+					"Principal": "*",
+					"Action": "s3:GetObject",
+					"Resource": "arn:aws:s3:::%s/docs/index.html"
+				}
+			]
+		}`, bucket, bucket)
+		if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+			return err
+		}
+
+		if _, err := putObjects(s3client, []string{"docs/index.html"}, bucket); err != nil {
+			return err
+		}
+
+		for _, path := range []string{"docs", "docs/"} {
+			resp, err := websiteGet(s, bucket, path, nil)
+			if err != nil {
+				return err
+			}
+			if err := checkWebsiteErrorResponse(resp, s3err.GetAPIError(s3err.ErrAccessDenied)); err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+		}
+		return nil
+	})
+}
+
+// WebsiteHosting_folder_only_access_granted tests that a request for a folder
+// without the trailing slash is redirected when the bucket policy allows only
+// the objects in the folder.
+func WebsiteHosting_folder_only_access_granted(s *S3Conf) error {
+	testName := "WebsiteHosting_folder_only_access_granted"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		err := putBucketWebsiteConfig(s3client, bucket, &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{
+				Suffix: getPtr("index.html"),
+			},
+		})
+		if err != nil {
+			return err
+		}
+		policy := genPolicyDoc("Allow", `"*"`, `"s3:GetObject"`, fmt.Sprintf(`"arn:aws:s3:::%s/docs/*"`, bucket))
+		if err := putBucketPolicy(s3client, bucket, policy); err != nil {
+			return err
+		}
+
+		if _, err := putObjects(s3client, []string{"docs/index.html"}, bucket); err != nil {
+			return err
+		}
+
+		return checkWebsiteFolderRedirect(s, bucket, "docs", "/docs/")
+	})
+}
+
+// WebsiteHosting_folder_redirect_precedence tests that the redirect to a folder
+// comes before a routing rule for 404 errors and the error document.
+func WebsiteHosting_folder_redirect_precedence(s *S3Conf) error {
+	testName := "WebsiteHosting_folder_redirect_precedence"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		err := putBucketWebsiteConfig(s3client, bucket, &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{
+				Suffix: getPtr("index.html"),
+			},
+			ErrorDocument: &types.ErrorDocument{
+				Key: getPtr("error.html"),
+			},
+			RoutingRules: []types.RoutingRule{
+				{
+					Condition: &types.Condition{
+						HttpErrorCodeReturnedEquals: getPtr("404"),
+					},
+					Redirect: &types.Redirect{
+						ReplaceKeyWith: getPtr("missing"),
+					},
+				},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := grantPublicBucketPolicy(s3client, bucket, policyTypeObject); err != nil {
+			return err
+		}
+
+		if _, err := putObjects(s3client, []string{"docs/index.html", "error.html"}, bucket); err != nil {
+			return err
+		}
+
+		return checkWebsiteFolderRedirect(s, bucket, "docs", "/docs/")
 	})
 }
 

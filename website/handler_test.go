@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +46,7 @@ type websiteTestBackend struct {
 	objects         map[string]string
 	objectRedirects map[string]string
 	objectErrors    map[string]error
+	policy          []byte
 	public          bool
 	calls           []string
 	objectKeys      []string
@@ -72,6 +74,9 @@ func (b *websiteTestBackend) GetBucketCors(_ context.Context, _ string) ([]byte,
 
 func (b *websiteTestBackend) GetBucketPolicy(_ context.Context, _ string) ([]byte, error) {
 	b.record("GetBucketPolicy")
+	if b.policy != nil {
+		return b.policy, nil
+	}
 	return nil, s3err.GetAPIError(s3err.ErrNoSuchBucketPolicy)
 }
 
@@ -474,6 +479,7 @@ func TestWebsiteHandlerFolderWithoutTrailingSlash(t *testing.T) {
 		objects      map[string]string
 		redirects    map[string]string
 		errors       map[string]error
+		denied       string
 		rules        []s3response.RoutingRule
 		wantStatus   int
 		wantLocation string
@@ -498,11 +504,11 @@ func TestWebsiteHandlerFolderWithoutTrailingSlash(t *testing.T) {
 			wantKeys:     []string{"docs", docsIndex},
 		},
 		{
-			name:         "nested folder keeps the encoding and the query",
+			name:         "nested folder keeps the encoding and drops the query",
 			path:         "/a/my%20docs%3F?x=1&y=%2F",
 			objects:      map[string]string{"a/my docs?/index.html": "docs home"},
 			wantStatus:   http.StatusFound,
-			wantLocation: "/a/my%20docs%3F/?x=1&y=%2F",
+			wantLocation: "/a/my%20docs%3F/",
 			wantKeys:     []string{"a/my docs?", "a/my docs?/index.html"},
 		},
 		{
@@ -551,13 +557,77 @@ func TestWebsiteHandlerFolderWithoutTrailingSlash(t *testing.T) {
 			wantKeys:   []string{docsIndex, "error.html"},
 		},
 		{
-			name:       "access denied to the requested key",
+			name:         "access denied to a missing key",
+			path:         "/docs",
+			objects:      map[string]string{docsIndex: "docs home", "error.html": "custom error"},
+			denied:       "docs",
+			wantStatus:   http.StatusFound,
+			wantLocation: "/docs/",
+			wantKeys:     []string{docsIndex, "docs"},
+		},
+		{
+			name:       "access denied to an existing key",
+			path:       "/docs",
+			objects:    map[string]string{"docs": "docs object", docsIndex: "docs home", "error.html": "custom error"},
+			denied:     "docs",
+			wantStatus: http.StatusForbidden,
+			wantBody:   "custom error",
+			wantKeys:   []string{docsIndex, "docs", "error.html"},
+		},
+		{
+			name:       "access denied to a key without an index document",
+			path:       "/docs",
+			objects:    map[string]string{"error.html": "custom error"},
+			denied:     "docs",
+			wantStatus: http.StatusForbidden,
+			wantBody:   "custom error",
+			wantKeys:   []string{docsIndex, "error.html"},
+		},
+		{
+			name:       "requested key denied by the backend",
 			path:       "/docs",
 			objects:    map[string]string{docsIndex: "docs home", "error.html": "custom error"},
 			errors:     map[string]error{"docs": s3err.GetAPIError(s3err.ErrAccessDenied)},
 			wantStatus: http.StatusForbidden,
 			wantBody:   "custom error",
+			wantKeys:   []string{"docs", docsIndex, "docs", "error.html"},
+		},
+		{
+			name:       "backend failure on a denied key",
+			path:       "/docs",
+			objects:    map[string]string{docsIndex: "docs home", "error.html": "custom error"},
+			errors:     map[string]error{"docs": s3err.GetAPIError(s3err.ErrInternalError)},
+			denied:     "docs",
+			wantStatus: http.StatusInternalServerError,
+			wantKeys:   []string{docsIndex, "docs"},
+		},
+		{
+			name:       "access denied to the index document",
+			path:       "/docs",
+			objects:    map[string]string{docsIndex: "docs home", "error.html": "custom error"},
+			denied:     docsIndex,
+			wantStatus: http.StatusForbidden,
+			wantBody:   "custom error",
 			wantKeys:   []string{"docs", "error.html"},
+		},
+		{
+			name:    "denied index document is a 403 for the routing rules",
+			path:    "/docs",
+			objects: map[string]string{docsIndex: "docs home"},
+			denied:  docsIndex,
+			rules: []s3response.RoutingRule{
+				{
+					Condition: &s3response.RoutingRuleCondition{HttpErrorCodeReturnedEquals: "404"},
+					Redirect:  &s3response.Redirect{ReplaceKeyWith: "missing"},
+				},
+				{
+					Condition: &s3response.RoutingRuleCondition{HttpErrorCodeReturnedEquals: "403"},
+					Redirect:  &s3response.Redirect{ReplaceKeyWith: "denied"},
+				},
+			},
+			wantStatus:   http.StatusMovedPermanently,
+			wantLocation: "http://site.test/denied",
+			wantKeys:     []string{"docs"},
 		},
 		{
 			name:       "backend failure on the index document",
@@ -577,6 +647,9 @@ func TestWebsiteHandlerFolderWithoutTrailingSlash(t *testing.T) {
 				RoutingRules:  tt.rules,
 			}, tt.objects, true)
 			be.objectErrors = tt.errors
+			if tt.denied != "" {
+				be.policy = fmt.Appendf(nil, `{"Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::site.test/%s"}]}`, tt.denied)
+			}
 			if tt.redirects != nil {
 				be.objectRedirects = tt.redirects
 			}
@@ -593,6 +666,14 @@ func TestWebsiteHandlerFolderWithoutTrailingSlash(t *testing.T) {
 			}
 			if got := resp.Header.Get("Location"); got != tt.wantLocation {
 				t.Fatalf("Location = %q, want %q", got, tt.wantLocation)
+			}
+			if tt.wantStatus == http.StatusFound {
+				if got := resp.Header.Get("x-amz-error-code"); got != "Found" {
+					t.Fatalf("x-amz-error-code = %q, want %q", got, "Found")
+				}
+				if got := resp.Header.Get("x-amz-error-message"); got != "Resource Found" {
+					t.Fatalf("x-amz-error-message = %q, want %q", got, "Resource Found")
+				}
 			}
 			if tt.wantBody != "" {
 				if got := readBody(t, resp); got != tt.wantBody {
