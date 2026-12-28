@@ -235,6 +235,12 @@ func (f *FileLogger) writeLog(lf LogFields) {
 // HangUp closes current logfile handle and opens a new one
 // typically needed for log rotations
 func (f *FileLogger) HangUp() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// log again after an earlier write error
+	f.gotErr = false
+
 	if f.standardStream {
 		f.f.WriteString(fmt.Sprintf("log starts %v\n", time.Now()))
 		return nil
@@ -242,7 +248,7 @@ func (f *FileLogger) HangUp() error {
 
 	err := f.f.Close()
 	if err != nil {
-		return fmt.Errorf("close log: %w", err)
+		fmt.Fprintf(os.Stderr, "close log: %v\n", err)
 	}
 
 	f.f, err = os.OpenFile(f.logfile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
