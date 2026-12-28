@@ -8051,6 +8051,13 @@ func (p *Posix) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput)
 
 	delResult, errs := []types.DeletedObject{}, []types.Error{}
 	for _, obj := range input.Delete.Objects {
+		// In DeleteObjects, S3 reports a malformed version id as
+		// NoSuchVersion rather than InvalidArgument. Single-object
+		// DeleteObject keeps returning InvalidArgument.
+		if err := p.validateVersionId(backend.GetStringFromPtr(obj.VersionId)); err != nil {
+			errs = append(errs, s3err.ObjectDeleteError(obj.Key, obj.VersionId, s3err.GetAPIError(s3err.ErrNoSuchVersion)))
+			continue
+		}
 		//TODO: Make the delete operation concurrent
 		// once concurrency is implemented, the posix rate limiter should
 		// be taken into account.

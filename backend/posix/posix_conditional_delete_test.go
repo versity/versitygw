@@ -170,6 +170,56 @@ func TestPosixConditionalDelete(t *testing.T) {
 				data, _ := getTestObject(t, p, bucket, "batch-stale")
 				assert.Equal(t, "batch-stale", string(data))
 			})
+
+			t.Run("delete objects reports malformed versionId as NoSuchVersion", func(t *testing.T) {
+				for _, b := range []string{bucket, vBucket} {
+					key := "malformed-ver"
+					if _, err := testPut(p, b, key, []byte("data"), nil, nil); err != nil {
+						t.Fatalf("put object: %v", err)
+					}
+
+					out, err := p.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+						Bucket: &b,
+						Delete: &types.Delete{
+							Objects: []types.ObjectIdentifier{
+								{Key: &key, VersionId: aws.String("abc")},
+							},
+						},
+					})
+					if err != nil {
+						t.Fatalf("%v: delete objects: %v", b, err)
+					}
+					assert.Empty(t, out.Deleted)
+					if assert.Len(t, out.Error, 1) {
+						assert.Equal(t, key, aws.ToString(out.Error[0].Key))
+						assert.Equal(t, "abc", aws.ToString(out.Error[0].VersionId))
+						assert.Equal(t, "NoSuchVersion", aws.ToString(out.Error[0].Code))
+					}
+
+					// single-object DeleteObject keeps returning InvalidArgument
+					_, err = p.DeleteObject(ctx, &s3.DeleteObjectInput{
+						Bucket:    &b,
+						Key:       &key,
+						VersionId: aws.String("abc"),
+					})
+					var invErr s3err.InvalidArgumentError
+					assert.ErrorAs(t, err, &invErr)
+					assert.Equal(t, "Invalid version id specified", invErr.Description)
+
+					if b == vBucket {
+						vers, err := p.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+							Bucket:  &b,
+							Prefix:  &key,
+							MaxKeys: aws.Int32(1000),
+						})
+						if err != nil {
+							t.Fatalf("list object versions: %v", err)
+						}
+						assert.Empty(t, vers.DeleteMarkers)
+						assert.Len(t, vers.Versions, 1)
+					}
+				}
+			})
 		})
 	}
 }
