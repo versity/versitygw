@@ -120,3 +120,23 @@ func TestFileLoggerHangUpAfterWriteError(t *testing.T) {
 		})
 	}
 }
+
+func TestFileLoggerHangUpAfterCloseError(t *testing.T) {
+	for name, initLogger := range fileLoggers {
+		t.Run(name, func(t *testing.T) {
+			logfile := filepath.Join(t.TempDir(), "access.log")
+			logger, err := initLogger(logfile)
+			require.NoError(t, err)
+
+			// Force Close in HangUp to fail without requiring a full NFS export.
+			require.NoError(t, logger.Shutdown())
+			require.NoError(t, logger.HangUp())
+			defer logger.Shutdown()
+			requestLogger(logger)("after")
+
+			content, err := os.ReadFile(logfile)
+			require.NoError(t, err)
+			assert.Contains(t, string(content), " after ")
+		})
+	}
+}

@@ -248,7 +248,7 @@ func (f *FileLogger) HangUp() error {
 
 	err := f.f.Close()
 	if err != nil {
-		return fmt.Errorf("close log: %w", err)
+		fmt.Fprintf(os.Stderr, "close log: %v\n", err)
 	}
 
 	f.f, err = os.OpenFile(f.logfile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
