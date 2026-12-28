@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -293,5 +294,72 @@ func TestMultipartCreateCopiesTagging(t *testing.T) {
 	})
 	if err != nil || awsString(head.WebsiteRedirectLocation) != redirect {
 		t.Fatalf("redirect %q err %v", awsString(head.WebsiteRedirectLocation), err)
+	}
+}
+
+// aclHookFS calls hook once, after the ACL of a bucket was read.
+type aclHookFS struct {
+	FS
+	hook func()
+}
+
+func (a *aclHookFS) GetXattr(obj Object, name string) ([]byte, error) {
+	raw, err := a.FS.GetXattr(obj, name)
+	if hook := a.hook; hook != nil && name == attrACL {
+		a.hook = nil
+		hook()
+	}
+	return raw, err
+}
+
+// The owner and the date of a listed bucket belong together, also if somebody
+// else makes a bucket of the same name meanwhile.
+func TestListBucketsWhileABucketIsReplaced(t *testing.T) {
+	name := "photos"
+	fs := NewFake()
+	d := NewWithFS(fs)
+	create := func(owner string, mtime int64) error {
+		acl, err := json.Marshal(auth.ACL{Owner: owner})
+		if err != nil {
+			return err
+		}
+		if err := d.CreateBucket(ownerCtx(owner), &s3.CreateBucketInput{Bucket: &name}, acl); err != nil {
+			return err
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		fs.root.kids[name].mtime = mtime
+		return nil
+	}
+	if err := create("alice", 1000); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	d.fs = &aclHookFS{FS: fs, hook: func() {
+		go func() {
+			err := d.DeleteBucket(context.Background(), name)
+			if err == nil {
+				err = create("bob", 2000)
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(200 * time.Millisecond):
+		}
+	}}
+	out, err := d.ListBuckets(context.Background(), s3response.ListBucketsInput{Owner: "alice"})
+	if got := out.Buckets.Bucket; err != nil || len(got) != 1 || got[0].CreationDate.Unix() != 1000 {
+		t.Errorf("listed %+v, %v", got, err)
+	}
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	for owner, want := range map[string]int{"alice": 0, "bob": 1} {
+		out, err := d.ListBuckets(context.Background(), s3response.ListBucketsInput{Owner: owner})
+		if got := out.Buckets.Bucket; err != nil || len(got) != want {
+			t.Errorf("%s: listed %+v, %v", owner, got, err)
+		}
 	}
 }

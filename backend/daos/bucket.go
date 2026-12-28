@@ -287,28 +287,12 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 			token = buckets[len(buckets)-1].Name
 			break
 		}
-		if !input.IsAdmin {
-			raw, err := d.xattr(name, attrACL)
-			if errors.Is(err, errNotExist) || err == nil && len(raw) == 0 {
-				continue
-			}
-			if err != nil {
-				return s3response.ListAllMyBucketsResult{}, mapFS(err)
-			}
-			acl, err := auth.ParseACL(raw)
-			if err != nil {
-				return s3response.ListAllMyBucketsResult{}, err
-			}
-			if acl.Owner != input.Owner {
-				continue
-			}
-		}
-		info, err := d.fs.Stat(name)
+		info, err := d.listedBucket(name, input)
 		if errors.Is(err, errNotExist) {
 			continue
 		}
 		if err != nil {
-			return s3response.ListAllMyBucketsResult{}, mapFS(err)
+			return s3response.ListAllMyBucketsResult{}, err
 		}
 		buckets = append(buckets, s3response.ListAllMyBucketsEntry{
 			Name:         name,
@@ -321,6 +305,34 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 		Prefix:            input.Prefix,
 		ContinuationToken: token,
 	}, nil
+}
+
+// listedBucket looks up a bucket for ListBuckets. It returns errNotExist if the
+// bucket is not to be listed: an admin sees all, and others their own.
+// DeleteBucket waits meanwhile. Otherwise the owner and the date could be those
+// of two buckets that had the name one after the other.
+func (d *Daos) listedBucket(name string, input s3response.ListBucketsInput) (Info, error) {
+	gate := d.coord.bucketLock(name)
+	gate.RLock()
+	defer gate.RUnlock()
+	if !input.IsAdmin {
+		raw, err := d.xattr(name, attrACL)
+		if err != nil {
+			return Info{}, mapFS(err)
+		}
+		if len(raw) == 0 {
+			return Info{}, errNotExist
+		}
+		acl, err := auth.ParseACL(raw)
+		if err != nil {
+			return Info{}, err
+		}
+		if acl.Owner != input.Owner {
+			return Info{}, errNotExist
+		}
+	}
+	info, err := d.fs.Stat(name)
+	return info, mapFS(err)
 }
 
 func (d *Daos) ListBucketsAndOwners(context.Context) ([]s3response.Bucket, error) {
