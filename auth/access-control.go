@@ -238,7 +238,7 @@ func VerifyObjectsAccess(ctx fiber.Ctx, be backend.Backend, opts AccessOptions, 
 				// from GetObjectRetention before DeleteObjects runs. Match
 				// DeleteObjects' S3 error code while leaving single-object
 				// APIs returning InvalidArgument.
-				if isInvalidVersionIdErr(err) {
+				if errors.Is(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, backend.GetStringFromPtr(obj.VersionId))) {
 					err = s3err.GetAPIError(s3err.ErrNoSuchVersion)
 				}
 				errs[i] = err
@@ -247,15 +247,6 @@ func VerifyObjectsAccess(ctx fiber.Ctx, be backend.Backend, opts AccessOptions, 
 	}
 
 	return errs, nil
-}
-
-func isInvalidVersionIdErr(err error) bool {
-	var invErr s3err.InvalidArgumentError
-	if !errors.As(err, &invErr) {
-		return false
-	}
-	want := s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, "")
-	return invErr.ArgumentName == want.ArgumentName && invErr.Description == want.Description
 }
 
 // authorizeObjectSubset runs objectsAccessErrors for the objects at idx (a
