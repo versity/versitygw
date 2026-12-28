@@ -72,6 +72,11 @@ func (d *Daos) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, ac
 	if err != nil {
 		return err
 	}
+	// DeleteBucket and ListBuckets wait until this is done. So the cleanup
+	// below does not remove the next bucket of the same name.
+	gate := d.coord.bucketLock(bucket)
+	gate.Lock()
+	defer gate.Unlock()
 	if err := d.fs.Mkdir(bucket); err != nil {
 		if errors.Is(err, errExist) {
 			return d.bucketAlreadyExists(ctx, bucket)
@@ -79,7 +84,11 @@ func (d *Daos) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, ac
 		return mapFS(err)
 	}
 	if err := d.finishCreate(bucket, acl, input.ObjectOwnership, parsed); err != nil {
-		_ = d.fs.Remove(bucket, true)
+		// The bucket stays if somebody has put an object there already. As
+		// in DeleteBucket, one that came through a link from another bucket
+		// can have moved the object aside.
+		defer d.coord.ns.shareAll()()
+		_ = d.fs.Remove(bucket, false)
 		return err
 	}
 	return nil

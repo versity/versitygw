@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -360,6 +361,83 @@ func TestListBucketsWhileABucketIsReplaced(t *testing.T) {
 		out, err := d.ListBuckets(context.Background(), s3response.ListBucketsInput{Owner: owner})
 		if got := out.Buckets.Bucket; err != nil || len(got) != want {
 			t.Errorf("%s: listed %+v, %v", owner, got, err)
+		}
+	}
+}
+
+// failOwnershipFS calls hook when the ownership of a bucket is stored, and then
+// fails, once.
+type failOwnershipFS struct {
+	FS
+	hook func()
+}
+
+func (f *failOwnershipFS) SetXattr(obj Object, name string, value []byte) error {
+	if hook := f.hook; hook != nil && name == attrOwnership {
+		f.hook = nil
+		hook()
+		return errInvalid
+	}
+	return f.FS.SetXattr(obj, name, value)
+}
+
+// The cleanup after a failed CreateBucket leaves alone what others put into the
+// bucket, or into the next one of the same name. A listing does not show the
+// bucket before the cleanup.
+func TestFailedCreateBucket(t *testing.T) {
+	ctx, name := context.Background(), "photos"
+	create := func(d *Daos) error {
+		return d.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &name}, []byte("acl"))
+	}
+	for _, tt := range []struct {
+		title, want string
+		others      func(d *Daos, fs *Fake) error
+	}{
+		{"an object", "bytes", func(d *Daos, _ *Fake) error { return tryPut(d, name, "obj", "bytes") }},
+		{"the next bucket", "bytes", func(d *Daos, _ *Fake) error {
+			_ = d.DeleteBucket(ctx, name) // it can be gone by then
+			return errors.Join(create(d), tryPut(d, name, "obj", "bytes"))
+		}},
+		{"an overwrite through a link", "new", func(d *Daos, fs *Fake) error {
+			fs.mu.Lock()
+			fs.root.kids["other"].kids["link"] = fs.root.kids[name]
+			fs.mu.Unlock()
+			return errors.Join(tryPut(d, "other", "link/obj", "old"), tryPut(d, "other", "link/obj", "new"))
+		}},
+		{"a listing", "", func(d *Daos, _ *Fake) error {
+			out, err := d.ListBuckets(ctx, s3response.ListBucketsInput{IsAdmin: true})
+			if got := out.Buckets.Bucket; err == nil && (len(got) != 1 || got[0].Name != "other") {
+				err = fmt.Errorf("listed %+v", got)
+			}
+			return err
+		}},
+	} {
+		fs := NewFake()
+		if err := fs.Mkdir("other"); err != nil {
+			t.Fatal(err)
+		}
+		d, done := NewWithFS(fs), make(chan error, 1)
+		// The old object is still aside when CreateBucket goes on.
+		slow := &retireHookFS{FS: fs, hook: func() { time.Sleep(400 * time.Millisecond) }}
+		d.fs = &failOwnershipFS{FS: slow, hook: func() {
+			go func() { done <- tt.others(d, fs) }()
+			select {
+			case err := <-done:
+				done <- err
+			case <-time.After(200 * time.Millisecond):
+			}
+		}}
+		if err := create(d); !errors.Is(err, errInvalid) {
+			t.Errorf("%s: CreateBucket returned %v", tt.title, err)
+		}
+		if err := <-done; err != nil {
+			t.Errorf("%s: %v", tt.title, err)
+		}
+		if tt.want == "" {
+			continue
+		}
+		if body, err := tryRead(d, name, "obj"); err != nil || body != tt.want {
+			t.Errorf("%s: read %q, %v", tt.title, body, err)
 		}
 	}
 }
