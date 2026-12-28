@@ -199,3 +199,52 @@ func TestListLegacyEntryProbesOnlyETag(t *testing.T) {
 		}
 	}
 }
+
+// goneDirFS lists a directory that is removed before anybody looks at it.
+type goneDirFS struct {
+	FS
+	path string
+}
+
+func (g goneDirFS) Stat(p string) (Info, error) {
+	if p == g.path {
+		return Info{}, errNotExist
+	}
+	return g.FS.Stat(p)
+}
+
+// A directory is read without times. The listings that show one look it up, and
+// leave out what is gone by then.
+func TestListingsReportTimes(t *testing.T) {
+	bucket, key := "bucket", "parts"
+	d, fs := newTest(t)
+	upload := startUpload(t, d, key).UploadId
+	dir, err := d.uploadDir(bucket, key, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := fs.walk(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.root.kids[bucket].mtime, node.mtime = 1000, 2000
+	buckets, err := d.ListBuckets(context.Background(), s3response.ListBucketsInput{IsAdmin: true})
+	if got := buckets.Buckets.Bucket; err != nil || len(got) != 1 || got[0].CreationDate.Unix() != 1000 {
+		t.Errorf("buckets %+v, %v", got, err)
+	}
+	uploads, err := d.ListMultipartUploads(context.Background(), &s3.ListMultipartUploadsInput{Bucket: &bucket})
+	if got := uploads.Uploads; err != nil || len(got) != 1 || got[0].Initiated.Unix() != 2000 {
+		t.Errorf("uploads %+v, %v", got, err)
+	}
+
+	d.fs = goneDirFS{fs, bucket}
+	buckets, err = d.ListBuckets(context.Background(), s3response.ListBucketsInput{IsAdmin: true})
+	if got := buckets.Buckets.Bucket; err != nil || len(got) != 0 {
+		t.Errorf("buckets after the deletion %+v, %v", got, err)
+	}
+	d.fs = goneDirFS{fs, dir}
+	uploads, err = d.ListMultipartUploads(context.Background(), &s3.ListMultipartUploadsInput{Bucket: &bucket})
+	if got := uploads.Uploads; err != nil || len(got) != 0 {
+		t.Errorf("uploads after the abort %+v, %v", got, err)
+	}
+}

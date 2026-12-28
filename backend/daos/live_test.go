@@ -843,3 +843,33 @@ func TestLiveListingDuringOverwrites(t *testing.T) {
 		t.Errorf("of %d listings %d miss an object, and %d objects have the ETag of another version", all, short, torn)
 	}
 }
+
+// The size of a file takes much longer to get than its kind. Reading a
+// directory must not ask for it.
+func TestLiveReadDirReturnsKinds(t *testing.T) {
+	bucket, be := openLive(t)
+	dir := bucket + "/dir"
+	if err := tryPut(be, bucket, "dir/file", "bytes"); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.fs.Mkdir(dir + "/sub"); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]Info{"file": {Name: "file"}, "sub": {Name: "sub", IsDir: true}}
+	if mount := os.Getenv("DAOS_DFUSE"); mount != "" {
+		if err := os.Symlink("nowhere", filepath.Join(mount, dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		want["link"] = Info{Name: "link", IsLink: true}
+	}
+	ents, err := be.fs.ReadDir(dir)
+	if err != nil || len(ents) != len(want) {
+		t.Fatalf("read %+v, %v", ents, err)
+	}
+	for _, ent := range ents {
+		ent.ID = nil
+		if ent != want[ent.Name] {
+			t.Errorf("read %+v, want %+v", ent, want[ent.Name])
+		}
+	}
+}

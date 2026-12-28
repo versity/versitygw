@@ -506,20 +506,28 @@ func (f *dfsFS) Kind(p string) (Info, error) {
 	defer release()
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
+	info, err := f.relKind(parent, cname)
+	return info, pathErr(p, err)
+}
+
+// relKind returns the type and the identity of an entry of an open directory,
+// also if it is a link. dfs_stat would also ask for the size of a file, which
+// takes much longer than the rest.
+func (f *dfsFS) relKind(parent *C.dfs_obj_t, name *C.char) (Info, error) {
 	var obj *C.dfs_obj_t
 	var mode C.mode_t
-	rc := C.dfs_lookup_rel(f.dfs, parent, cname, C.O_RDONLY|C.O_NOFOLLOW, &obj, &mode, nil)
+	rc := C.dfs_lookup_rel(f.dfs, parent, name, C.O_RDONLY|C.O_NOFOLLOW, &obj, &mode, nil)
 	if rc == C.EIO || rc == C.E2BIG {
 		// libdfs reads the length of a link, and then the target. They do
 		// not fit if somebody replaces the link in between.
-		rc = C.dfs_lookup_rel(f.dfs, parent, cname, C.O_RDONLY|C.O_NOFOLLOW, &obj, &mode, nil)
+		rc = C.dfs_lookup_rel(f.dfs, parent, name, C.O_RDONLY|C.O_NOFOLLOW, &obj, &mode, nil)
 	}
-	if err := pathErr(p, dfsErrno(rc)); err != nil {
+	if err := dfsErrno(rc); err != nil {
 		return Info{}, err
 	}
 	defer C.dfs_release(obj)
 	return Info{
-		Name:   name,
+		Name:   C.GoString(name),
 		IsDir:  mode&C.S_IFMT == C.S_IFDIR,
 		IsLink: mode&C.S_IFMT == C.S_IFLNK,
 		ID:     handleID(obj),
@@ -617,7 +625,6 @@ func (f *dfsFS) readDirObj(obj Object) ([]Info, error) {
 	var anchor C.daos_anchor_t
 	var out []Info
 	var dirs [64]C.struct_dirent
-	var st C.struct_stat
 	for {
 		nr := C.uint32_t(len(dirs))
 		rc := C.dfs_readdir(f.dfs, o.obj, &anchor, &nr, &dirs[0])
@@ -629,25 +636,17 @@ func (f *dfsFS) readDirObj(obj Object) ([]Info, error) {
 			if name == "" || name == "." || name == ".." {
 				continue
 			}
-			// dfs_readdirplus does the same calls, but fails with ENOENT
-			// if one entry was removed since. That looks as if the
-			// directory did not exist.
-			err := dfsErrno(C.dfs_stat(f.dfs, o.obj, &dirs[i].d_name[0], &st))
+			// dfs_readdirplus is no help. It asks for the sizes, too, and
+			// fails with ENOENT if one entry was removed since. That
+			// looks as if the directory did not exist.
+			info, err := f.relKind(o.obj, &dirs[i].d_name[0])
 			if errors.Is(err, errNotExist) {
 				continue
 			}
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, Info{
-				Name:   name,
-				IsDir:  st.st_mode&C.S_IFMT == C.S_IFDIR,
-				IsLink: st.st_mode&C.S_IFMT == C.S_IFLNK,
-				Size:   int64(st.st_size),
-				// glibc exposes st_mtime only as a macro; read the
-				// underlying timespec directly.
-				Mtime: int64(st.st_mtim.tv_sec),
-			})
+			out = append(out, info)
 		}
 		if C.versitygw_anchor_eof(&anchor) != 0 || nr == 0 {
 			break

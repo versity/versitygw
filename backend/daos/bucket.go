@@ -270,13 +270,11 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 		return s3response.ListAllMyBucketsResult{}, mapFS(err)
 	}
 	names := make([]string, 0, len(ents))
-	mtime := map[string]int64{}
 	for _, ent := range ents {
 		if !ent.IsDir || ent.Name == lockDirName || ent.Name == versDirName || !utils.IsValidBucketName(ent.Name) {
 			continue
 		}
 		names = append(names, ent.Name)
-		mtime[ent.Name] = ent.Mtime
 	}
 	sort.Strings(names)
 	var buckets []s3response.ListAllMyBucketsEntry
@@ -305,9 +303,16 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 				continue
 			}
 		}
+		info, err := d.fs.Stat(name)
+		if errors.Is(err, errNotExist) {
+			continue
+		}
+		if err != nil {
+			return s3response.ListAllMyBucketsResult{}, mapFS(err)
+		}
 		buckets = append(buckets, s3response.ListAllMyBucketsEntry{
 			Name:         name,
-			CreationDate: time.Unix(mtime[name], 0).UTC(),
+			CreationDate: time.Unix(info.Mtime, 0).UTC(),
 		})
 	}
 	return s3response.ListAllMyBucketsResult{

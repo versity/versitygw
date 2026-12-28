@@ -565,11 +565,18 @@ func (d *Daos) ListMultipartUploads(_ context.Context, input *s3.ListMultipartUp
 			if !kid.IsDir || strings.HasSuffix(kid.Name, inProgressSuffix) {
 				continue
 			}
+			info, err := d.fs.Stat(path.Join(hashDir, kid.Name))
+			if errors.Is(err, errNotExist) {
+				continue
+			}
+			if err != nil {
+				return out, mapFS(err)
+			}
 			uploads = append(uploads, s3response.Upload{
 				Key:          objectName,
 				UploadID:     kid.Name,
 				StorageClass: types.StorageClassStandard,
-				Initiated:    time.Unix(kid.Mtime, 0).UTC(),
+				Initiated:    time.Unix(info.Mtime, 0).UTC(),
 			})
 		}
 	}

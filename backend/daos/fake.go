@@ -517,9 +517,7 @@ func (f *Fake) ReadDirObj(obj Object) ([]Info, error) {
 func (f *Fake) kidsOf(n *node) []Info {
 	out := make([]Info, 0, len(n.kids))
 	for name, kid := range n.kids {
-		info := infoOf(kid)
-		info.Name = name // a linked node has several
-		out = append(out, info)
+		out = append(out, Info{Name: name, IsDir: kid.dir})
 	}
 	return out
 }

@@ -138,6 +138,7 @@ type FS interface {
 	SetXattr(obj Object, name string, value []byte) error
 	GetXattr(obj Object, name string) ([]byte, error)
 	RemoveXattr(obj Object, name string) error
+	// ReadDir and ReadDirObj return names and kinds, without sizes and times.
 	ReadDir(path string) ([]Info, error)
 	ReadDirObj(obj Object) ([]Info, error)
 	Release(obj Object) error
