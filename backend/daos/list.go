@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3response"
+	"golang.org/x/sync/errgroup"
 )
 
 func (d *Daos) ListObjects(ctx context.Context, input *s3.ListObjectsInput) (s3response.ListObjectsResult, error) {
@@ -83,7 +84,7 @@ func (d *Daos) walk(ctx context.Context, bucket, prefix, delim, marker string, m
 	if err := d.bucketExists(bucket); err != nil {
 		return backend.WalkResults{}, err
 	}
-	getObj := d.fileToObj(bucket, fetchOwner)
+	getObj := d.fileToObj(bucket, prefix, delim, max, fetchOwner)
 	results, err := backend.Walk(ctx, bucketFS{dfs: d.fs, coord: d.coord, bucket: bucket}, prefix, delim, marker, max, getObj.get, backend.SkipDirs{Root: []string{tmpDirName}})
 	getObj.Release()
 	if err != nil {
@@ -92,10 +93,13 @@ func (d *Daos) walk(ctx context.Context, bucket, prefix, delim, marker string, m
 	return results, nil
 }
 
-func (d *Daos) fileToObj(bucket string, fetchOwner bool) *objResolver {
+func (d *Daos) fileToObj(bucket, prefix, delim string, max int32, fetchOwner bool) *objResolver {
 	return &objResolver{
 		d:      d,
 		bucket: bucket,
+		prefix: prefix,
+		delim:  delim,
+		left:   int(max),
 		owner:  fetchOwner,
 	}
 }
@@ -105,10 +109,62 @@ func (d *Daos) fileToObj(bucket string, fetchOwner bool) *objResolver {
 type objResolver struct {
 	d          *Daos
 	bucket     string
+	prefix     string
+	delim      string
+	left       int // how many objects the page can still take
 	owner      bool
 	cachedPath string
 	cachedOpen Object
-	watch      *watch // of the cached parent
+	watch      *watch             // of the cached parent
+	read       map[string]summary // of the cached parent, by name
+}
+
+type summary struct {
+	etag string
+	info Info
+	err  error
+}
+
+// listAhead is how many objects a listing reads before the walk asks for them,
+// listWorkers how many of them at the same time.
+const (
+	listAhead   = 64
+	listWorkers = 16
+)
+
+// summary returns what a listing shows of an entry. If it was not read yet, the
+// files after it are read with it, as far as they are objects of this page. The
+// walk can still turn to a directory first, or end the page sooner because of
+// common prefixes. Then some of them were read for nothing.
+func (r *objResolver) summary(parent Object, dir, name string, entry fs.DirEntry) summary {
+	if sum, ok := r.read[name]; ok {
+		return sum
+	}
+	names := []string{name}
+	if e, ok := entry.(listEntry); ok && !e.IsDir() {
+		for _, next := range e.next {
+			rest, match := strings.CutPrefix(dir+next.Name(), r.prefix)
+			if len(names) >= min(listAhead, r.left) || !next.Type().IsRegular() || !match || r.delim != "" && strings.Contains(rest, r.delim) {
+				break
+			}
+			names = append(names, next.Name())
+		}
+	}
+	sums := make([]summary, len(names))
+	var workers errgroup.Group
+	workers.SetLimit(listWorkers)
+	for i, name := range names {
+		workers.Go(func() error {
+			sums[i].etag, sums[i].info, sums[i].err = r.d.relSummary(parent, name)
+			return nil
+		})
+	}
+	workers.Wait()
+	r.read = make(map[string]summary, len(names))
+	for i, name := range names {
+		r.read[name] = sums[i]
+	}
+	return sums[0]
 }
 
 func (r *objResolver) parent(objDir string) (Object, error) {
@@ -133,6 +189,7 @@ func (r *objResolver) Release() {
 		r.d.fs.Release(r.cachedOpen)
 		r.cachedOpen = nil
 		r.cachedPath = ""
+		r.read = nil
 		r.watch.stop()
 	}
 }
@@ -148,7 +205,8 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 		}
 		return s3response.Object{}, mapFS(err)
 	}
-	etag, info, rerr := d.relSummary(parent, base)
+	sum := r.summary(parent, dir, base, entry)
+	etag, info, rerr := sum.etag, sum.info, sum.err
 	if entry.Type()&fs.ModeSymlink != 0 {
 		// The object has a name of its own, and an overwrite may have
 		// announced that one. See if the link still leads to it. For a
@@ -202,6 +260,7 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 		id := ""
 		out.Owner = &types.Owner{ID: &id}
 	}
+	r.left--
 	return out, nil
 }
 

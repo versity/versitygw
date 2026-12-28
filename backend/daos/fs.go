@@ -143,6 +143,9 @@ func (f *bucketFile) ReadDir(n int) ([]fs.DirEntry, error) {
 		slices.SortFunc(f.kids, func(a, b fs.DirEntry) int {
 			return strings.Compare(a.Name(), b.Name())
 		})
+		for i, kid := range f.kids {
+			f.kids[i] = listEntry{kid, f.kids[i+1:]}
+		}
 	}
 	if f.kidOff >= len(f.kids) {
 		if n <= 0 {
@@ -160,6 +163,12 @@ func (f *bucketFile) ReadDir(n int) ([]fs.DirEntry, error) {
 		return out, io.EOF
 	}
 	return out, nil
+}
+
+// listEntry is an entry of a directory with those that sort after it.
+type listEntry struct {
+	fs.DirEntry
+	next []fs.DirEntry
 }
 
 type dfsInfo struct {

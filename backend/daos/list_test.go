@@ -19,8 +19,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -246,5 +250,99 @@ func TestListingsReportTimes(t *testing.T) {
 	uploads, err = d.ListMultipartUploads(context.Background(), &s3.ListMultipartUploadsInput{Bucket: &bucket})
 	if got := uploads.Uploads; err != nil || len(got) != 0 {
 		t.Errorf("uploads after the abort %+v, %v", got, err)
+	}
+}
+
+// openCountFS counts how often each entry of a directory is opened, and how many
+// at the same time.
+type openCountFS struct {
+	FS
+	mu        sync.Mutex
+	opens     map[string]int
+	now, most int
+}
+
+func (c *openCountFS) OpenRel(parent Object, name string, flags int) (Object, error) {
+	c.mu.Lock()
+	c.opens[name]++
+	c.now++
+	c.most = max(c.most, c.now)
+	c.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	c.mu.Lock()
+	c.now--
+	c.mu.Unlock()
+	return c.FS.OpenRel(parent, name, flags)
+}
+
+// A listing reads objects at the same time. Unless common prefixes or a
+// directory come first, it reads each one once, and none that it does not show.
+func TestListingReadsAhead(t *testing.T) {
+	d, fs := newTest(t)
+	var all []string
+	for i := range 100 {
+		all = append(all, fmt.Sprintf("many/%02d", i))
+	}
+	mixed := []string{"mixed/a", "mixed/b", "mixed/c/c", "mixed/c/y", "mixed/d", "mixed/e"}
+	cut := []string{"cut/a", "cut/b", "cut/c-1", "cut/c-2", "cut/e"}
+	for i, key := range slices.Concat(all, mixed, cut) {
+		put(t, d, key, strings.Repeat("x", i), "", nil)
+	}
+	for _, tt := range []struct {
+		prefix, after string
+		max           int32
+		want          []string
+	}{
+		{"many/", "", 1000, all},
+		{"many/", "many/49", 1000, all[50:]},
+		{"many/", "", 70, all[:70]},
+		{"many/", "", 5, all[:5]},
+		{"many/", "", 1, all[:1]},
+		{"many/3", "", 1000, all[30:40]},
+		{"many/33", "", 1000, all[33:34]},
+		{"mixed/", "", 1000, mixed},
+		{"cut/", "", 1000, []string{"cut/a", "cut/b", "cut/e"}},
+	} {
+		count := &openCountFS{FS: fs, opens: map[string]int{}}
+		d.fs = count
+		out, err := d.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+			Bucket: backend.GetPtrFromString("bucket"), Prefix: &tt.prefix, StartAfter: &tt.after, MaxKeys: &tt.max,
+			Delimiter: backend.GetPtrFromString("-"),
+		})
+		d.fs = fs
+		if err != nil || !slices.Equal(objectKeys(out.Contents), tt.want) {
+			t.Fatalf("%+v: listed %v, %v", tt, objectKeys(out.Contents), err)
+		}
+		if count.most > 16 || (count.most > 1) != (len(tt.want) > 1) {
+			t.Errorf("prefix %s, max %d: read %d at the same time", tt.prefix, tt.max, count.most)
+		}
+		for _, obj := range out.Contents {
+			head, err := d.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: obj.Key})
+			if err != nil || *head.ContentLength != *obj.Size || *head.ETag != *obj.ETag {
+				t.Errorf("%s is listed with size %d and ETag %s, %v", *obj.Key, *obj.Size, *obj.ETag, err)
+			}
+			count.opens[path.Base(*obj.Key)]--
+		}
+		// The directories are looked at, but are no objects.
+		for _, dir := range []string{"many", "mixed", "c", "cut"} {
+			if count.opens[dir] > 0 {
+				count.opens[dir]--
+			}
+		}
+		for name, n := range count.opens {
+			if n != 0 {
+				t.Errorf("prefix %s, max %d: read %s %d times more than it is listed", tt.prefix, tt.max, name, n)
+			}
+		}
+	}
+
+	// It can lead anywhere, so a link is only followed when it is its turn.
+	count := &openCountFS{FS: listedLinkFS{fs, "02", "bucket/many/01"}, opens: map[string]int{}}
+	d.fs = count
+	out, err := d.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+		Bucket: backend.GetPtrFromString("bucket"), Prefix: backend.GetPtrFromString("many/0"), MaxKeys: int32ptr(3),
+	})
+	if err != nil || !slices.Equal(objectKeys(out.Contents), all[:3]) || count.most != 2 {
+		t.Errorf("listed %v, %d at the same time, want two and then the link, %v", objectKeys(out.Contents), count.most, err)
 	}
 }
