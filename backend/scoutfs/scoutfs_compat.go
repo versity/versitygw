@@ -74,21 +74,29 @@ func New(rootdir string, opts ScoutfsOpts) (*ScoutFS, error) {
 		objectLockMode = posix.ObjectLockModeNone
 	}
 
+	symlinks := opts.Symlinks
+	if opts.AllowOutsideSymlinks {
+		if symlinks != "" && symlinks != posix.SymlinkModeAll {
+			return nil, fmt.Errorf("allow outside symlinks conflicts with symlink mode %q", symlinks)
+		}
+		symlinks = posix.SymlinkModeAll
+	}
+
 	posixOpts := posix.PosixOpts{
-		ChownUID:             opts.ChownUID,
-		ChownGID:             opts.ChownGID,
-		BucketLinks:          opts.BucketLinks,
-		AllowOutsideSymlinks: opts.AllowOutsideSymlinks,
-		VersioningDir:        opts.VersioningDir,
-		ValidateBucketNames:  opts.ValidateBucketNames,
-		Concurrency:          opts.Concurrency,
-		IOBufferSize:         opts.IOBufferSize,
-		CopyObjectThreshold:  opts.CopyObjectThreshold,
-		DefaultEtag:          opts.DefaultEtag,
-		DetectStaleEtag:      opts.DetectStaleEtag,
-		DataIntegrityEtag:    opts.DataIntegrityEtag,
-		EnableODirect:        opts.EnableODirect,
-		ObjectLockMode:       objectLockMode,
+		ChownUID:            opts.ChownUID,
+		ChownGID:            opts.ChownGID,
+		BucketLinks:         opts.BucketLinks,
+		Symlinks:            symlinks,
+		VersioningDir:       opts.VersioningDir,
+		ValidateBucketNames: opts.ValidateBucketNames,
+		Concurrency:         opts.Concurrency,
+		IOBufferSize:        opts.IOBufferSize,
+		CopyObjectThreshold: opts.CopyObjectThreshold,
+		DefaultEtag:         opts.DefaultEtag,
+		DetectStaleEtag:     opts.DetectStaleEtag,
+		DataIntegrityEtag:   opts.DataIntegrityEtag,
+		EnableODirect:       opts.EnableODirect,
+		ObjectLockMode:      objectLockMode,
 	}
 	if opts.newDirPermSet {
 		posixOpts.SetNewDirPerm(opts.NewDirPerm)

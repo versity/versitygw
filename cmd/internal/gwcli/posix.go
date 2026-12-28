@@ -33,6 +33,7 @@ var (
 	chownuid, chowngid   bool
 	bucketlinks          bool
 	allowOutsideSymlinks bool
+	symlinkMode          string
 	versioningDir        string
 	dirPerms             uint
 	filePerms            uint
@@ -90,9 +91,16 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 			},
 			&cli.BoolFlag{
 				Name:        "allow-outside-symlinks",
-				Usage:       "follow symlinks in a bucket that lead outside of the bucket directory, instead of rejecting the object keys through them (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
+				Usage:       "deprecated: use --symlinks all; follow symlinks in a bucket that lead outside of the bucket directory (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
 				EnvVars:     []string{"VGW_ALLOW_OUTSIDE_SYMLINKS"},
 				Destination: &allowOutsideSymlinks,
+			},
+			&cli.StringFlag{
+				Name:        "symlinks",
+				Usage:       "how to handle symlinks inside a bucket: inside (follow links within the bucket, default), none (reject all symlinks, omit from listings, and enforce no-symlink opens in the kernel on Unix for object data, file HeadObject, and staged parts; directory objects, GetObjectTagging/LegalHold/Retention, writes, and Windows remain pre-checked only), or all (follow all links)",
+				EnvVars:     []string{"VGW_SYMLINKS"},
+				DefaultText: "inside",
+				Destination: &symlinkMode,
 			},
 			&cli.StringFlag{
 				Name:        "versioning-dir",
@@ -235,11 +243,16 @@ func runPosix(ctx *cli.Context) error {
 		return fmt.Errorf("concurrency must be positive, got %d", actionsConcurrency)
 	}
 
+	resolvedSymlinks, err := resolveCLISymlinkMode(symlinkMode, allowOutsideSymlinks)
+	if err != nil {
+		return err
+	}
+
 	opts := posix.PosixOpts{
 		ChownUID:             chownuid,
 		ChownGID:             chowngid,
 		BucketLinks:          bucketlinks,
-		AllowOutsideSymlinks: allowOutsideSymlinks,
+		Symlinks:             resolvedSymlinks,
 		VersioningDir:        versioningDir,
 		ForceNoTmpFile:       forceNoTmpFile,
 		InheritDefaultACL:    inheritDefaultACL,
@@ -285,4 +298,14 @@ func runPosix(ctx *cli.Context) error {
 	}
 
 	return RunGateway(ctx.Context, be)
+}
+
+func resolveCLISymlinkMode(mode string, allowOutside bool) (posix.SymlinkMode, error) {
+	if allowOutside {
+		if mode != "" && mode != string(posix.SymlinkModeAll) {
+			return "", fmt.Errorf("--allow-outside-symlinks conflicts with --symlinks %q", mode)
+		}
+		return posix.SymlinkModeAll, nil
+	}
+	return posix.SymlinkMode(mode), nil
 }

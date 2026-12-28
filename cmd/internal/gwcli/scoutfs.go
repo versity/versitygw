@@ -85,9 +85,16 @@ move interfaces as well as support for tiered filesystems.`,
 			},
 			&cli.BoolFlag{
 				Name:        "allow-outside-symlinks",
-				Usage:       "follow symlinks in a bucket that lead outside of the bucket directory, instead of rejecting the object keys through them (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
+				Usage:       "deprecated: use --symlinks all; follow symlinks in a bucket that lead outside of the bucket directory (anyone who can create a symlink in a bucket can then reach any file the gateway can)",
 				EnvVars:     []string{"VGW_ALLOW_OUTSIDE_SYMLINKS"},
 				Destination: &allowOutsideSymlinks,
+			},
+			&cli.StringFlag{
+				Name:        "symlinks",
+				Usage:       "how to handle symlinks inside a bucket: inside (follow links within the bucket, default), none (reject all symlinks, omit from listings, and enforce no-symlink opens in the kernel on Unix for object data, file HeadObject, and staged parts; directory objects, GetObjectTagging/LegalHold/Retention, writes, and Windows remain pre-checked only), or all (follow all links)",
+				EnvVars:     []string{"VGW_SYMLINKS"},
+				DefaultText: "inside",
+				Destination: &symlinkMode,
 			},
 			&cli.StringFlag{
 				Name:        "versioning-dir",
@@ -188,12 +195,17 @@ func runScoutfs(ctx *cli.Context) error {
 		return fmt.Errorf("invalid scoutfs object lock mode %q (want local or none)", scoutfsLockMode)
 	}
 
+	resolvedSymlinks, err := resolveCLISymlinkMode(symlinkMode, allowOutsideSymlinks)
+	if err != nil {
+		return err
+	}
+
 	var opts scoutfs.ScoutfsOpts
 	opts.GlacierMode = glacier
 	opts.ChownUID = chownuid
 	opts.ChownGID = chowngid
 	opts.BucketLinks = bucketlinks
-	opts.AllowOutsideSymlinks = allowOutsideSymlinks
+	opts.Symlinks = resolvedSymlinks
 	opts.DisableNoArchive = disableNoArchive
 	opts.VersioningDir = versioningDir
 	opts.ValidateBucketNames = DisableStrictBucketNames

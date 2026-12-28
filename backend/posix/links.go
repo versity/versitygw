@@ -15,6 +15,7 @@
 package posix
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -28,14 +29,63 @@ import (
 // also written to outside of the gateway can hold them. The kernel follows a
 // link wherever it points, so an object key through one names a file that
 // can be anywhere on the host, or in another bucket, and the gateway would
-// read, replace and remove it with its own permissions. A link is therefore
-// only followed while it stays in its bucket: an object key that resolves
-// through a link leading outside of the bucket directory is rejected, and
-// the listings leave such links out. PosixOpts.AllowOutsideSymlinks follows
-// the links wherever they lead instead.
+// read, replace and remove it with its own permissions.
 //
-// The path is checked before it is used, not while the kernel resolves it:
-// an entry replaced with a link between the check and the use is followed.
+// PosixOpts.Symlinks selects how links inside a bucket are handled:
+//   - SymlinkModeInside (default): follow links only while they stay in the
+//     bucket directory; reject object keys through links leading outside and
+//     leave those links out of listings.
+//   - SymlinkModeNone: reject every symlink inside a bucket (including links
+//     whose target stays within the same bucket), leave all symlinks out of
+//     listings, and on Unix enforce no-symlink resolution in the kernel for
+//     object data opens, file HeadObject, and staged multipart part reads
+//     (openat2 with RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH on Linux 5.6+,
+//     O_NOFOLLOW directory walk on other Unix systems).
+//   - SymlinkModeAll (or deprecated PosixOpts.AllowOutsideSymlinks): follow
+//     links wherever they lead.
+//
+// In SymlinkModeInside the path is checked before it is used, not while the
+// kernel resolves it, so an entry replaced with a link between the check and
+// the use is followed. In SymlinkModeNone, Unix object data opens, file
+// HeadObject, and staged part reads enforce no-symlink resolution in the
+// kernel, while directory objects, GetObjectTagging, GetObjectLegalHold,
+// GetObjectRetention, writes (PUT, DELETE, tagging, ACL, retention, legal
+// hold, and other metadata updates), and all operations on Windows still rely
+// on the pre-use check. To block symlink traversal across every filesystem
+// operation, mount the underlying filesystem with nosymfollow.
+
+// SymlinkMode selects which symbolic links inside a bucket are followed.
+type SymlinkMode string
+
+const (
+	// SymlinkModeInside follows symlinks whose target stays within the bucket
+	// directory and rejects links leading outside of it (default).
+	SymlinkModeInside SymlinkMode = "inside"
+	// SymlinkModeNone rejects every symlink inside a bucket, omits them from
+	// listings, and opens object data, HeadObject targets, and staged part
+	// files without following symlinks on Unix.
+	SymlinkModeNone SymlinkMode = "none"
+	// SymlinkModeAll follows symlinks inside a bucket wherever they lead.
+	SymlinkModeAll SymlinkMode = "all"
+)
+
+func resolveSymlinkMode(mode SymlinkMode, allowOutside bool) (SymlinkMode, error) {
+	if mode == "" {
+		if allowOutside {
+			return SymlinkModeAll, nil
+		}
+		return SymlinkModeInside, nil
+	}
+	if allowOutside && mode != SymlinkModeAll {
+		return "", fmt.Errorf("allow outside symlinks conflicts with symlink mode %q", mode)
+	}
+	switch mode {
+	case SymlinkModeInside, SymlinkModeNone, SymlinkModeAll:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid symlink mode %q (want inside, none, or all)", mode)
+	}
+}
 
 // maxLinks is the number of symbolic links followed in one path. No supported
 // kernel follows fewer (Linux 40, macOS and FreeBSD 32), so a path that
@@ -52,6 +102,19 @@ const maxLinks = 32
 // or outside: the operation the path is checked for fails on that entry the
 // same way, and reports it as it always did.
 func resolvesInside(root, rel string) bool {
+	return checkLinks(root, rel, false)
+}
+
+// hasNoSymlinks reports whether rel, a path relative to the directory root,
+// stays within root and does not pass through or name any symbolic link.
+func hasNoSymlinks(root, rel string) bool {
+	return checkLinks(root, rel, true)
+}
+
+// checkLinks walks rel relative to root. When noSymlinks is false it allows
+// symlinks whose targets stay within root; when noSymlinks is true any
+// symlink (or Windows junction) is rejected.
+func checkLinks(root, rel string, noSymlinks bool) bool {
 	todo := splitPath(rel)
 	// dir is the directory the elements resolved so far lead to, depth
 	// levels below root. No link is left in it.
@@ -81,11 +144,17 @@ func resolvesInside(root, rel string) bool {
 			dir, depth = entry, depth+1
 			continue
 		}
+		if noSymlinks && fi.Mode()&fs.ModeSymlink != 0 {
+			return false
+		}
 		target, err := os.Readlink(entry)
 		if err != nil && fi.Mode()&fs.ModeSymlink == 0 {
 			// an irregular file that is not a link
 			dir, depth = entry, depth+1
 			continue
+		}
+		if noSymlinks {
+			return false
 		}
 		links++
 		if links > maxLinks {
@@ -113,41 +182,59 @@ func splitPath(name string) []string {
 
 // resolvesInBucket reports whether object, a path relative to the bucket
 // directory, resolves without following a symbolic link out of the bucket.
-// With PosixOpts.AllowOutsideSymlinks every path does.
+// With SymlinkModeAll every path does.
 func (p *Posix) resolvesInBucket(bucket, object string) bool {
-	return p.outsideLinks || resolvesInside(p.BucketPath(bucket), object)
+	return p.symlinks == SymlinkModeAll || resolvesInside(p.BucketPath(bucket), object)
 }
 
-// insideLinksFS is the file system of the directory root without what the
-// symbolic links leading outside of root add to it: such a link is not a
+// insideLinksFS is the file system of the directory root without disallowed
+// symbolic links: by default, symlinks leading outside of root are hidden;
+// with noSymlinks, every symlink inside root is hidden. Such a link is not a
 // directory entry, and nothing is found at a path through one.
 type insideLinksFS struct {
-	fsys fs.FS
-	root string
+	fsys       fs.FS
+	root       string
+	noSymlinks bool
+}
+
+func (l insideLinksFS) allowed(name string) bool {
+	return checkLinks(l.root, name, l.noSymlinks)
 }
 
 func (l insideLinksFS) Open(name string) (fs.File, error) {
-	if !resolvesInside(l.root, name) {
+	if !l.allowed(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	return l.fsys.Open(name)
 }
 
 func (l insideLinksFS) Stat(name string) (fs.FileInfo, error) {
-	if !resolvesInside(l.root, name) {
+	if !l.allowed(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
 	}
 	return fs.Stat(l.fsys, name)
 }
 
 func (l insideLinksFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if !resolvesInside(l.root, name) {
+	if !l.allowed(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 	ents, err := fs.ReadDir(l.fsys, name)
 	ents = slices.DeleteFunc(ents, func(ent fs.DirEntry) bool {
-		return ent.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 &&
-			!resolvesInside(l.root, path.Join(name, ent.Name()))
+		typ := ent.Type()
+		if typ&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+			return false
+		}
+		if l.noSymlinks {
+			if typ&fs.ModeSymlink != 0 {
+				return true
+			}
+			// Windows reports a junction as an irregular file; drop it only
+			// when Readlink confirms it is a link.
+			_, err := os.Readlink(filepath.Join(l.root, filepath.FromSlash(path.Join(name, ent.Name()))))
+			return err == nil
+		}
+		return !l.allowed(path.Join(name, ent.Name()))
 	})
 	return ents, err
 }
