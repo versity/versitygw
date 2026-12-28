@@ -346,3 +346,49 @@ func TestListingReadsAhead(t *testing.T) {
 		t.Errorf("listed %v, %d at the same time, want two and then the link, %v", objectKeys(out.Contents), count.most, err)
 	}
 }
+
+// afterListFS calls hook once, after the directory with a name in it was read.
+type afterListFS struct {
+	FS
+	name string
+	hook func()
+}
+
+func (a *afterListFS) ReadDirObj(obj Object) ([]Info, error) {
+	ents, err := a.FS.ReadDirObj(obj)
+	if hook := a.hook; hook != nil && slices.ContainsFunc(ents, func(e Info) bool { return e.Name == a.name }) {
+		a.hook = nil
+		hook()
+	}
+	return ents, err
+}
+
+// A listing goes on if a directory is gone and a file has its name.
+func TestListingWhenAFileReplacesADirectory(t *testing.T) {
+	bucket := "bucket"
+	for _, tt := range []struct{ prefix, read string }{{"dir/sub/x", "x"}, {"dir/", "x"}, {"", "x"}, {"", "sub"}, {"", "dir"}} {
+		for _, file := range []string{"dir", "dir/sub"} {
+			d, fs := newTest(t)
+			putBody(t, d, "dir/sub/x", []byte("bytes"))
+			putBody(t, d, "other", []byte("bytes"))
+			list := &afterListFS{fs, tt.read, func() {
+				for _, key := range []string{"dir/sub/x", "dir/sub/", "dir/"} {
+					if strings.HasPrefix(key, file+"/") {
+						if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+				putBody(t, d, file, []byte("a file"))
+			}}
+			d.fs = list
+			objs, err := listed(d, tt.prefix)
+			has := func(key string) bool {
+				return slices.ContainsFunc(objs, func(obj string) bool { return strings.HasPrefix(obj, key+" ") })
+			}
+			if err != nil || list.hook != nil || has("dir/sub/x") || has("other") != (tt.prefix == "") {
+				t.Errorf("prefix %q, %s is a file once %s was read: listed %q, %v", tt.prefix, file, tt.read, objs, err)
+			}
+		}
+	}
+}

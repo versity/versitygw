@@ -140,6 +140,9 @@ func (f *Fake) OpenRel(parent Object, name string, flags int) (Object, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !p.n.dir {
+		return nil, errNotDir
+	}
 	return f.openNode(p.n, name, flags)
 }
 
@@ -440,6 +443,9 @@ func (f *Fake) StatRel(parent Object, name string) (Info, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !p.n.dir {
+		return Info{}, errNotDir
+	}
 	n, ok := p.n.kids[name]
 	if !ok {
 		return Info{}, errNotExist

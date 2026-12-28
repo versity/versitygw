@@ -200,7 +200,7 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 	dir, base := path.Split(lookup)
 	parent, err := r.parent(path.Clean(dir))
 	if err != nil {
-		if errors.Is(err, errNotExist) {
+		if errors.Is(err, errNotExist) || errors.Is(err, errNotDir) {
 			return s3response.Object{}, backend.ErrSkipObj
 		}
 		return s3response.Object{}, mapFS(err)
@@ -227,8 +227,9 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 		unlock()
 	}
 	if rerr != nil {
-		if errors.Is(rerr, errNotExist) {
-			// The entry vanished between enumeration and lookup.
+		if errors.Is(rerr, errNotExist) || errors.Is(rerr, errNotDir) {
+			// The entry vanished between enumeration and lookup, or
+			// its directory did, and a file has that name by now.
 			return s3response.Object{}, backend.ErrSkipObj
 		}
 		return s3response.Object{}, mapFS(rerr)
