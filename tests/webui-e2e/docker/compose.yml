@@ -13,7 +13,7 @@ name: vgw-webui-e2e
 
 services:
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
     # The fixed hostname makes the issuer the same for the browser and the
     # gateway, whichever address they reach Keycloak at.
     command: start-dev --import-realm --hostname http://127.0.0.1:26180
