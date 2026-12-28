@@ -15,9 +15,11 @@
 package integration
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -937,11 +939,12 @@ func WebsiteHosting_range_and_conditional_headers(s *S3Conf) error {
 		}
 
 		page, errorPage := "0123456789", "error page"
+		cacheControl := "public, max-age=60"
 		var etag string
-		for _, obj := range []struct{ key, body, redirect string }{
+		for _, obj := range []struct{ key, body, redirect, cacheControl string }{
 			{key: "error.html", body: errorPage},
 			{key: "moved.html", redirect: "/page.html"},
-			{key: "page.html", body: page},
+			{key: "page.html", body: page, cacheControl: cacheControl},
 		} {
 			input := &s3.PutObjectInput{
 				Bucket:      &bucket,
@@ -952,12 +955,26 @@ func WebsiteHosting_range_and_conditional_headers(s *S3Conf) error {
 			if obj.redirect != "" {
 				input.WebsiteRedirectLocation = &obj.redirect
 			}
+			if obj.cacheControl != "" {
+				input.CacheControl = &obj.cacheControl
+			}
 			out, err := putObjectWithData(int64(len(obj.body)), input, s3client)
 			if err != nil {
 				return err
 			}
 			etag = getString(out.res.ETag)
 		}
+
+		headOut, err := s3client.HeadObject(context.Background(), &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    getPtr("page.html"),
+		})
+		if err != nil {
+			return err
+		}
+		lastModified := headOut.LastModified.UTC().Format(http.TimeFormat)
+		older := headOut.LastModified.Add(-time.Hour).UTC().Format(http.TimeFormat)
+		future := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
 
 		for _, test := range []struct {
 			path         string
@@ -971,9 +988,16 @@ func WebsiteHosting_range_and_conditional_headers(s *S3Conf) error {
 			{"missing.html", map[string]string{"Range": "bytes=2-4"}, http.StatusNotFound, errorPage, ""},
 			{"page.html", map[string]string{"If-None-Match": etag}, http.StatusNotModified, "", ""},
 			{"page.html", map[string]string{"If-None-Match": `"other"`}, http.StatusOK, page, ""},
+			{"page.html", map[string]string{"If-Modified-Since": lastModified}, http.StatusNotModified, "", ""},
+			{"page.html", map[string]string{"If-Modified-Since": older}, http.StatusOK, page, ""},
 			{"page.html", map[string]string{"If-Match": `"other"`}, http.StatusPreconditionFailed, errorPage, ""},
+			{"page.html", map[string]string{"If-Unmodified-Since": lastModified}, http.StatusOK, page, ""},
+			{"page.html", map[string]string{"If-Unmodified-Since": older}, http.StatusPreconditionFailed, errorPage, ""},
 			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": etag}, http.StatusPartialContent, "234", "bytes 2-4/10"},
 			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": `"other"`}, http.StatusOK, page, ""},
+			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": lastModified}, http.StatusPartialContent, "234", "bytes 2-4/10"},
+			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": older}, http.StatusOK, page, ""},
+			{"page.html", map[string]string{"Range": "bytes=2-4", "If-Range": future}, http.StatusOK, page, ""},
 			{"moved.html", map[string]string{"Range": "bytes=0-"}, http.StatusMovedPermanently, "", ""},
 		} {
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
@@ -991,6 +1015,17 @@ func WebsiteHosting_range_and_conditional_headers(s *S3Conf) error {
 				}
 				if got := resp.Header.Get("Content-Range"); got != test.contentRange {
 					return fmt.Errorf("%s %s %v: expected Content-Range %q, got %q", method, test.path, test.headers, test.contentRange, got)
+				}
+				if test.status == http.StatusNotModified {
+					if got := resp.Header.Get("ETag"); got != etag {
+						return fmt.Errorf("%s %s %v: expected ETag %q, got %q", method, test.path, test.headers, etag, got)
+					}
+					if got := resp.Header.Get("Last-Modified"); got != lastModified {
+						return fmt.Errorf("%s %s %v: expected Last-Modified %q, got %q", method, test.path, test.headers, lastModified, got)
+					}
+					if got := resp.Header.Get("Cache-Control"); got != cacheControl {
+						return fmt.Errorf("%s %s %v: expected Cache-Control %q, got %q", method, test.path, test.headers, cacheControl, got)
+					}
 				}
 			}
 		}

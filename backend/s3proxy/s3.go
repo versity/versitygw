@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -1307,6 +1308,24 @@ func (s *S3Proxy) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s
 			LastModified: dm.lastModified,
 		}, dm.err
 	}
+	if nm, ok := getUpstreamNotModified(err); ok {
+		return &s3.HeadObjectOutput{
+			ETag:                      nm.etag,
+			LastModified:              nm.lastModified,
+			CacheControl:              nm.cacheControl,
+			ExpiresString:             nm.expiresString,
+			WebsiteRedirectLocation:   nm.websiteRedirectLocation,
+			VersionId:                 nm.versionId,
+			StorageClass:              nm.storageClass,
+			TagCount:                  nm.tagCount,
+			PartsCount:                nm.partsCount,
+			ObjectLockMode:            nm.objectLockMode,
+			ObjectLockLegalHoldStatus: nm.objectLockLegalHoldStatus,
+			ObjectLockRetainUntilDate: nm.objectLockRetainUntilDate,
+			Restore:                   nm.restore,
+			Metadata:                  nm.metadata,
+		}, s3err.GetAPIError(s3err.ErrNotModified)
+	}
 	return out, handleError(err)
 }
 
@@ -1373,6 +1392,24 @@ func (s *S3Proxy) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.
 			VersionId:    dm.versionId,
 			LastModified: dm.lastModified,
 		}, dm.err
+	}
+	if nm, ok := getUpstreamNotModified(err); ok {
+		return &s3.GetObjectOutput{
+			ETag:                      nm.etag,
+			LastModified:              nm.lastModified,
+			CacheControl:              nm.cacheControl,
+			ExpiresString:             nm.expiresString,
+			WebsiteRedirectLocation:   nm.websiteRedirectLocation,
+			VersionId:                 nm.versionId,
+			StorageClass:              nm.storageClass,
+			TagCount:                  nm.tagCount,
+			PartsCount:                nm.partsCount,
+			ObjectLockMode:            nm.objectLockMode,
+			ObjectLockLegalHoldStatus: nm.objectLockLegalHoldStatus,
+			ObjectLockRetainUntilDate: nm.objectLockRetainUntilDate,
+			Restore:                   nm.restore,
+			Metadata:                  nm.metadata,
+		}, s3err.GetAPIError(s3err.ErrNotModified)
 	}
 	if err != nil {
 		return nil, handleError(err)
@@ -2195,6 +2232,93 @@ func getUpstreamDeleteMarker(err error, method string) (upstreamDeleteMarker, bo
 	}
 
 	return dm, true
+}
+
+// upstreamNotModified carries the headers from an upstream 304 Not Modified
+// response that the AWS SDK does not populate on the output struct.
+type upstreamNotModified struct {
+	etag                      *string
+	lastModified              *time.Time
+	cacheControl              *string
+	expiresString             *string
+	websiteRedirectLocation   *string
+	versionId                 *string
+	storageClass              types.StorageClass
+	tagCount                  *int32
+	partsCount                *int32
+	objectLockMode            types.ObjectLockMode
+	objectLockLegalHoldStatus types.ObjectLockLegalHoldStatus
+	objectLockRetainUntilDate *time.Time
+	restore                   *string
+	metadata                  map[string]string
+}
+
+// getUpstreamNotModified reads the object headers from a 304 Not Modified
+// ResponseError so GetObject and HeadObject can return them alongside
+// ErrNotModified.
+func getUpstreamNotModified(err error) (upstreamNotModified, bool) {
+	var re *awshttp.ResponseError
+	if !errors.As(err, &re) || re.Response == nil || re.Response.Response == nil {
+		return upstreamNotModified{}, false
+	}
+	if re.Response.StatusCode != http.StatusNotModified {
+		return upstreamNotModified{}, false
+	}
+
+	header := re.Response.Header
+	nm := upstreamNotModified{}
+	if v := header.Get("ETag"); v != "" {
+		nm.etag = &v
+	}
+	if lm, err := http.ParseTime(header.Get("Last-Modified")); err == nil {
+		nm.lastModified = &lm
+	}
+	if v := header.Get("Cache-Control"); v != "" {
+		nm.cacheControl = &v
+	}
+	if v := header.Get("Expires"); v != "" {
+		nm.expiresString = &v
+	}
+	if v := header.Get("x-amz-website-redirect-location"); v != "" {
+		nm.websiteRedirectLocation = &v
+	}
+	if v := header.Get("x-amz-version-id"); v != "" {
+		nm.versionId = &v
+	}
+	if v := header.Get("x-amz-storage-class"); v != "" {
+		nm.storageClass = types.StorageClass(v)
+	}
+	if n, err := strconv.ParseInt(header.Get("x-amz-tagging-count"), 10, 32); err == nil {
+		v := int32(n)
+		nm.tagCount = &v
+	}
+	if n, err := strconv.ParseInt(header.Get("x-amz-mp-parts-count"), 10, 32); err == nil {
+		v := int32(n)
+		nm.partsCount = &v
+	}
+	if v := header.Get("x-amz-object-lock-mode"); v != "" {
+		nm.objectLockMode = types.ObjectLockMode(v)
+	}
+	if v := header.Get("x-amz-object-lock-legal-hold"); v != "" {
+		nm.objectLockLegalHoldStatus = types.ObjectLockLegalHoldStatus(v)
+	}
+	if t, err := time.Parse(time.RFC3339Nano, header.Get("x-amz-object-lock-retain-until-date")); err == nil {
+		nm.objectLockRetainUntilDate = &t
+	}
+	if v := header.Get("x-amz-restore"); v != "" {
+		nm.restore = &v
+	}
+	for k, vals := range header {
+		lower := strings.ToLower(k)
+		if name, ok := strings.CutPrefix(lower, "x-amz-meta-"); ok && len(vals) > 0 {
+			if nm.metadata == nil {
+				nm.metadata = make(map[string]string)
+			}
+			nm.metadata[name] = strings.Join(vals, ",")
+		}
+	}
+
+	return nm, true
 }
 
 func convertObjects(objs []types.Object) []s3response.Object {

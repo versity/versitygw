@@ -372,13 +372,10 @@ func (c *websiteController) readRequestedObject(ctx fiber.Ctx, bucket, key strin
 		result = readObject(ctx, bucket, key, opts)
 	}
 
-	switch {
-	case result.StatusCode == http.StatusPreconditionFailed,
-		result.StatusCode == http.StatusRequestedRangeNotSatisfiable,
-		result.StatusCode == http.StatusNotModified && result.Object.Headers["ETag"] == nil:
-		// these come without the object metadata (a 304 only from the s3
-		// backend), and an object with a redirect location redirects whatever
-		// the headers ask for
+	switch result.StatusCode {
+	case http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
+		// these come without the object metadata, and an object with a
+		// redirect location redirects whatever the headers ask for
 		head := c.headObject(ctx, bucket, key, websiteReadOptions{})
 		if head.Err == nil && backend.GetStringFromPtr(head.Object.WebsiteRedirectLocation) != "" {
 			return head
@@ -390,19 +387,19 @@ func (c *websiteController) readRequestedObject(ctx fiber.Ctx, bucket, key strin
 
 // withIfRange adds the If-Range header as the precondition it stands for:
 // If-Match for an ETag, and If-Unmodified-Since for a date. The range is
-// dropped if the header is neither, or if the request has its own If-Match or
-// If-Unmodified-Since.
+// dropped if the header is empty or "*", or if the request has its own
+// If-Match or If-Unmodified-Since.
 func (o websiteReadOptions) withIfRange(ifRange string) websiteReadOptions {
-	date, err := http.ParseTime(ifRange)
+	etag := utils.TrimQuotes(ifRange)
+	date := utils.ParseHTTPDate(ifRange)
 
 	switch {
 	case o.Conditions.IfMatch != nil || o.Conditions.IfUnmodeSince != nil:
 		o.Range = ""
-	case strings.HasPrefix(ifRange, `"`):
-		etag := utils.TrimQuotes(ifRange)
+	case date != nil:
+		o.Conditions.IfUnmodeSince = date
+	case etag != "" && ifRange != "*":
 		o.Conditions.IfMatch = &etag
-	case err == nil:
-		o.Conditions.IfUnmodeSince = &date
 	default:
 		o.Range = ""
 	}
@@ -640,13 +637,14 @@ func serveObject(ctx fiber.Ctx, object websiteObject, statusCode int) error {
 	if object.Body == nil {
 		return nil
 	}
-	defer object.Body.Close()
 
-	_, err := io.Copy(ctx.Response().BodyWriter(), object.Body)
-	if err != nil {
-		return sendError(ctx, err)
+	contentLen := -1
+	if cl := object.Headers["Content-Length"]; cl != nil && *cl != "" {
+		if n, err := strconv.Atoi(*cl); err == nil {
+			contentLen = n
+		}
 	}
-
+	utils.StreamResponseBody(ctx, object.Body, contentLen)
 	return nil
 }
 

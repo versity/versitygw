@@ -399,7 +399,9 @@ func TestWebsiteHandlerRangeAndConditionalHeaders(t *testing.T) {
 		etag         = `"` + conditionalTestETag + `"`
 		lastModified = "Tue, 01 Dec 2026 10:00:00 GMT"
 		dayBefore    = "Mon, 30 Nov 2026 10:00:00 GMT"
+		preEpoch     = "Wed, 31 Dec 1969 23:59:59 GMT"
 	)
+	future := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
 
 	for _, tt := range []struct {
 		name      string
@@ -424,11 +426,16 @@ func TestWebsiteHandlerRangeAndConditionalHeaders(t *testing.T) {
 		{name: "If-Match, other ETag", path: "/page", headers: map[string]string{"If-Match": `"other"`}, status: 412, body: errorPage},
 		{name: "If-Unmodified-Since, modified", path: "/page", headers: map[string]string{"If-Unmodified-Since": dayBefore}, status: 412, body: errorPage},
 		{name: "If-Range, same ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": etag}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
+		{name: "If-Range, unquoted ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": conditionalTestETag}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
 		{name: "If-Range, other ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": `"other"`}, status: 200, body: page},
+		{name: "If-Range, empty quoted ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": `""`}, status: 200, body: page},
+		{name: "If-Range, wildcard", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": "*"}, status: 200, body: page},
 		{name: "If-Range, other ETag and range past the end", path: "/page", headers: map[string]string{"Range": "bytes=10-", "If-Range": `"other"`}, status: 200, body: page},
 		{name: "If-Range, not modified", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": lastModified}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
 		{name: "If-Range, modified", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": dayBefore}, status: 200, body: page},
-		{name: "If-Range, weak ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": "W/" + etag}, status: 200, body: page},
+		{name: "If-Range, future date", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": future}, status: 200, body: page},
+		{name: "If-Range, pre-epoch date", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": preEpoch}, status: 200, body: page},
+		{name: "If-Range, weak ETag", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": "W/" + etag}, status: 206, body: "234", bodyRange: "bytes 2-4/10"},
 		{name: "If-Range and If-Match", path: "/page", headers: map[string]string{"Range": "bytes=2-4", "If-Range": `"other"`, "If-Match": etag}, status: 200, body: page},
 		{name: "If-Range without a range", path: "/page", headers: map[string]string{"If-Range": `"other"`}, status: 200, body: page},
 		{name: "redirect, range of an empty object", path: "/moved", headers: map[string]string{"Range": "bytes=0-"}, status: 301, location: "/page"},
@@ -469,63 +476,6 @@ func TestWebsiteHandlerRangeAndConditionalHeaders(t *testing.T) {
 					if got := resp.Header.Get("Content-Type"); got != "" {
 						t.Fatalf("Content-Type = %q, want none", got)
 					}
-				}
-			})
-		}
-	}
-}
-
-// noMetadataTestBackend reports a 304 with no output, as the s3 backend does.
-type noMetadataTestBackend struct {
-	conditionalTestBackend
-}
-
-func (b noMetadataTestBackend) GetObject(ctx context.Context, input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
-	res, err := b.conditionalTestBackend.GetObject(ctx, input)
-	if err != nil {
-		return nil, err
-	}
-	return res, nil
-}
-
-func (b noMetadataTestBackend) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {
-	res, err := b.conditionalTestBackend.HeadObject(ctx, input)
-	if err != nil {
-		return nil, err
-	}
-	return res, nil
-}
-
-func TestWebsiteHandlerNotModifiedWithoutMetadata(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		path     string
-		status   int
-		location string
-	}{
-		{name: "page", path: "/page", status: http.StatusNotModified},
-		{name: "redirect", path: "/moved", status: http.StatusMovedPermanently, location: "/page"},
-	} {
-		for _, method := range []string{http.MethodGet, http.MethodHead} {
-			t.Run(method+" "+tt.name, func(t *testing.T) {
-				be := newWebsiteTestBackend(t, s3response.WebsiteConfiguration{
-					ErrorDocument: &s3response.ErrorDocument{Key: "error.html"},
-					RoutingRules:  []s3response.RoutingRule{{Redirect: &s3response.Redirect{ReplaceKeyWith: "other"}}},
-				}, map[string]string{"page": "page", "error.html": "error page", "moved": ""}, true)
-				be.objectRedirects["moved"] = "/page"
-
-				resp := websiteRequestWithHeaders(t, noMetadataTestBackend{conditionalTestBackend{be}}, method, tt.path,
-					map[string]string{"If-None-Match": `"` + conditionalTestETag + `"`})
-				defer resp.Body.Close()
-
-				if resp.StatusCode != tt.status {
-					t.Fatalf("status = %d, want %d", resp.StatusCode, tt.status)
-				}
-				if got := resp.Header.Get("Location"); got != tt.location {
-					t.Fatalf("Location = %q, want %q", got, tt.location)
-				}
-				if got := readBody(t, resp); got != "" {
-					t.Fatalf("body = %q, want empty body", got)
 				}
 			})
 		}
@@ -1443,4 +1393,63 @@ func firstCallIndex(calls []string, want string) int {
 		}
 	}
 	return -1
+}
+
+type trackingReadCloser struct {
+	r          io.Reader
+	readCalled bool
+	closed     bool
+}
+
+func (t *trackingReadCloser) Read(p []byte) (int, error) {
+	t.readCalled = true
+	return t.r.Read(p)
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed = true
+	return nil
+}
+
+func TestServeObjectStreamsBody(t *testing.T) {
+	app := fiber.New()
+	fctx := app.AcquireCtx(&fasthttp.RequestCtx{})
+	defer app.ReleaseCtx(fctx)
+
+	const payload = "streamed-body"
+	body := &trackingReadCloser{r: strings.NewReader(payload)}
+	contentLen := fmt.Sprintf("%d", len(payload))
+
+	err := serveObject(fctx, websiteObject{
+		Body: body,
+		Headers: map[string]*string{
+			"Content-Length": &contentLen,
+		},
+	}, http.StatusOK)
+	if err != nil {
+		t.Fatalf("serveObject returned error: %v", err)
+	}
+	if !fctx.Response().IsBodyStream() {
+		t.Fatalf("expected response to use a body stream, got buffered body")
+	}
+	if body.readCalled {
+		t.Fatalf("expected serveObject not to read the body eagerly into memory")
+	}
+
+	got, err := io.ReadAll(fctx.Response().BodyStream())
+	if err != nil {
+		t.Fatalf("reading response body stream: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("streamed body = %q, want %q", string(got), payload)
+	}
+	if !body.readCalled {
+		t.Fatalf("expected reading the body stream to read from the underlying body")
+	}
+	if err := fctx.Response().CloseBodyStream(); err != nil {
+		t.Fatalf("closing response body stream: %v", err)
+	}
+	if !body.closed {
+		t.Fatalf("expected closing response body stream to close the underlying body")
+	}
 }
