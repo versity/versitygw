@@ -633,11 +633,11 @@ func (f *Fake) walk(p string, mkdir bool) (*node, error) {
 		if part == "" {
 			continue
 		}
-		if len(part) > maxComponent {
-			return nil, componentTooLong{size: int64(len(part)), max: int64(maxComponent)}
-		}
 		if !cur.dir {
 			return nil, errNotDir
+		}
+		if len(part) > maxComponent {
+			return nil, componentTooLong{size: int64(len(part)), max: int64(maxComponent)}
 		}
 		next, ok := cur.kids[part]
 		if !ok {
@@ -658,15 +658,15 @@ func (f *Fake) parent(p string, mkdir bool) (*node, string, error) {
 		return nil, "", errNotDir
 	}
 	dir, base := path.Split(p)
-	if len(base) > maxComponent {
-		return nil, "", componentTooLong{size: int64(len(base)), max: int64(maxComponent)}
-	}
 	parent, err := f.walk(dir, mkdir)
 	if err != nil {
 		return nil, "", err
 	}
 	if !parent.dir {
 		return nil, "", errNotDir
+	}
+	if len(base) > maxComponent {
+		return nil, "", componentTooLong{size: int64(len(base)), max: int64(maxComponent)}
 	}
 	return parent, base, nil
 }

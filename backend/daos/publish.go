@@ -69,9 +69,11 @@ func (d *Daos) publish(bucket, key, staging string, ifMatch, ifNoneMatch *string
 	// A directory is not moved aside. moveIn fails on it.
 	exists := err == nil && !info.IsDir
 	parent, err := d.makeParents(dst)
+	if err == nil {
+		defer d.coord.free(parent, path.Base(dst))()
+	}
 	if err == nil && exists {
 		// The file keeps its object id, so its readers do not notice.
-		defer d.coord.free(parent, path.Base(dst))()
 		var aside retiree
 		aside, err = d.moveAside(bucket, key, kind)
 		old.path, old.id = aside.path, aside.id
@@ -210,6 +212,15 @@ func (d *Daos) deleteFile(bucket, key string) error {
 	if err := d.mkdirParents(objectPath(bucket, tmpDirName) + "/"); err != nil {
 		return err
 	}
+	parent, err := d.fs.Open(path.Dir(dst), openRead)
+	if errors.Is(err, errNotExist) {
+		return nil // somebody else removed it, with its directory
+	}
+	if err != nil {
+		return mapKeyErr(err)
+	}
+	defer d.coord.free(d.fs.ID(parent), path.Base(dst))()
+	d.fs.Release(parent)
 	old, err := d.moveAside(bucket, key, recKindDelete)
 	if err == nil && old.path == "" {
 		// With DFS_USE_DTX, dfs_move in DAOS 2.6 does not commit the move

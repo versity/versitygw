@@ -967,6 +967,9 @@ func (d *Daos) makeParents(p string) (any, error) {
 		return nil, mapFS(err)
 	}
 	open = append(open, cur)
+	// DFS refuses a name that is too long, but only once its directory is
+	// there. Do not make one for it.
+	long, tooLong := firstLongComponent(p)
 	for i, part := range strings.Split(clean(dir), "/") {
 		if part == "" {
 			continue
@@ -978,6 +981,9 @@ func (d *Daos) makeParents(p string) (any, error) {
 			return nil, s3err.GetBucketErr(s3err.ErrNoSuchBucket, part)
 		}
 		if errors.Is(oerr, errNotExist) {
+			if tooLong {
+				return nil, long
+			}
 			if mkerr := d.fs.MkdirRel(cur, part); mkerr != nil && !errors.Is(mkerr, errExist) {
 				return nil, mapFS(mkerr)
 			}
@@ -991,6 +997,9 @@ func (d *Daos) makeParents(p string) (any, error) {
 			return nil, errNotDir
 		}
 		cur = next
+	}
+	if tooLong {
+		return nil, long
 	}
 	return d.fs.ID(cur), nil
 }

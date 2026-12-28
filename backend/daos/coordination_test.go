@@ -2465,3 +2465,193 @@ func TestUploadThatCameBackHalfWay(t *testing.T) {
 		t.Errorf("completed after the abort: %v", err)
 	}
 }
+
+// If an object is deleted after a listing looked at its size, the ETag is gone,
+// or it is that of the next object with the name.
+func TestListingDuringADelete(t *testing.T) {
+	bucket, key, dir := "bucket", "dir/obj", "dir/"
+	list := func(d *Daos) (objs []string) {
+		t.Helper()
+		out, err := d.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: &bucket, StartAfter: &dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, obj := range out.Contents {
+			objs = append(objs, fmt.Sprint(*obj.Key, *obj.Size, *obj.ETag))
+		}
+		return objs
+	}
+	for _, again := range []bool{false, true} {
+		d, fs := newTest(t)
+		putBody(t, d, key, []byte("old"))
+		d.fs = &attrHookFS{FS: fs, hook: func() {
+			if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+				t.Error(err)
+			}
+			if again {
+				if err := tryPut(d, bucket, key, "longer"); err != nil {
+					t.Error(err)
+				}
+			}
+		}}
+		if got, want := list(d), list(d); !slices.Equal(got, want) || again != (len(want) == 1) {
+			t.Errorf("written again %v: listed %q, want %q", again, got, want)
+		}
+		if len(d.coord.freed) != 0 {
+			t.Errorf("%d names", len(d.coord.freed))
+		}
+	}
+}
+
+// closedDirFS cannot open one directory.
+type closedDirFS struct {
+	FS
+	path string
+	err  error
+}
+
+func (c closedDirFS) Open(p string, flags int) (Object, error) {
+	if p == c.path {
+		return nil, c.err
+	}
+	return c.FS.Open(p, flags)
+}
+
+// A DELETE that cannot be announced does not happen. It is not needed if the
+// directory is gone.
+func TestDeleteInADirectoryThatCannotBeOpened(t *testing.T) {
+	bucket, key := "bucket", "dir/obj"
+	for _, err := range []error{errInvalid, errNotExist} {
+		d, fs := newTest(t)
+		putBody(t, d, key, []byte("bytes"))
+		d.fs = closedDirFS{fs, "bucket/dir", err}
+		_, got := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+		if (got == nil) != errors.Is(err, errNotExist) {
+			t.Errorf("%v: the DELETE returned %v", err, got)
+		}
+		d.fs = fs
+		if body, err := tryRead(d, bucket, key); err != nil || body != "bytes" {
+			t.Errorf("read %q, %v", body, err)
+		}
+	}
+}
+
+// bareMoveFS moves an object as dfs_move does: the new name is there before the
+// attributes are. hook runs in between.
+type bareMoveFS struct {
+	*Fake
+	dst  string
+	hook func()
+}
+
+func (b *bareMoveFS) Move(src, dst string) error {
+	if dst != b.dst {
+		return b.Fake.Move(src, dst)
+	}
+	n, err := b.walk(src, false)
+	if err != nil {
+		return err
+	}
+	raw := n.xattr[attrPacked]
+	if err := errors.Join(b.RemoveXattrRaw(src, attrPacked), b.Fake.Move(src, dst)); err != nil {
+		return err
+	}
+	b.hook()
+	return b.SetXattrRaw(dst, attrPacked, raw)
+}
+
+// An object is not listed without its ETag, also when it is new.
+func TestListingDuringTheFirstPut(t *testing.T) {
+	d, fs := newTest(t)
+	var got []string
+	done := make(chan error, 1)
+	d.fs = &bareMoveFS{fs, "bucket/dir/obj", func() {
+		go func() {
+			var err error
+			got, err = listed(d, "dir/")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(200 * time.Millisecond):
+		}
+	}}
+	putBody(t, d, "dir/obj", []byte("bytes"))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if want, err := listed(d, "dir/"); err != nil || len(want) != 1 || !slices.Equal(got, want) {
+		t.Errorf("listed %q, want %q, %v", got, want, err)
+	}
+}
+
+// A PUT with a name that is too long makes no directories for it, also for a
+// directory object. What else is wrong with the key is reported as before.
+func TestPutWithALongName(t *testing.T) {
+	name := strings.Repeat("a", maxComponent+1)
+	long := s3err.GetKeyTooLongErr(int64(maxComponent+1), int64(maxComponent))
+	noParent, noKey := s3err.GetAPIError(s3err.ErrObjectParentIsFile), s3err.GetAPIError(s3err.ErrNoSuchKey)
+	d, fs := newTest(t)
+	putBody(t, d, "file", []byte("bytes"))
+	for key, want := range map[string]error{
+		"new/" + name:            long,
+		"new/" + name + "/":      long,
+		"new/" + name + "/child": long,
+		"file/" + name:           noParent,
+		"file/" + name + "/":     noParent,
+	} {
+		if err := tryPut(d, "bucket", key, ""); !errors.Is(err, want) {
+			t.Errorf("%.8s: the PUT returned %v, want %v", key, err, want)
+		}
+	}
+	_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"), Key: backend.GetPtrFromString("new/" + name),
+		CopySource: backend.GetPtrFromString("bucket/file"), IfMatch: backend.GetPtrFromString("x"),
+	})
+	if !errors.Is(err, noKey) {
+		t.Errorf("the copy returned %v, want %v", err, noKey)
+	}
+	if fs.root.kids["bucket"].kids["new"] != nil {
+		t.Error("a directory is left")
+	}
+}
+
+// lateDirFS has a directory only after somebody looked for a name in it.
+type lateDirFS struct {
+	FS
+	name string
+	hook func()
+}
+
+func (l *lateDirFS) Stat(p string) (Info, error) {
+	info, err := l.FS.Stat(p)
+	if hook := l.hook; hook != nil && p == l.name {
+		l.hook = nil
+		hook()
+	}
+	return info, err
+}
+
+// A listing cannot look for a name that is too long, so it is not announced.
+func TestLongNameIsNotAnnounced(t *testing.T) {
+	d, fs := newTest(t)
+	key := "new/" + strings.Repeat("a", maxComponent+1)
+	var listing *watch
+	d.fs = &lateDirFS{fs, "bucket/" + key, func() {
+		if err := fs.Mkdir("bucket/new"); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := fs.Open("bucket/new", openRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listing = d.coord.watch(fs.ID(dir))
+	}}
+	if err := tryPut(d, "bucket", key, "bytes"); err == nil {
+		t.Error("the PUT succeeded")
+	}
+	if names := listing.stop(); len(names) != 0 {
+		t.Errorf("announced %d names", len(names))
+	}
+}

@@ -264,16 +264,17 @@ func (c *coord) hasReaders(id any) bool {
 	return c.readers[id] != nil
 }
 
-// freedName is a name that leads nowhere for a moment, because an overwrite has
-// moved the old object aside and not yet put the new one in its place. The
-// directory is identified by its Info.ID, as links give it several paths.
+// freedName is a name that is given to an object, or taken from one. For a
+// moment it leads nowhere, or to an object that does not have its attributes
+// yet. The directory is identified by its Info.ID, as links give it several
+// paths.
 type freedName struct {
 	dir  any
 	name string
 }
 
-// free announces an overwrite. It is over when done is called, before the name
-// is unlocked.
+// free announces a change of a name. It is over when done is called, before the
+// name is unlocked.
 func (c *coord) free(dir any, name string) (done func()) {
 	f := freedName{dir, name}
 	c.mu.Lock()
