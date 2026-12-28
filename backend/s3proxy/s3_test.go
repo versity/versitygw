@@ -1212,3 +1212,65 @@ func TestPutObjectForwardsStorageClass(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreObject(t *testing.T) {
+	t.Run("forwards request", func(t *testing.T) {
+		p, capture := newCaptureProxy(t)
+		capture.respStatus = http.StatusAccepted
+
+		err := p.RestoreObject(context.Background(), &s3.RestoreObjectInput{
+			Bucket: aws.String("test-bucket"),
+			Key:    aws.String("archived-obj"),
+			RestoreRequest: &types.RestoreRequest{
+				Days: aws.Int32(3),
+				GlacierJobParameters: &types.GlacierJobParameters{
+					Tier: types.TierStandard,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RestoreObject: %v", err)
+		}
+		if !capture.query.Has("restore") {
+			t.Errorf("expected restore query param, got %v", capture.query)
+		}
+		body := string(capture.body)
+		if !strings.Contains(body, "<Days>3</Days>") || !strings.Contains(body, "<Tier>Standard</Tier>") {
+			t.Errorf("unexpected restore request body: %s", body)
+		}
+	})
+
+	t.Run("maps upstream error", func(t *testing.T) {
+		p, capture := newCaptureProxy(t)
+		capture.respStatus = http.StatusConflict
+		capture.respBody = `<Error><Code>RestoreAlreadyInProgress</Code><Message>Object restore is already in progress</Message></Error>`
+
+		err := p.RestoreObject(context.Background(), &s3.RestoreObjectInput{
+			Bucket: aws.String("test-bucket"),
+			Key:    aws.String("archived-obj"),
+		})
+		var apiErr s3err.APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("expected APIError, got %T: %v", err, err)
+		}
+		if apiErr.Code != "RestoreAlreadyInProgress" || apiErr.HTTPStatusCode != http.StatusConflict {
+			t.Errorf("got APIError %+v, want RestoreAlreadyInProgress (409)", apiErr)
+		}
+	})
+
+	t.Run("rejects meta bucket", func(t *testing.T) {
+		p, capture := newCaptureProxy(t)
+		p.metaBucket = "meta-bucket"
+
+		err := p.RestoreObject(context.Background(), &s3.RestoreObjectInput{
+			Bucket: aws.String("meta-bucket"),
+			Key:    aws.String("archived-obj"),
+		})
+		if !errors.Is(err, s3err.GetAPIError(s3err.ErrAccessDenied)) {
+			t.Fatalf("expected AccessDenied, got %v", err)
+		}
+		if capture.header != nil {
+			t.Errorf("expected no upstream request for meta bucket")
+		}
+	})
+}
