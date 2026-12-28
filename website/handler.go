@@ -169,7 +169,14 @@ type websiteRequestInfo struct {
 	key    string
 }
 
-type websiteObjectReader func(ctx fiber.Ctx, bucket, key string) websiteResult
+type websiteObjectReader func(ctx fiber.Ctx, bucket, key string, opts websiteReadOptions) websiteResult
+
+// websiteReadOptions holds the request headers that apply to the requested
+// object, and never to the error document.
+type websiteReadOptions struct {
+	Range      string
+	Conditions utils.ConditionalHeaders
+}
 
 func (c *websiteController) serve(ctx fiber.Ctx, readObject websiteObjectReader) error {
 	req, err := c.resolveRequest(ctx)
@@ -190,7 +197,7 @@ func (c *websiteController) serve(ctx fiber.Ctx, readObject websiteObjectReader)
 	}
 
 	resolvedKey := resolveIndexKey(req.key, req.config)
-	result := readObject(ctx, req.bucket, resolvedKey)
+	result := c.readRequestedObject(ctx, req.bucket, resolvedKey, readObject)
 	if result.Err == nil {
 		return serveWebsiteResult(ctx, req.bucket, req.config, result, readObject)
 	}
@@ -344,7 +351,63 @@ func resolveIndexKey(key string, config *s3response.WebsiteConfiguration) string
 	return key
 }
 
-func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) websiteResult {
+// readRequestedObject reads the object with the Range and the conditional
+// headers of the request.
+func (c *websiteController) readRequestedObject(ctx fiber.Ctx, bucket, key string, readObject websiteObjectReader) websiteResult {
+	opts := websiteReadOptions{
+		Range:      ctx.Get("Range"),
+		Conditions: utils.ParsePreconditionHeaders(ctx),
+	}
+
+	var result websiteResult
+	if ifRange := ctx.Get("If-Range"); opts.Range != "" && ifRange != "" {
+		result = readObject(ctx, bucket, key, opts.withIfRange(ifRange))
+		if result.StatusCode == http.StatusPreconditionFailed {
+			// the object has changed since the client got a part of it, so
+			// the client needs all of it
+			opts.Range = ""
+			result = readObject(ctx, bucket, key, opts)
+		}
+	} else {
+		result = readObject(ctx, bucket, key, opts)
+	}
+
+	switch result.StatusCode {
+	case http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
+		// these come without the object metadata, and an object with a
+		// redirect location redirects whatever the headers ask for
+		head := c.headObject(ctx, bucket, key, websiteReadOptions{})
+		if head.Err == nil && backend.GetStringFromPtr(head.Object.WebsiteRedirectLocation) != "" {
+			return head
+		}
+	}
+
+	return result
+}
+
+// withIfRange adds the If-Range header as the precondition it stands for:
+// If-Match for an ETag, and If-Unmodified-Since for a date. The range is
+// dropped if the header is empty or "*", or if the request has its own
+// If-Match or If-Unmodified-Since.
+func (o websiteReadOptions) withIfRange(ifRange string) websiteReadOptions {
+	etag := utils.TrimQuotes(ifRange)
+	date := utils.ParseHTTPDate(ifRange)
+
+	switch {
+	case o.Conditions.IfMatch != nil || o.Conditions.IfUnmodeSince != nil:
+		o.Range = ""
+	case date != nil:
+		o.Conditions.IfUnmodeSince = date
+	case etag != "" && ifRange != "*":
+		o.Conditions.IfMatch = &etag
+	default:
+		o.Range = ""
+	}
+
+	return o
+}
+
+func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string, opts websiteReadOptions) websiteResult {
 	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key); err != nil {
 		return websiteResult{
 			Key:        key,
@@ -354,20 +417,35 @@ func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) website
 	}
 
 	result, err := c.be.GetObject(ctx.RequestCtx(), &s3.GetObjectInput{
-		Bucket: &bucket,
-		Key:    &key,
+		Bucket:            &bucket,
+		Key:               &key,
+		Range:             &opts.Range,
+		IfMatch:           opts.Conditions.IfMatch,
+		IfNoneMatch:       opts.Conditions.IfNoneMatch,
+		IfModifiedSince:   opts.Conditions.IfModSince,
+		IfUnmodifiedSince: opts.Conditions.IfUnmodeSince,
 	})
-	if err != nil {
+	statusCode := http.StatusOK
+	switch {
+	case err != nil && statusCodeFromError(err) == http.StatusNotModified:
+		// not an error to route or to serve the error document for
+		statusCode = http.StatusNotModified
+		if result == nil {
+			result = &s3.GetObjectOutput{}
+		}
+	case err != nil:
 		return websiteResult{
 			Key:        key,
 			StatusCode: statusCodeFromError(err),
 			Err:        err,
 		}
+	case backend.GetStringFromPtr(result.ContentRange) != "":
+		statusCode = http.StatusPartialContent
 	}
 
 	return websiteResult{
 		Key:        key,
-		StatusCode: http.StatusOK,
+		StatusCode: statusCode,
 		Object: websiteObject{
 			Body:                    result.Body,
 			Headers:                 getObjectHeaders(result),
@@ -377,7 +455,7 @@ func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) website
 	}
 }
 
-func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string) websiteResult {
+func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string, opts websiteReadOptions) websiteResult {
 	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key); err != nil {
 		return websiteResult{
 			Key:        key,
@@ -387,20 +465,35 @@ func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string) websit
 	}
 
 	result, err := c.be.HeadObject(ctx.RequestCtx(), &s3.HeadObjectInput{
-		Bucket: &bucket,
-		Key:    &key,
+		Bucket:            &bucket,
+		Key:               &key,
+		Range:             &opts.Range,
+		IfMatch:           opts.Conditions.IfMatch,
+		IfNoneMatch:       opts.Conditions.IfNoneMatch,
+		IfModifiedSince:   opts.Conditions.IfModSince,
+		IfUnmodifiedSince: opts.Conditions.IfUnmodeSince,
 	})
-	if err != nil {
+	statusCode := http.StatusOK
+	switch {
+	case err != nil && statusCodeFromError(err) == http.StatusNotModified:
+		// not an error to route or to serve the error document for
+		statusCode = http.StatusNotModified
+		if result == nil {
+			result = &s3.HeadObjectOutput{}
+		}
+	case err != nil:
 		return websiteResult{
 			Key:        key,
 			StatusCode: statusCodeFromError(err),
 			Err:        err,
 		}
+	case backend.GetStringFromPtr(result.ContentRange) != "":
+		statusCode = http.StatusPartialContent
 	}
 
 	return websiteResult{
 		Key:        key,
-		StatusCode: http.StatusOK,
+		StatusCode: statusCode,
 		Object: websiteObject{
 			Headers:                 headObjectHeaders(result),
 			Metadata:                result.Metadata,
@@ -527,7 +620,7 @@ func serveWebsiteResult(ctx fiber.Ctx, bucket string, config *s3response.Website
 			}
 			return sendRedirect(ctx, http.StatusMovedPermanently, location)
 		}
-		return serveObject(ctx, result.Object, http.StatusOK)
+		return serveObject(ctx, result.Object, result.StatusCode)
 	}
 
 	if config.ErrorDocument != nil && config.ErrorDocument.Key != "" {
@@ -544,13 +637,14 @@ func serveObject(ctx fiber.Ctx, object websiteObject, statusCode int) error {
 	if object.Body == nil {
 		return nil
 	}
-	defer object.Body.Close()
 
-	_, err := io.Copy(ctx.Response().BodyWriter(), object.Body)
-	if err != nil {
-		return sendError(ctx, err)
+	contentLen := -1
+	if cl := object.Headers["Content-Length"]; cl != nil && *cl != "" {
+		if n, err := strconv.Atoi(*cl); err == nil {
+			contentLen = n
+		}
 	}
-
+	utils.StreamResponseBody(ctx, object.Body, contentLen)
 	return nil
 }
 
@@ -565,7 +659,7 @@ func setWebsiteObjectHeaders(ctx fiber.Ctx, object websiteObject) {
 
 // serveErrorDocument fetches and serves the configured error document.
 func serveErrorDocument(ctx fiber.Ctx, readObject websiteObjectReader, bucket, errorDocKey string, statusCode int) error {
-	result := readObject(ctx, bucket, errorDocKey)
+	result := readObject(ctx, bucket, errorDocKey, websiteReadOptions{})
 	if result.Err != nil {
 		return sendError(ctx, result.Err)
 	}

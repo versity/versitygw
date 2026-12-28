@@ -121,14 +121,14 @@ func ParsePreconditionDateHeaders(ctx fiber.Ctx, opts ...preconditionOpt) (*time
 	ifModSince := ctx.Get(prefix + "If-Modified-Since")
 	ifUnmodSince := ctx.Get(prefix + "If-Unmodified-Since")
 
-	return parseHTTPDate(ifModSince), parseHTTPDate(ifUnmodSince)
+	return ParseHTTPDate(ifModSince), ParseHTTPDate(ifUnmodSince)
 }
 
-// parseHTTPDate parses an If-Modified-Since or If-Unmodified-Since date.
-// It returns nil for a value that isn't an HTTP-date, for a date before the
-// Unix epoch and for a date later than the current time, as S3 ignores all
+// ParseHTTPDate parses an If-Modified-Since, If-Unmodified-Since or If-Range
+// date. It returns nil for a value that isn't an HTTP-date, for a date before
+// the Unix epoch and for a date later than the current time, as S3 ignores all
 // three.
-func parseHTTPDate(date string) *time.Time {
+func ParseHTTPDate(date string) *time.Time {
 	if date == "" {
 		return nil
 	}

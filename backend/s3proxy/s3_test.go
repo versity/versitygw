@@ -1177,3 +1177,90 @@ func TestCompleteMultipartUploadForwardsZeroObjectSize(t *testing.T) {
 		t.Errorf("expected x-amz-mp-object-size=0 to be sent, got %q", got)
 	}
 }
+
+func TestNotModifiedReturnsHeaders(t *testing.T) {
+	lastMod := time.Date(2026, time.December, 1, 10, 0, 0, 0, time.UTC)
+	retainUntil := time.Date(2027, time.January, 15, 12, 30, 0, 0, time.UTC)
+	respHeader := http.Header{
+		"Etag":                                {`"abc123"`},
+		"Last-Modified":                       {lastMod.Format(http.TimeFormat)},
+		"Cache-Control":                       {"public, max-age=60"},
+		"Expires":                             {"Wed, 02 Dec 2026 10:00:00 GMT"},
+		"X-Amz-Website-Redirect-Location":     {"/moved.html"},
+		"X-Amz-Version-Id":                    {"v1"},
+		"X-Amz-Storage-Class":                 {"STANDARD_IA"},
+		"X-Amz-Tagging-Count":                 {"3"},
+		"X-Amz-Mp-Parts-Count":                {"4"},
+		"X-Amz-Object-Lock-Mode":              {"COMPLIANCE"},
+		"X-Amz-Object-Lock-Legal-Hold":        {"ON"},
+		"X-Amz-Object-Lock-Retain-Until-Date": {retainUntil.Format(time.RFC3339)},
+		"X-Amz-Restore":                       {`ongoing-request="false"`},
+		"X-Amz-Meta-Color":                    {"blue"},
+	}
+
+	t.Run("GetObject", func(t *testing.T) {
+		p, capture := newCaptureProxy(t)
+		capture.respStatus = http.StatusNotModified
+		capture.respHeader = respHeader
+
+		out, err := p.GetObject(context.Background(), &s3.GetObjectInput{
+			Bucket:      aws.String("test-bucket"),
+			Key:         aws.String("obj"),
+			IfNoneMatch: aws.String(`"abc123"`),
+		})
+		assert.Equal(t, s3err.GetAPIError(s3err.ErrNotModified), err)
+		if assert.NotNil(t, out) {
+			assert.Equal(t, `"abc123"`, aws.ToString(out.ETag))
+			if assert.NotNil(t, out.LastModified) {
+				assert.True(t, lastMod.Equal(*out.LastModified))
+			}
+			assert.Equal(t, "public, max-age=60", aws.ToString(out.CacheControl))
+			assert.Equal(t, "Wed, 02 Dec 2026 10:00:00 GMT", aws.ToString(out.ExpiresString))
+			assert.Equal(t, "/moved.html", aws.ToString(out.WebsiteRedirectLocation))
+			assert.Equal(t, "v1", aws.ToString(out.VersionId))
+			assert.Equal(t, types.StorageClassStandardIa, out.StorageClass)
+			assert.Equal(t, int32(3), aws.ToInt32(out.TagCount))
+			assert.Equal(t, int32(4), aws.ToInt32(out.PartsCount))
+			assert.Equal(t, types.ObjectLockModeCompliance, out.ObjectLockMode)
+			assert.Equal(t, types.ObjectLockLegalHoldStatusOn, out.ObjectLockLegalHoldStatus)
+			if assert.NotNil(t, out.ObjectLockRetainUntilDate) {
+				assert.True(t, retainUntil.Equal(*out.ObjectLockRetainUntilDate))
+			}
+			assert.Equal(t, `ongoing-request="false"`, aws.ToString(out.Restore))
+			assert.Equal(t, map[string]string{"color": "blue"}, out.Metadata)
+		}
+	})
+
+	t.Run("HeadObject", func(t *testing.T) {
+		p, capture := newCaptureProxy(t)
+		capture.respStatus = http.StatusNotModified
+		capture.respHeader = respHeader
+
+		out, err := p.HeadObject(context.Background(), &s3.HeadObjectInput{
+			Bucket:      aws.String("test-bucket"),
+			Key:         aws.String("obj"),
+			IfNoneMatch: aws.String(`"abc123"`),
+		})
+		assert.Equal(t, s3err.GetAPIError(s3err.ErrNotModified), err)
+		if assert.NotNil(t, out) {
+			assert.Equal(t, `"abc123"`, aws.ToString(out.ETag))
+			if assert.NotNil(t, out.LastModified) {
+				assert.True(t, lastMod.Equal(*out.LastModified))
+			}
+			assert.Equal(t, "public, max-age=60", aws.ToString(out.CacheControl))
+			assert.Equal(t, "Wed, 02 Dec 2026 10:00:00 GMT", aws.ToString(out.ExpiresString))
+			assert.Equal(t, "/moved.html", aws.ToString(out.WebsiteRedirectLocation))
+			assert.Equal(t, "v1", aws.ToString(out.VersionId))
+			assert.Equal(t, types.StorageClassStandardIa, out.StorageClass)
+			assert.Equal(t, int32(3), aws.ToInt32(out.TagCount))
+			assert.Equal(t, int32(4), aws.ToInt32(out.PartsCount))
+			assert.Equal(t, types.ObjectLockModeCompliance, out.ObjectLockMode)
+			assert.Equal(t, types.ObjectLockLegalHoldStatusOn, out.ObjectLockLegalHoldStatus)
+			if assert.NotNil(t, out.ObjectLockRetainUntilDate) {
+				assert.True(t, retainUntil.Equal(*out.ObjectLockRetainUntilDate))
+			}
+			assert.Equal(t, `ongoing-request="false"`, aws.ToString(out.Restore))
+			assert.Equal(t, map[string]string{"color": "blue"}, out.Metadata)
+		}
+	})
+}
