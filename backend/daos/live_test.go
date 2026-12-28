@@ -873,3 +873,52 @@ func TestLiveReadDirReturnsKinds(t *testing.T) {
 		}
 	}
 }
+
+// While its only object is replaced through links, neither the directory nor a
+// link on the way to it is deleted.
+func TestLiveDeleteOfADirectoryDuringAnOverwrite(t *testing.T) {
+	mount := os.Getenv("DAOS_DFUSE")
+	if mount == "" {
+		t.Skip("DAOS_DFUSE is required")
+	}
+	for dir, want := range map[string]error{"data/sub/": s3err.GetAPIError(s3err.ErrDirectoryNotEmpty), "inner/": nil} {
+		bucket, be := openLive(t)
+		remove := func(key string) error {
+			_, err := be.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+			return err
+		}
+		if err := tryPut(be, bucket, "data/sub/obj", "old"); err != nil {
+			t.Fatal(err)
+		}
+		for link, target := range map[string]string{"inner": "data", "outer": "inner/sub"} {
+			if err := os.Symlink(target, filepath.Join(mount, bucket, link)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fs := be.fs
+		var done chan error
+		be.fs = &retireHookFS{FS: fs, hook: func() {
+			done = make(chan error, 1)
+			go func() { done <- remove(dir) }()
+			time.Sleep(300 * time.Millisecond)
+		}}
+		if err := tryPut(be, bucket, "outer/obj", "new"); err != nil {
+			t.Errorf("%s: the PUT returned %v", dir, err)
+		}
+		if done == nil {
+			t.Fatalf("%s: the old object was not moved aside", dir)
+		}
+		if err := <-done; !errors.Is(err, want) {
+			t.Errorf("%s: the DELETE returned %v, want %v", dir, err, want)
+		}
+		be.fs = fs
+		if body, err := tryRead(be, bucket, "data/sub/obj"); err != nil || body != "new" {
+			t.Errorf("%s: read %q, %v", dir, body, err)
+		}
+		for _, key := range []string{"data/sub/obj", "data/sub/", "data/"} {
+			if err := remove(key); err != nil {
+				t.Errorf("%s: then the DELETE of %s returned %v", dir, key, err)
+			}
+		}
+	}
+}

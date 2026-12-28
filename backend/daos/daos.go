@@ -470,16 +470,24 @@ func (d *Daos) deleteObject(input *s3.DeleteObjectInput) error {
 	return d.deleteFile(bucket, key)
 }
 
-// deleteDirectory removes a directory if it is empty. The lock keeps it from
+// deleteDirectory removes a directory if it is empty. The locks keep it from
 // one that only looks empty, because the object in it is being replaced.
 func (d *Daos) deleteDirectory(bucket, key string) error {
-	defer d.coord.ns.lock(key, false)()
 	p := objectPath(bucket, key)
+	unlock, info, err := d.lockDest(key, false, func() (Info, error) { return kind(d.fs, clean(p)) })
+	defer unlock()
+	if err == nil && info.IsDir {
+		lock := d.coord.dirLock(info.ID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	// With the slash at the end of the path, Stat does not find a file.
 	// Remove would. If somebody puts one there through dfuse right now, it
 	// is lost, as it is with an rmdir through dfuse. libdfs has no call that
 	// only removes a directory.
-	_, err := d.fs.Stat(p)
+	if err == nil {
+		_, err = d.fs.Stat(p)
+	}
 	if err == nil {
 		err = d.fs.Remove(p, false)
 	}

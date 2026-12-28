@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"hash/maphash"
 	"path"
 	"slices"
 	"strings"
@@ -32,7 +33,7 @@ import (
 // locks, and it moves a file that is replaced or deleted aside until the last
 // reader is done. This works within one gateway process.
 //
-// Locks are taken in this order: upload, bucket, name. coord.mu is
+// Locks are taken in this order: upload, bucket, name, directory. coord.mu is
 // never held while waiting for another lock or for DFS.
 
 // namespace keeps two requests from changing the same name at once. A lock is
@@ -169,6 +170,8 @@ type coord struct {
 	uploads  uploadLocks
 	parts    namespace // see partLock
 	buckets  [64]sync.RWMutex
+	dirs     [64]sync.RWMutex // see dirLock
+	seed     maphash.Seed
 	mu       sync.Mutex          // guards all below
 	readers  map[any]*openObject // by Info.ID
 	freed    map[freedName]bool
@@ -180,6 +183,7 @@ type coord struct {
 
 func newCoord() *coord {
 	return &coord{
+		seed:     maphash.MakeSeed(),
 		readers:  map[any]*openObject{},
 		freed:    map[freedName]bool{},
 		watches:  map[*watch]bool{},
@@ -197,6 +201,15 @@ func (c *coord) bucketLock(bucket string) *sync.RWMutex {
 	h := fnv.New32a()
 	h.Write([]byte(bucket))
 	return &c.buckets[h.Sum32()%uint32(len(c.buckets))]
+}
+
+// dirLock picks the lock of a directory by its Info.ID. free holds it shared
+// while an object in the directory changes, and a DELETE of the directory holds
+// it alone. Otherwise the DELETE could find the directory empty while its only
+// object is replaced. The lock of its name does not help if the object is
+// reached through a link to the directory.
+func (c *coord) dirLock(id any) *sync.RWMutex {
+	return &c.dirs[maphash.Comparable(c.seed, id)%uint64(len(c.dirs))]
 }
 
 // readerLease keeps the bytes of an object while they stream.
@@ -276,6 +289,8 @@ type freedName struct {
 // free announces a change of a name. It is over when done is called, before the
 // name is unlocked.
 func (c *coord) free(dir any, name string) (done func()) {
+	lock := c.dirLock(dir)
+	lock.RLock()
 	f := freedName{dir, name}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -286,6 +301,7 @@ func (c *coord) free(dir any, name string) (done func()) {
 		}
 	}
 	return func() {
+		defer lock.RUnlock()
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		delete(c.freed, f)

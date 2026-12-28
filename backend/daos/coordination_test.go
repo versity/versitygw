@@ -2655,3 +2655,54 @@ func TestLongNameIsNotAnnounced(t *testing.T) {
 		t.Errorf("announced %d names", len(names))
 	}
 }
+
+// While its only object is replaced, a directory is not deleted, also if the
+// object was reached through a link to the directory.
+func TestDeleteOfADirectoryDuringAnOverwrite(t *testing.T) {
+	bucket, dir := "bucket", "data/"
+	for _, key := range []string{"data/obj", "alias/obj"} {
+		d, fs := newTest(t)
+		putBody(t, d, "data/obj", []byte("old"))
+		linkDirectory(fs, "alias", "data")
+		waited, err := duringOverwrite(t, d, key, 200*time.Millisecond, func() error {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &dir})
+			return err
+		})
+		if !waited || !errors.Is(err, s3err.GetAPIError(s3err.ErrDirectoryNotEmpty)) {
+			t.Errorf("%s: waited %v, the DELETE returned %v", key, waited, err)
+		}
+		if body, err := tryRead(d, bucket, "data/obj"); err != nil || body != "new" {
+			t.Errorf("%s: read %q, %v", key, body, err)
+		}
+	}
+}
+
+// The way to an object can lead through any link, so a link to a directory is
+// not deleted while an object is replaced.
+func TestDeleteOfALinkDuringAnOverwrite(t *testing.T) {
+	bucket, link := "bucket", "link/"
+	d, fs := newTest(t)
+	putBody(t, d, "dir/obj", []byte("old"))
+	putBody(t, d, "empty/", nil)
+	linkDirectory(fs, "link", "empty")
+	done, waited := make(chan error, 1), false
+	d.fs = namedLinkFS{&retireHookFS{FS: fs, hook: func() {
+		go func() {
+			_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &link})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(200 * time.Millisecond):
+			waited = true
+		}
+	}}, "bucket/link"}
+	putBody(t, d, "dir/obj", []byte("new"))
+	if err := <-done; err != nil || !waited {
+		t.Errorf("waited %v, the DELETE returned %v", waited, err)
+	}
+	if fs.root.kids[bucket].kids["link"] != nil {
+		t.Error("the link is still there")
+	}
+}
