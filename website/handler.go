@@ -198,6 +198,30 @@ func (c *websiteController) serve(ctx fiber.Ctx, readObject websiteObjectReader)
 		return sendError(ctx, result.Err)
 	}
 
+	if indexKey := folderIndexKey(req.key, req.config); indexKey != "" &&
+		(result.StatusCode == http.StatusNotFound || result.StatusCode == http.StatusForbidden) {
+		index := c.headObject(ctx, req.bucket, indexKey)
+		switch {
+		case index.StatusCode >= http.StatusInternalServerError:
+			return sendError(ctx, index.Err)
+		case index.StatusCode == http.StatusForbidden:
+			// the routing rules and the error document see the 403, as they
+			// do for the key with the trailing slash
+			result = index
+		case index.Err == nil:
+			missing := result.StatusCode == http.StatusNotFound
+			if !missing {
+				missing, err = c.isObjectMissing(ctx, req.bucket, req.key)
+				if err != nil {
+					return sendError(ctx, err)
+				}
+			}
+			if missing {
+				return redirectToFolder(ctx, req.key)
+			}
+		}
+	}
+
 	if rule := req.config.MatchPostErrorRoutingRule(req.key, result.StatusCode); rule != nil {
 		return applyRedirect(ctx, rule.Redirect, rule.Condition, req.key)
 	}
@@ -344,6 +368,23 @@ func resolveIndexKey(key string, config *s3response.WebsiteConfiguration) string
 	return key
 }
 
+// folderIndexKey returns the index document key of the folder that a key
+// without a trailing slash may name, e.g. "docs/index.html" for "docs". It
+// returns an empty string if there is no index document to look for, or if the
+// key has a leading slash, as a redirect to "//docs/" names another host.
+func folderIndexKey(key string, config *s3response.WebsiteConfiguration) string {
+	if key == "" || strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") {
+		return ""
+	}
+
+	folder := key + "/"
+	if indexKey := resolveIndexKey(folder, config); indexKey != folder {
+		return indexKey
+	}
+
+	return ""
+}
+
 func (c *websiteController) getObject(ctx fiber.Ctx, bucket, key string) websiteResult {
 	if err := auth.VerifyPublicAccess(ctx, c.be, []auth.Action{auth.GetObjectAction}, auth.PermissionRead, bucket, key); err != nil {
 		return websiteResult{
@@ -409,6 +450,26 @@ func (c *websiteController) headObject(ctx fiber.Ctx, bucket, key string) websit
 	}
 }
 
+// isObjectMissing reports whether there is no object with the key. It does not
+// check the access to the key, so it must only be used for a key whose folder
+// has an index document that the client can read.
+func (c *websiteController) isObjectMissing(ctx fiber.Ctx, bucket, key string) (bool, error) {
+	_, err := c.be.HeadObject(ctx.RequestCtx(), &s3.HeadObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	if err == nil {
+		return false, nil
+	}
+
+	status := statusCodeFromError(err)
+	if status >= http.StatusInternalServerError {
+		return false, err
+	}
+
+	return status == http.StatusNotFound, nil
+}
+
 func statusCodeFromError(err error) int {
 	var serr s3err.S3Error
 	if errors.As(err, &serr) {
@@ -459,6 +520,15 @@ func applyRedirect(ctx fiber.Ctx, redirect *s3response.Redirect, condition *s3re
 	location := websiteLocation(protocol, host, key,
 		string(ctx.Request().URI().QueryString()))
 	return sendRedirect(ctx, httpCode, location)
+}
+
+// redirectToFolder sends a 302 redirect to the key with a trailing slash, so
+// that the relative links of the index document resolve inside the folder. The
+// location is only a path, without the query string of the request, as on S3.
+func redirectToFolder(ctx fiber.Ctx, key string) error {
+	location := url.URL{Path: "/" + key + "/"}
+	ctx.Set("Location", location.String())
+	return sendError(ctx, s3err.GetAPIError(s3err.ErrResourceFound))
 }
 
 // websiteLocation builds a redirect target url. The object key is

@@ -970,6 +970,39 @@ func checkWebsiteErrorResponse(resp *http.Response, expected s3err.S3Error) erro
 	return compareBodySHA256(expectedBody, body)
 }
 
+// checkWebsiteFolderRedirect checks that GET and HEAD requests for the path are
+// answered with the redirect to the folder.
+func checkWebsiteFolderRedirect(s *S3Conf, bucket, path, wantLocation string) error {
+	found := s3err.GetAPIError(s3err.ErrResourceFound)
+
+	resp, err := websiteGet(s, bucket, path, nil)
+	if err != nil {
+		return err
+	}
+	if err := checkWebsiteErrorResponse(resp, found); err != nil {
+		return fmt.Errorf("GET %s: %w", path, err)
+	}
+	if got := resp.Header.Get("Location"); got != wantLocation {
+		return fmt.Errorf("GET %s: expected Location %q, got %q", path, wantLocation, got)
+	}
+
+	resp, err = websiteHead(s, bucket, path, nil)
+	if err != nil {
+		return err
+	}
+	if err := checkWebsiteResponse(resp, found.HTTPStatusCode, nil); err != nil {
+		return fmt.Errorf("HEAD %s: %w", path, err)
+	}
+	if got := resp.Header.Get("x-amz-error-code"); got != found.Code {
+		return fmt.Errorf("HEAD %s: expected x-amz-error-code %q, got %q", path, found.Code, got)
+	}
+	if got := resp.Header.Get("Location"); got != wantLocation {
+		return fmt.Errorf("HEAD %s: expected Location %q, got %q", path, wantLocation, got)
+	}
+
+	return nil
+}
+
 func compareBodySHA256(expected, actual []byte) error {
 	expectedSum := sha256.Sum256(expected)
 	actualSum := sha256.Sum256(actual)
