@@ -21,7 +21,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -60,10 +62,36 @@ type attrStoreCase struct {
 	check func(t *testing.T)
 }
 
+// loggedErr matches an error in the log together with what was being stored.
+var loggedErr = regexp.MustCompile(`\[INTERNAL ERROR\]: (set|store) [^:]+: `)
+
+// captureStderr returns what call writes to stderr, where errors are logged.
+func captureStderr(t *testing.T, call func()) string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatalf("create stderr file: %v", err)
+	}
+	defer f.Close()
+	stderr := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = stderr }()
+	call()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("seek stderr file: %v", err)
+	}
+	out, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read stderr file: %v", err)
+	}
+	return string(out)
+}
+
 // runAttrStoreCases checks that each request returns the InsufficientStorage
 // of its refused attribute store itself, not wrapped: the response layer
 // matches S3 errors with a type assertion, and a wrapped one reaches the
-// client as InternalError.
+// client as InternalError. Since the response layer doesn't log an S3 error,
+// the request must have logged it, once, with what was being stored.
 func runAttrStoreCases(t *testing.T, p *Posix, cases []attrStoreCase) {
 	t.Helper()
 	noSpace := s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)
@@ -71,9 +99,13 @@ func runAttrStoreCases(t *testing.T, p *Posix, cases []attrStoreCase) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p.meta = partETagsMeta{refuseAttrMeta{storer, c.attr, noSpace}}
-			err := c.call()
+			var err error
+			logged := captureStderr(t, func() { err = c.call() })
 			if err != noSpace {
 				t.Fatalf("got %T %v, want the S3 error %v itself", err, err, noSpace.Code)
+			}
+			if strings.Count(logged, "[INTERNAL ERROR]") != 1 || !loggedErr.MatchString(logged) {
+				t.Errorf("got log %q, want the error once, with what was being stored", logged)
 			}
 			if c.check != nil {
 				c.check(t)
@@ -128,6 +160,14 @@ func objectNotPublished(t *testing.T, p *Posix, bucket, key string) {
 	_, err := p.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &bucket, Key: &key})
 	if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
 		t.Errorf("head object %v: got %v, want NoSuchKey", key, err)
+	}
+}
+
+func bucketNotCreated(t *testing.T, p *Posix, bucket string) {
+	t.Helper()
+	_, err := p.HeadBucket(context.Background(), &s3.HeadBucketInput{Bucket: &bucket})
+	if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchBucket)) {
+		t.Errorf("head bucket %v: got %v, want NoSuchBucket", bucket, err)
 	}
 }
 
@@ -188,19 +228,14 @@ func TestAttrStoreErr(t *testing.T) {
 					})
 					return err
 				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "tagged") }},
-				{"CreateBucket with tags", tagHdr, func() error {
-					return p.CreateBucket(ctx, &s3.CreateBucketInput{
-						Bucket: aws.String("tagged-bucket"),
-						CreateBucketConfiguration: &types.CreateBucketConfiguration{
-							Tags: []types.Tag{{Key: aws.String("key"), Value: aws.String("value")}},
-						},
-					}, []byte{})
-				}, func(t *testing.T) {
-					_, err := p.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("tagged-bucket")})
-					if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchBucket)) {
-						t.Errorf("head bucket: got %v, want NoSuchBucket", err)
-					}
-				}},
+				{"CreateMultipartUpload with tagging", tagHdr, func() error {
+					_, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+						Bucket:  &bucket,
+						Key:     aws.String("tags-mp"),
+						Tagging: aws.String("key=value"),
+					})
+					return err
+				}, func(t *testing.T) { noUploadLeft(t, p, bucket, "tags-mp") }},
 				{"CreateMultipartUpload with a checksum algorithm", checksumsKey, func() error {
 					_, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
 						Bucket:            &bucket,
@@ -291,15 +326,21 @@ func TestAttrStoreErr(t *testing.T) {
 			// read-only file system, is still wrapped
 			methodNotAllowed := s3err.GetAPIError(s3err.ErrMethodNotAllowed)
 			p.meta = partETagsMeta{refuseAttrMeta{p.meta.Unwrap(), tagHdr, methodNotAllowed}}
-			err := p.PutObjectTagging(ctx, bucket, key, "", tags)
+			var err error
+			logged := captureStderr(t, func() { err = p.PutObjectTagging(ctx, bucket, key, "", tags) })
 			if err == nil || err == methodNotAllowed || !errors.Is(err, methodNotAllowed) {
 				t.Errorf("PutObjectTagging on a read-only file system: got %T %v, want it wrapped", err, err)
+			}
+			// the response layer logs it
+			if logged != "" {
+				t.Errorf("PutObjectTagging on a read-only file system: got log %q, want none", logged)
 			}
 		})
 	}
 }
 
-// TestAttrStoreErrObjectLock covers the version id, legal hold and retention
+// TestAttrStoreErrObjectLock covers the stores of CreateBucket and
+// PutBucketVersioning, and the version id, legal hold and retention
 // stores, on an Object Lock bucket.
 func TestAttrStoreErrObjectLock(t *testing.T) {
 	retainUntil := time.Now().Add(time.Hour)
@@ -368,7 +409,7 @@ func TestAttrStoreErrObjectLock(t *testing.T) {
 			legalHoldMp := upload("legal-hold-mp", types.ObjectLockLegalHoldStatusOn, "")
 			retentionMp := upload("retention-mp", "", types.ObjectLockModeGovernance)
 
-			runAttrStoreCases(t, p, []attrStoreCase{
+			cases := []attrStoreCase{
 				{"PutObject with a legal hold", objectLegalHoldKey, func() error {
 					return put("legal-hold", types.ObjectLockLegalHoldStatusOn, "")
 				}, func(t *testing.T) { objectNotPublished(t, p, bucket, "legal-hold") }},
@@ -413,22 +454,26 @@ func TestAttrStoreErrObjectLock(t *testing.T) {
 				{"PutObject of a directory object, version id", versionIdKey, func() error {
 					return put("dir3/", "", "")
 				}, nil},
-				// the default lock configuration is stored after the tags
-				{"CreateBucket with tags and Object Lock", bucketLockKey, func() error {
+				{"PutBucketVersioning", versioningKey, func() error {
+					return p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled)
+				}, nil},
+			}
+
+			// every store of CreateBucket, in the order it makes them
+			for _, attr := range []string{aclkey, ownershipkey, tagHdr, versioningKey, bucketLockKey} {
+				name := "refused-" + attr
+				cases = append(cases, attrStoreCase{"CreateBucket " + attr, attr, func() error {
 					return p.CreateBucket(ctx, &s3.CreateBucketInput{
-						Bucket:                     aws.String("locked-bucket"),
+						Bucket:                     &name,
 						ObjectLockEnabledForBucket: aws.Bool(true),
 						CreateBucketConfiguration: &types.CreateBucketConfiguration{
 							Tags: []types.Tag{{Key: aws.String("key"), Value: aws.String("value")}},
 						},
 					}, []byte{})
-				}, func(t *testing.T) {
-					_, err := p.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("locked-bucket")})
-					if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchBucket)) {
-						t.Errorf("head bucket: got %v, want NoSuchBucket", err)
-					}
-				}},
-			})
+				}, func(t *testing.T) { bucketNotCreated(t, p, name) }})
+			}
+
+			runAttrStoreCases(t, p, cases)
 		})
 	}
 }

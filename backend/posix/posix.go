@@ -1168,11 +1168,11 @@ func (p *Posix) CreateBucket(ctx context.Context, input *s3.CreateBucketInput, a
 
 	err = p.meta.StoreAttribute(nil, bucket, "", aclkey, acl)
 	if err != nil {
-		return fmt.Errorf("set acl: %w", err)
+		return attrStoreErr("set acl", err)
 	}
 	err = p.meta.StoreAttribute(nil, bucket, "", ownershipkey, []byte(input.ObjectOwnership))
 	if err != nil {
-		return fmt.Errorf("set ownership: %w", err)
+		return attrStoreErr("set ownership", err)
 	}
 	if tagging != nil {
 		tags, err := json.Marshal(tagging)
@@ -1468,7 +1468,7 @@ func (p *Posix) PutBucketVersioning(ctx context.Context, bucket string, status t
 
 	err = p.meta.StoreAttribute(nil, bucket, "", versioningKey, versioning)
 	if err != nil {
-		return fmt.Errorf("set versioning: %w", err)
+		return attrStoreErr("set versioning", err)
 	}
 
 	return nil
@@ -2585,7 +2585,7 @@ func (p *Posix) CreateMultipartUpload(ctx context.Context, mpu s3response.Create
 		if err != nil {
 			// cleanup object if returning error
 			_ = p.removeUpload(bucket, object, uploadID)
-			return s3response.InitiateMultipartUploadResult{}, err
+			return s3response.InitiateMultipartUploadResult{}, attrStoreErr("set tags", err)
 		}
 	}
 
@@ -9987,13 +9987,16 @@ func (p *Posix) storeObjectTags(f *os.File, bucket, object string, tags map[stri
 
 // attrStoreErr returns the InsufficientStorage the meta stores give when an
 // attribute doesn't fit, such as tags too large for the extended attributes
-// of a file, as is, so that the client gets it and not InternalError. Any
-// other error is wrapped with what was being stored.
+// of a file, as is, so that the client gets it and not InternalError. The
+// response layer doesn't log an S3 error, so what was being stored is logged
+// here. Any other error is wrapped with it, and logged by the response layer.
 func attrStoreErr(what string, err error) error {
+	wrapped := fmt.Errorf("%v: %w", what, err)
 	if err == s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice) {
+		debuglogger.InternalError(wrapped)
 		return err
 	}
-	return fmt.Errorf("%v: %w", what, err)
+	return wrapped
 }
 
 func (p *Posix) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) error {
