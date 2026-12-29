@@ -125,7 +125,7 @@ func (d *Daos) UploadPart(_ context.Context, input *s3.UploadPartInput) (*s3.Upl
 	if strings.HasSuffix(key, "/") {
 		return nil, s3err.GetAPIError(s3err.ErrDirectoryObjectContainsData)
 	}
-	if err := validUploadID(uploadID); err != nil {
+	if err := d.ValidateUploadID(uploadID); err != nil {
 		return nil, err
 	}
 	if input.PartNumber == nil || *input.PartNumber < 1 || *input.PartNumber > maxPartNumber {
@@ -248,7 +248,7 @@ func (d *Daos) CompleteMultipartUpload(_ context.Context, input *s3.CompleteMult
 	if err := reservedKey(key); err != nil {
 		return out, "", err
 	}
-	if err := validUploadID(uploadID); err != nil {
+	if err := d.ValidateUploadID(uploadID); err != nil {
 		return out, "", err
 	}
 	if unsupportedComplete(input) {
@@ -376,7 +376,7 @@ func (d *Daos) AbortMultipartUpload(_ context.Context, input *s3.AbortMultipartU
 	if err := d.bucketExists(bucket); err != nil {
 		return err
 	}
-	if err := validUploadID(uploadID); err != nil {
+	if err := d.ValidateUploadID(uploadID); err != nil {
 		return err
 	}
 	unlock := d.coord.uploads.lock(uploadID)
@@ -425,7 +425,7 @@ func (d *Daos) ListParts(_ context.Context, input *s3.ListPartsInput) (s3respons
 	if err := d.bucketExists(bucket); err != nil {
 		return out, err
 	}
-	if err := validUploadID(uploadID); err != nil {
+	if err := d.ValidateUploadID(uploadID); err != nil {
 		return out, err
 	}
 	// The directory of the upload keeps its name until its parts are listed.
@@ -863,12 +863,9 @@ func mpHashDir(bucket, key string) string {
 	return objectPath(bucket, mpDirName+"/"+hex.EncodeToString(sum[:]))
 }
 
-func validUploadID(uploadID string) error {
-	id, err := uuid.Parse(uploadID)
-	if err != nil || id.String() != uploadID {
-		return s3err.GetNoSuchUploadErr(uploadID)
-	}
-	return nil
+// ValidateUploadID returns NoSuchUpload for an id that no upload can have.
+func (d *Daos) ValidateUploadID(uploadID string) error {
+	return backend.ValidateUUIDUploadID(uploadID)
 }
 
 func partOrder(parts []types.CompletedPart) error {

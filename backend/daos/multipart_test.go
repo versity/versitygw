@@ -459,3 +459,13 @@ func TestCompleteChecksObjectSize(t *testing.T) {
 		t.Fatalf("size = %d, want %d", *head.ContentLength, size)
 	}
 }
+
+func TestValidateUploadID(t *testing.T) {
+	d, _ := newTest(t)
+	if err := d.ValidateUploadID(startUpload(t, d, "obj").UploadId); err != nil {
+		t.Error(err)
+	}
+	if err := d.ValidateUploadID("no-upload"); !errors.Is(err, s3err.GetNoSuchUploadErr("no-upload")) {
+		t.Errorf("got %v", err)
+	}
+}

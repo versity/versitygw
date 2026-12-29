@@ -165,7 +165,7 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 	if strings.HasSuffix(key, "/") {
 		return out, s3err.GetAPIError(s3err.ErrDirectoryObjectContainsData)
 	}
-	if err := validUploadID(uploadID); err != nil {
+	if err := d.ValidateUploadID(uploadID); err != nil {
 		return out, err
 	}
 	if input.PartNumber == nil || *input.PartNumber < 1 || *input.PartNumber > maxPartNumber {
