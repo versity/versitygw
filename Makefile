@@ -167,6 +167,26 @@ test:
 rdmatest: $(VGWRDMA_WRAPPER_LIB) $(CUOBJCLIENT_WRAPPER_LIB) $(HOSTCLIENT_WRAPPER_LIB) $(RCSERVER_LIB)
 	$(GOTEST) -tags rdma ./...
 
+# Set DAOS_PREFIX if the DAOS client is not in the default path of the compiler.
+ifneq ($(DAOS_PREFIX),)
+DAOS_LIB := $(DAOS_PREFIX)/$(if $(wildcard $(DAOS_PREFIX)/lib64/libdfs.so),lib64,lib)
+DAOS_CFLAGS := -I$(DAOS_PREFIX)/include
+DAOS_LDFLAGS := -L$(DAOS_LIB) -Wl,-rpath,$(DAOS_LIB)
+endif
+DAOS_CGO := CGO_CFLAGS="$(DAOS_CFLAGS)" CGO_LDFLAGS="$(DAOS_LDFLAGS)"
+DAOS_RUN := $(DAOS_CGO) LD_LIBRARY_PATH="$(DAOS_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}"
+
+.PHONY: daostest
+daostest:
+	$(DAOS_RUN) DAOS_POOL= DAOS_CONT= $(GOTEST) -count=1 -timeout 180s -tags daos ./backend/daos ./cmd/internal/gwcli
+	$(DAOS_CGO) $(GOBUILD) -tags daos -o /dev/null ./cmd/versitygw
+
+# Not part of daostest. It needs DAOS_POOL, DAOS_CONT and a running daos_agent.
+.PHONY: daosxattr
+daosxattr:
+	$(DAOS_RUN) DAOS_POOL="$(DAOS_POOL)" DAOS_CONT="$(DAOS_CONT)" DAOS_SYS="$(DAOS_SYS)" \
+	$(GOTEST) -count=1 -timeout 180s -tags daos -run 'TestXattrSurvivesMove|TestServingPutReadsAttributes' ./backend/daos
+
 .PHONY: check
 check:
 # note this requires staticcheck be in your PATH:
