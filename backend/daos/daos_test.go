@@ -525,9 +525,6 @@ func TestDeleteKeepsImplicitParents(t *testing.T) {
 	if _, err := fs.Stat("bucket/a"); err != nil {
 		t.Fatalf("ancestor = %v", err)
 	}
-	if err := d.DeleteBucket(context.Background(), "bucket"); !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "bucket")) {
-		t.Fatalf("bucket = %v", err)
-	}
 	if err := fs.Mkdir("bucket/plain"); err != nil {
 		t.Fatal(err)
 	}

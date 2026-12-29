@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -535,5 +536,168 @@ func TestListObjectsWhileTheOwnerChanges(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// The directories of deleted keys do not keep a bucket. Anything else does, and
+// then they stay.
+func TestDeleteBucketWithEmptyDirectories(t *testing.T) {
+	for name, add := range map[string]func(t *testing.T, d *Daos, fs *Fake){
+		"nothing else":     func(*testing.T, *Daos, *Fake) {},
+		"object":           func(t *testing.T, d *Daos, _ *Fake) { put(t, d, "x/y/obj", "x", "", nil) },
+		"directory object": func(t *testing.T, d *Daos, _ *Fake) { put(t, d, "a/", "", "", nil) },
+		"upload":           func(t *testing.T, d *Daos, _ *Fake) { startUpload(t, d, "obj") },
+		"deleted object that is read": func(t *testing.T, d *Daos, _ *Fake) {
+			put(t, d, "obj", "x", "", nil)
+			out, err := d.GetObject(context.Background(), &s3.GetObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: backend.GetPtrFromString("obj")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { out.Body.Close() })
+			if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: backend.GetPtrFromString("bucket"), Key: backend.GetPtrFromString("obj")}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"other file": func(t *testing.T, _ *Daos, fs *Fake) {
+			if _, err := fs.Open("bucket/a/file", openCreate|openWrite); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"other temporary file": func(t *testing.T, _ *Daos, fs *Fake) {
+			if _, err := fs.Open("bucket/"+tmpDirName+"/file", openCreate|openWrite); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, fs := newTest(t)
+			put(t, d, "a/b/c", "x", "", nil)
+			if _, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+				Bucket: backend.GetPtrFromString("bucket"),
+				Key:    backend.GetPtrFromString("a/b/c"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			add(t, d, fs)
+			err := d.DeleteBucket(context.Background(), "bucket")
+			if name == "nothing else" {
+				if _, serr := fs.Stat("bucket"); err != nil || !errors.Is(serr, errNotExist) {
+					t.Errorf("deletion = %v, then stat = %v", err, serr)
+				}
+				return
+			}
+			wantNotEmpty(t, err)
+			if _, err := fs.Stat("bucket/a/b"); err != nil {
+				t.Errorf("the empty directory: %v", err)
+			}
+		})
+	}
+}
+
+// afterSearchFS calls hook once the directories of a bucket have been looked at.
+type afterSearchFS struct {
+	FS
+	hook func()
+}
+
+func (a *afterSearchFS) ReadDir(p string) ([]Info, error) {
+	if hook := a.hook; hook != nil && strings.HasSuffix(p, "/"+mpDirName) {
+		a.hook = nil
+		hook()
+	}
+	return a.FS.ReadDir(p)
+}
+
+// A directory can become an object, a file or a link right before it is removed.
+func TestDeleteBucketKeepsWhatReplacesADirectory(t *testing.T) {
+	for name, replace := range map[string]func(d *Daos, fs *Fake) error{
+		"object through a link":                  func(d *Daos, _ *Fake) error { return tryPut(d, "bucket", "alias/dir/", "") },
+		"object through a link to the directory": func(d *Daos, _ *Fake) error { return tryPut(d, "bucket", "short/", "") },
+		"file of another client": func(_ *Daos, fs *Fake) error {
+			if err := fs.Remove("target/dir", false); err != nil {
+				return err
+			}
+			_, err := fs.Open("target/dir", openCreate|openWrite)
+			return err
+		},
+		"link to another empty directory": func(d *Daos, fs *Fake) error {
+			if err := fs.Remove("target/dir", false); err != nil {
+				return err
+			}
+			if _, err := fs.Open("target/dir", openCreate|openWrite); err != nil {
+				return err
+			}
+			d.fs = &linkFS{FS: fs, link: "target/dir", target: "bucket/empty"}
+			return fs.Mkdir("bucket/empty")
+		},
+	} {
+		d, fs := newTest(t)
+		for _, dir := range []string{"target", "target/dir"} {
+			if err := fs.Mkdir(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		target := fs.root.kids["target"]
+		fs.root.kids["bucket"].kids["alias"] = target
+		fs.root.kids["bucket"].kids["short"] = target.kids["dir"]
+		hook := &afterSearchFS{FS: fs, hook: func() {
+			if err := replace(d, fs); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		}}
+		d.fs = hook
+		err := d.DeleteBucket(context.Background(), "target")
+		if !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "target")) || hook.hook != nil {
+			t.Errorf("%s: deletion = %v", name, err)
+		}
+		if _, err := fs.Stat("target/dir"); err != nil {
+			t.Errorf("%s: it is gone: %v", name, err)
+		}
+	}
+}
+
+// linkedTemporaryFS lists the temporary directory of the bucket as a link, after
+// the first look if late is set.
+type linkedTemporaryFS struct {
+	FS
+	late bool
+}
+
+func (l *linkedTemporaryFS) ReadDir(p string) ([]Info, error) {
+	ents, err := l.FS.ReadDir(p)
+	if p != "bucket" {
+		return ents, err
+	}
+	for i := range ents {
+		if ents[i].Name == tmpDirName && !l.late {
+			ents[i].IsLink, ents[i].IsDir = true, false
+		}
+	}
+	l.late = false
+	return ents, err
+}
+
+// If somebody has put a link in the place of the temporary directory, what it
+// leads to is not cleared.
+func TestDeleteBucketWithALinkedTemporaryDirectory(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		d, fs := newTest(t)
+		for _, dir := range []string{"bucket/empty", "other"} {
+			if err := fs.Mkdir(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tryPut(d, "other", "data/put-report", "x"); err != nil {
+			t.Fatal(err)
+		}
+		fs.root.kids["bucket"].kids[tmpDirName] = fs.root.kids["other"].kids["data"]
+		d.fs = &linkedTemporaryFS{FS: fs, late: late}
+		wantNotEmpty(t, d.DeleteBucket(context.Background(), "bucket"))
+		if body, err := tryRead(d, "other", "data/put-report"); err != nil || body != "x" {
+			t.Errorf("late %v: read %q, %v", late, body, err)
+		}
+		if _, err := fs.Stat("bucket/empty"); err != nil && !late {
+			t.Errorf("the empty directory: %v", err)
+		}
 	}
 }

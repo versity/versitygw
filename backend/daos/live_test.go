@@ -211,6 +211,12 @@ func TestLiveDeleteKeepsImplicitParents(t *testing.T) {
 			t.Fatalf("%s = %+v %v", p, info, err)
 		}
 	}
+	if err := be.DeleteBucket(ctx, bucket); err != nil {
+		t.Fatalf("deletion of the bucket: %v", err)
+	}
+	if _, err := fs.Stat(bucket); !errors.Is(err, errNotExist) {
+		t.Fatalf("the bucket after its deletion: %v", err)
+	}
 }
 
 func TestLiveGetReadsTheWrittenObject(t *testing.T) {

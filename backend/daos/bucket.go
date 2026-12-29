@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -153,23 +154,23 @@ func (d *Daos) DeleteBucket(_ context.Context, bucket string) error {
 	gate := d.coord.bucketLock(bucket)
 	gate.Lock()
 	defer gate.Unlock()
-	// Through a link, an operation in another bucket can have moved an object
-	// of this one aside.
-	defer d.coord.ns.shareAll()()
 	if err := d.bucketExists(bucket); err != nil {
 		return err
 	}
+	if err := d.removeEmptyDirs(bucket); err != nil {
+		return err
+	}
+	// Through a link, an operation in another bucket can have moved an object
+	// of this one aside.
+	defer d.coord.ns.shareAll()()
 	ents, err := d.fs.ReadDir(bucket)
 	if err != nil {
 		return mapFS(err)
 	}
 	for _, ent := range ents {
-		// The walker skips the temporary root case-insensitively, so
-		// match that here: any case variant of the name is temporary.
-		if strings.EqualFold(ent.Name, tmpDirName) {
-			continue
+		if !ent.IsDir || ent.Name != tmpDirName {
+			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 		}
-		return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 	}
 	if err := d.clearTemporary(bucket); err != nil {
 		return err
@@ -183,28 +184,141 @@ func (d *Daos) DeleteBucket(_ context.Context, bucket string) error {
 	return nil
 }
 
-func (d *Daos) clearTemporary(bucket string) error {
-	if err := d.refuseUploads(bucket); err != nil {
+// removeEmptyDirs removes the directories of a bucket that has nothing else in
+// it. A DELETE leaves those of its key, and no listing shows them.
+func (d *Daos) removeEmptyDirs(bucket string) error {
+	dirs, err := d.emptyDirs(bucket)
+	if err != nil || len(dirs) == 0 {
 		return err
 	}
-	tmp := objectPath(bucket, tmpDirName)
-	ents, err := d.fs.ReadDir(tmp)
+	// Do not start if the bucket has to stay.
+	if _, err := d.temporary(bucket); err != nil {
+		return err
+	}
+	// Other requests wait for a batch, so keep it short.
+	for batch := range slices.Chunk(dirs, 64) {
+		if err := d.removeDirs(bucket, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emptyDirs returns the directories below dir, each after those in it. It fails
+// with ErrBucketNotEmpty if there is anything else.
+func (d *Daos) emptyDirs(dir string) ([]string, error) {
+	ents, err := d.fs.ReadDir(dir)
+	if errors.Is(err, errNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, mapFS(err)
+	}
+	bucket, _, below := strings.Cut(dir, "/")
+	var dirs []string
+	for _, ent := range ents {
+		if !ent.IsDir {
+			return nil, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+		}
+		if !below && ent.Name == tmpDirName {
+			continue
+		}
+		sub := path.Join(dir, ent.Name)
+		if err := d.refuseObject(bucket, sub); err != nil {
+			return nil, err
+		}
+		more, err := d.emptyDirs(sub)
+		if err != nil {
+			return nil, err
+		}
+		dirs = append(append(dirs, more...), sub)
+	}
+	return dirs, nil
+}
+
+// refuseObject fails with ErrBucketNotEmpty if a directory was stored as an
+// object.
+func (d *Daos) refuseObject(bucket, dir string) error {
+	_, err := d.xattr(dir, attrPacked)
 	if errors.Is(err, errNotExist) {
 		return nil
 	}
 	if err != nil {
 		return mapFS(err)
 	}
+	return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+}
+
+// removeDirs removes directories that were empty a moment ago. Through a link,
+// a request for another bucket can be storing an object in one of them, or have
+// moved the only one aside to replace it. So wait for those requests, and look
+// again. deleteDirectory tells what dfuse can still change after that.
+func (d *Daos) removeDirs(bucket string, dirs []string) error {
+	defer d.coord.ns.shareAll()()
+	for _, dir := range dirs {
+		info, err := kind(d.fs, dir)
+		if errors.Is(err, errNotExist) {
+			continue
+		}
+		if err != nil {
+			return mapFS(err)
+		}
+		if !info.IsDir {
+			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+		}
+		if err := d.refuseObject(bucket, dir); err != nil {
+			return err
+		}
+		if err := d.removeEmpty(bucket, dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Daos) clearTemporary(bucket string) error {
+	paths, err := d.temporary(bucket)
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		if err := d.removeEmpty(bucket, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// temporary returns the paths of the temporary directory of a bucket, in the
+// order to remove them. It fails with ErrBucketNotEmpty if an upload is open, if
+// a file is still needed, or if there is anything else.
+func (d *Daos) temporary(bucket string) ([]string, error) {
+	dirs, err := d.uploadDirs(bucket)
+	if err != nil {
+		return nil, err
+	}
+	tmp := objectPath(bucket, tmpDirName)
+	ents, err := d.fs.ReadDir(tmp)
+	if errors.Is(err, errNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, mapFS(err)
+	}
 	var left, names []string
 	for _, ent := range ents {
-		if !ent.IsDir && (strings.HasPrefix(ent.Name, "put-") || strings.HasPrefix(ent.Name, "retire-") || strings.HasPrefix(ent.Name, "op-")) {
-			left, names = append(left, path.Join(tmp, ent.Name)), append(names, ent.Name)
+		if ent.IsDir && ent.Name == path.Base(mpDirName) {
+			continue
 		}
+		if ent.IsDir || !strings.HasPrefix(ent.Name, "put-") && !strings.HasPrefix(ent.Name, "retire-") && !strings.HasPrefix(ent.Name, "op-") {
+			return nil, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+		}
+		left, names = append(left, path.Join(tmp, ent.Name)), append(names, ent.Name)
 	}
 	// Files of an operation that did not finish, or of an object that a GET
 	// still reads, keep the bucket.
 	if len(left) > 0 && d.coord.bucketHeld(bucket, names...) {
-		return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+		return nil, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 	}
 	for _, p := range left {
 		if !strings.HasPrefix(path.Base(p), "retire-") {
@@ -212,44 +326,39 @@ func (d *Daos) clearTemporary(bucket string) error {
 		}
 		info, err := kind(d.fs, p)
 		if err != nil && !errors.Is(err, errNotExist) {
-			return mapFS(err)
+			return nil, mapFS(err)
 		}
 		if err == nil && d.coord.hasReaders(info.ID) {
-			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+			return nil, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 		}
 	}
-	for _, p := range left {
-		if err := d.removeEmpty(bucket, p); err != nil {
-			return err
-		}
-	}
-	return d.removeEmpty(bucket, tmp)
+	return append(append(dirs, left...), tmp), nil
 }
 
-func (d *Daos) refuseUploads(bucket string) error {
+// uploadDirs returns the directories for uploads of a bucket. It fails with
+// ErrBucketNotEmpty if there is an upload in one.
+func (d *Daos) uploadDirs(bucket string) ([]string, error) {
 	mp := objectPath(bucket, mpDirName)
 	hashes, err := d.fs.ReadDir(mp)
 	if errors.Is(err, errNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return mapFS(err)
+		return nil, mapFS(err)
 	}
+	var dirs []string
 	for _, hash := range hashes {
-		kids, err := d.fs.ReadDir(path.Join(mp, hash.Name))
+		dir := path.Join(mp, hash.Name)
+		kids, err := d.fs.ReadDir(dir)
 		if err != nil {
-			return mapFS(err)
+			return nil, mapFS(err)
 		}
 		if len(kids) > 0 {
-			return s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
+			return nil, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, bucket)
 		}
+		dirs = append(dirs, dir)
 	}
-	for _, hash := range hashes {
-		if err := d.removeEmpty(bucket, path.Join(mp, hash.Name)); err != nil {
-			return err
-		}
-	}
-	return d.removeEmpty(bucket, mp)
+	return append(dirs, mp), nil
 }
 
 func (d *Daos) removeEmpty(bucket, p string) error {

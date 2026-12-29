@@ -2207,30 +2207,66 @@ func TestPutToABucketThatIsDeletedMeanwhile(t *testing.T) {
 	}
 }
 
+// lookedFS closes looked once somebody has read the directory.
+type lookedFS struct {
+	FS
+	dir    string
+	looked chan struct{}
+	once   sync.Once
+}
+
+func (l *lookedFS) ReadDir(p string) ([]Info, error) {
+	ents, err := l.FS.ReadDir(p)
+	if p == l.dir {
+		l.once.Do(func() { close(l.looked) })
+	}
+	return ents, err
+}
+
 // Through a link, an overwrite in one bucket can move the only object of
-// another one aside. That bucket is not empty in the meantime.
+// another one aside. That bucket is not empty in the meantime, and neither is
+// the directory of the object.
 func TestBucketDeletionDuringAnOverwriteFromAnotherBucket(t *testing.T) {
-	d, fs := newTest(t)
-	if err := fs.Mkdir("target"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tryPut(d, "target", "obj", "old"); err != nil {
-		t.Fatal(err)
-	}
-	fs.root.kids["bucket"].kids["alias"] = fs.root.kids["target"]
-	done := make(chan error, 1)
-	d.fs = &retireHookFS{FS: fs, hook: func() {
-		go func() { done <- d.DeleteBucket(context.Background(), "target") }()
-		time.Sleep(100 * time.Millisecond)
-	}}
-	if err := tryPut(d, "bucket", "alias/obj", "new"); err != nil {
-		t.Errorf("the overwrite: %v", err)
-	}
-	if err := <-done; !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "target")) {
-		t.Errorf("the bucket deletion: %v", err)
-	}
-	if body, err := tryRead(d, "target", "obj"); err != nil || body != "new" {
-		t.Errorf("read %q, %v", body, err)
+	for _, tt := range []struct{ obj, linked, key string }{
+		{"obj", "", "alias/obj"},
+		{"dir/obj", "", "alias/dir/obj"},
+		{"dir/obj", "dir", "alias/obj"},
+	} {
+		d, fs := newTest(t)
+		if err := fs.Mkdir("target"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tryPut(d, "target", tt.obj, "old"); err != nil {
+			t.Fatal(err)
+		}
+		linked := fs.root.kids["target"]
+		if tt.linked != "" {
+			linked = linked.kids[tt.linked]
+		}
+		fs.root.kids["bucket"].kids["alias"] = linked
+		dir := fs.root.kids["target"].kids["dir"]
+		done, looked := make(chan error, 1), make(chan struct{})
+		d.fs = &retireHookFS{FS: &lookedFS{FS: fs, dir: clean("target/" + pathDir(tt.obj)), looked: looked}, hook: func() {
+			go func() { done <- d.DeleteBucket(context.Background(), "target") }()
+			select {
+			case <-looked:
+				time.Sleep(100 * time.Millisecond) // for a deletion that does not wait
+			case <-time.After(5 * time.Second):
+				t.Errorf("%+v: the deletion did not look at the directory", tt)
+			}
+		}}
+		if err := tryPut(d, "bucket", tt.key, "new"); err != nil {
+			t.Errorf("%+v: the overwrite: %v", tt, err)
+		}
+		if err := <-done; !errors.Is(err, s3err.GetBucketErr(s3err.ErrBucketNotEmpty, "target")) {
+			t.Errorf("%+v: the bucket deletion: %v", tt, err)
+		}
+		if body, err := tryRead(d, "target", tt.obj); err != nil || body != "new" {
+			t.Errorf("%+v: read %q, %v", tt, body, err)
+		}
+		if fs.root.kids["target"].kids["dir"] != dir {
+			t.Errorf("%+v: the directory was removed", tt)
+		}
 	}
 }
 
