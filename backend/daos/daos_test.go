@@ -566,17 +566,40 @@ func TestDeleteKeepsExplicitDirectory(t *testing.T) {
 	}
 }
 
-func TestSuffixRangeOnEmptyObjectIsInvalid(t *testing.T) {
+func TestGetRanges(t *testing.T) {
 	d, _ := newTest(t)
+	put(t, d, "obj", "0123456789", "", nil)
 	put(t, d, "empty", "", "", nil)
-	rng := "bytes=-1"
-	_, err := d.GetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: backend.GetPtrFromString("bucket"),
-		Key:    backend.GetPtrFromString("empty"),
-		Range:  &rng,
-	})
-	if !errors.Is(err, s3err.GetAPIError(s3err.ErrInvalidRange)) {
-		t.Fatalf("range = %v", err)
+	get := func(key, spec string) (*s3.GetObjectOutput, error) {
+		return d.GetObject(context.Background(), &s3.GetObjectInput{
+			Bucket: backend.GetPtrFromString("bucket"),
+			Key:    &key,
+			Range:  &spec,
+		})
+	}
+	for _, tt := range []struct{ key, spec, body, contentRange string }{
+		{"obj", "bytes=2-4", "234", "bytes 2-4/10"},
+		{"obj", "bytes=4-", "456789", "bytes 4-9/10"},
+		{"obj", "bytes=-3", "789", "bytes 7-9/10"},
+		{"obj", "bytes=8-20", "89", "bytes 8-9/10"},
+		// These are ignored.
+		{"obj", "bytes=5-2", "0123456789", ""},
+		{"obj", "2-4", "0123456789", ""},
+		{"empty", "bytes=-1", "", ""},
+	} {
+		out, err := get(tt.key, tt.spec)
+		if err != nil {
+			t.Errorf("%s of %s: %v", tt.spec, tt.key, err)
+			continue
+		}
+		body, err := io.ReadAll(out.Body)
+		out.Body.Close()
+		if err != nil || string(body) != tt.body || awsString(out.ContentRange) != tt.contentRange {
+			t.Errorf("%s of %s: body %q, range %q, %v", tt.spec, tt.key, body, awsString(out.ContentRange), err)
+		}
+	}
+	if _, err := get("obj", "bytes=10-"); !errors.Is(err, s3err.GetInvalidRangeErr("bytes=10-", 10)) {
+		t.Errorf("range after the end: %v", err)
 	}
 }
 

@@ -315,3 +315,37 @@ func TestDirectoryReplaceClearsTags(t *testing.T) {
 		t.Fatalf("tags = %v", got)
 	}
 }
+
+func TestUploadPartCopyRanges(t *testing.T) {
+	d, _ := newTest(t)
+	put(t, d, "src", "abcdefghij", "", nil)
+	id := startUpload(t, d, "joined").UploadId
+	copyRange := func(spec string) error {
+		_, err := d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+			Bucket:          backend.GetPtrFromString("bucket"),
+			Key:             backend.GetPtrFromString("joined"),
+			UploadId:        &id,
+			PartNumber:      int32ptr(1),
+			CopySource:      backend.GetPtrFromString("bucket/src"),
+			CopySourceRange: &spec,
+		})
+		return err
+	}
+	if err := copyRange("bytes=3-15"); !errors.Is(err, s3err.GetInvalidArgExceedingRange(10)) {
+		t.Errorf("range that ends after the source: %v", err)
+	}
+	if err := copyRange("bytes=-3"); !errors.Is(err, s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=-3")) {
+		t.Errorf("suffix: %v", err)
+	}
+	if err := copyRange("bytes=7-"); err != nil {
+		t.Fatal(err)
+	}
+	parts, err := d.ListParts(context.Background(), &s3.ListPartsInput{
+		Bucket:   backend.GetPtrFromString("bucket"),
+		Key:      backend.GetPtrFromString("joined"),
+		UploadId: &id,
+	})
+	if err != nil || len(parts.Parts) != 1 || parts.Parts[0].ETag != `"857c4402ad934005eae4638a93812bf7"` { // of "hij"
+		t.Errorf("parts %+v, %v", parts.Parts, err)
+	}
+}

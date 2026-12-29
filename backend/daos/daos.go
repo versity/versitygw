@@ -209,7 +209,7 @@ func (d *Daos) GetObject(_ context.Context, input *s3.GetObjectInput) (*s3.GetOb
 		release()
 		return nil, err
 	}
-	start, length, ranged, err := objectRange(input.Range, info.Size)
+	start, length, ranged, err := backend.ParseObjectRange(info.Size, awsString(input.Range))
 	if err != nil {
 		release()
 		return nil, err
@@ -1130,59 +1130,4 @@ func awsString(v *string) string {
 		return ""
 	}
 	return *v
-}
-
-func objectRange(spec *string, size int64) (int64, int64, bool, error) {
-	if spec == nil || *spec == "" {
-		return 0, size, false, nil
-	}
-	if size == 0 {
-		return 0, 0, false, s3err.GetAPIError(s3err.ErrInvalidRange)
-	}
-	raw := strings.TrimPrefix(*spec, "bytes=")
-	startText, endText, ok := strings.Cut(raw, "-")
-	if !ok {
-		return 0, 0, false, s3err.GetAPIError(s3err.ErrInvalidRange)
-	}
-	var start, end int64
-	if startText == "" {
-		n, err := parseInt(endText)
-		if err != nil || n <= 0 {
-			return 0, 0, false, s3err.GetAPIError(s3err.ErrInvalidRange)
-		}
-		if n > size {
-			n = size
-		}
-		return size - n, n, true, nil
-	}
-	var err error
-	start, err = parseInt(startText)
-	if err != nil || start < 0 || start >= size {
-		return 0, 0, false, s3err.GetAPIError(s3err.ErrInvalidRange)
-	}
-	end = size - 1
-	if endText != "" {
-		end, err = parseInt(endText)
-		if err != nil || end < start {
-			return 0, 0, false, s3err.GetAPIError(s3err.ErrInvalidRange)
-		}
-		if end >= size {
-			end = size - 1
-		}
-	}
-	return start, end - start + 1, true, nil
-}
-
-func parseInt(s string) (int64, error) {
-	var n int64
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return 0, fmt.Errorf("bad int")
-		}
-		n = n*10 + int64(c-'0')
-	}
-	if s == "" {
-		return 0, fmt.Errorf("empty")
-	}
-	return n, nil
 }

@@ -207,16 +207,18 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 	if err != nil {
 		return out, err
 	}
+	start, length, err := backend.ParseCopySourceRange(info.Size, awsString(input.CopySourceRange))
+	if err != nil {
+		return out, err
+	}
+	// The length of a range without an end is one too many.
+	length = min(length, info.Size-start)
 	if err := backend.EvaluatePreconditions(srcETag, time.Unix(info.Mtime, 0).UTC(), backend.PreConditions{
 		IfMatch:       input.CopySourceIfMatch,
 		IfNoneMatch:   input.CopySourceIfNoneMatch,
 		IfModSince:    input.CopySourceIfModifiedSince,
 		IfUnmodeSince: input.CopySourceIfUnmodifiedSince,
 	}); err != nil {
-		return out, err
-	}
-	start, length, _, err := objectRange(input.CopySourceRange, info.Size)
-	if err != nil {
 		return out, err
 	}
 	stored, err := d.loadChecksumsAt(uploadDir)
