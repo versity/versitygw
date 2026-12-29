@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -347,5 +348,45 @@ func TestUploadPartCopyRanges(t *testing.T) {
 	})
 	if err != nil || len(parts.Parts) != 1 || parts.Parts[0].ETag != `"857c4402ad934005eae4638a93812bf7"` { // of "hij"
 		t.Errorf("parts %+v, %v", parts.Parts, err)
+	}
+}
+
+func TestCopySourceConditions(t *testing.T) {
+	d, _ := newTest(t)
+	etag := strings.Trim(put(t, d, "src", "data", "", nil), `"`)
+	want := s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfNoneMatch)
+	_, err := d.CopyObject(context.Background(), s3response.CopyObjectInput{
+		Bucket:                backend.GetPtrFromString("bucket"),
+		Key:                   backend.GetPtrFromString("dst"),
+		CopySource:            backend.GetPtrFromString("bucket/src"),
+		CopySourceIfNoneMatch: &etag,
+	})
+	if !errors.Is(err, want) {
+		t.Errorf("copy = %v", err)
+	}
+	id := startUpload(t, d, "joined").UploadId
+	_, err = d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+		Bucket:                backend.GetPtrFromString("bucket"),
+		Key:                   backend.GetPtrFromString("joined"),
+		UploadId:              &id,
+		PartNumber:            int32ptr(1),
+		CopySource:            backend.GetPtrFromString("bucket/src"),
+		CopySourceIfNoneMatch: &etag,
+	})
+	if !errors.Is(err, want) {
+		t.Errorf("part copy = %v", err)
+	}
+	// The range is checked first.
+	_, err = d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+		Bucket:                backend.GetPtrFromString("bucket"),
+		Key:                   backend.GetPtrFromString("joined"),
+		UploadId:              &id,
+		PartNumber:            int32ptr(1),
+		CopySource:            backend.GetPtrFromString("bucket/src"),
+		CopySourceRange:       backend.GetPtrFromString("bytes=1-4"),
+		CopySourceIfNoneMatch: &etag,
+	})
+	if !errors.Is(err, s3err.GetInvalidArgExceedingRange(4)) {
+		t.Errorf("part copy with a bad range = %v", err)
 	}
 }

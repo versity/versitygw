@@ -84,7 +84,7 @@ func (d *Daos) CopyObject(_ context.Context, input s3response.CopyObjectInput) (
 	if err != nil {
 		return out, err
 	}
-	if err := backend.EvaluatePreconditions(srcETag, time.Unix(info.Mtime, 0).UTC(), backend.PreConditions{
+	if err := backend.EvaluateCopySourcePreconditions(srcETag, time.Unix(info.Mtime, 0).UTC(), backend.PreConditions{
 		IfMatch:       input.CopySourceIfMatch,
 		IfNoneMatch:   input.CopySourceIfNoneMatch,
 		IfModSince:    input.CopySourceIfModifiedSince,
@@ -213,7 +213,7 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 	}
 	// The length of a range without an end is one too many.
 	length = min(length, info.Size-start)
-	if err := backend.EvaluatePreconditions(srcETag, time.Unix(info.Mtime, 0).UTC(), backend.PreConditions{
+	if err := backend.EvaluateCopySourcePreconditions(srcETag, time.Unix(info.Mtime, 0).UTC(), backend.PreConditions{
 		IfMatch:       input.CopySourceIfMatch,
 		IfNoneMatch:   input.CopySourceIfNoneMatch,
 		IfModSince:    input.CopySourceIfModifiedSince,
