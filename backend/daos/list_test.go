@@ -357,3 +357,24 @@ func TestListingWhenAFileReplacesADirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestListReturnsTheOwner(t *testing.T) {
+	d := NewWithFS(NewFake())
+	if err := d.CreateBucket(ownerCtx("alice"), &s3.CreateBucketInput{Bucket: backend.GetPtrFromString("bucket")}, []byte(`{"Owner":"alice"}`)); err != nil {
+		t.Fatal(err)
+	}
+	put(t, d, "obj", "x", "", nil)
+	for _, fetch := range []bool{false, true} {
+		got, err := d.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+			Bucket:     backend.GetPtrFromString("bucket"),
+			FetchOwner: &fetch,
+		})
+		if err != nil || len(got.Contents) != 1 {
+			t.Fatalf("listed %d objects, %v", len(got.Contents), err)
+		}
+		owner := got.Contents[0].Owner
+		if fetch != (owner != nil) || fetch && awsString(owner.ID) != "alice" {
+			t.Errorf("FetchOwner %v: %+v", fetch, owner)
+		}
+	}
+}

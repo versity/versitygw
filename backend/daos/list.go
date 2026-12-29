@@ -25,6 +25,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/s3response"
 	"golang.org/x/sync/errgroup"
@@ -84,7 +85,24 @@ func (d *Daos) walk(ctx context.Context, bucket, prefix, delim, marker string, m
 	if err := d.bucketExists(bucket); err != nil {
 		return backend.WalkResults{}, err
 	}
-	getObj := d.fileToObj(bucket, prefix, delim, max, fetchOwner)
+	var owner *types.Owner
+	if fetchOwner {
+		// DeleteBucket and ChangeBucketOwner wait, so that the bucket still has
+		// this owner when its objects are listed.
+		gate := d.coord.bucketLock(bucket)
+		gate.RLock()
+		defer gate.RUnlock()
+		raw, err := d.xattr(bucket, attrACL)
+		if err != nil && !errors.Is(err, errNotExist) {
+			return backend.WalkResults{}, mapFS(err)
+		}
+		acl, err := auth.ParseACL(raw)
+		if err != nil {
+			return backend.WalkResults{}, err
+		}
+		owner = &types.Owner{ID: &acl.Owner}
+	}
+	getObj := d.fileToObj(bucket, prefix, delim, max, owner)
 	results, err := backend.Walk(ctx, bucketFS{dfs: d.fs, coord: d.coord, bucket: bucket}, prefix, delim, marker, max, getObj.get, backend.SkipDirs{Root: []string{tmpDirName}})
 	getObj.Release()
 	if err != nil {
@@ -93,14 +111,14 @@ func (d *Daos) walk(ctx context.Context, bucket, prefix, delim, marker string, m
 	return results, nil
 }
 
-func (d *Daos) fileToObj(bucket, prefix, delim string, max int32, fetchOwner bool) *objResolver {
+func (d *Daos) fileToObj(bucket, prefix, delim string, max int32, owner *types.Owner) *objResolver {
 	return &objResolver{
 		d:      d,
 		bucket: bucket,
 		prefix: prefix,
 		delim:  delim,
 		left:   int(max),
-		owner:  fetchOwner,
+		owner:  owner,
 	}
 }
 
@@ -112,7 +130,7 @@ type objResolver struct {
 	prefix     string
 	delim      string
 	left       int // how many objects the page can still take
-	owner      bool
+	owner      *types.Owner
 	cachedPath string
 	cachedOpen Object
 	watch      *watch             // of the cached parent
@@ -256,10 +274,7 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 		LastModified: &mod,
 		Size:         &size,
 		StorageClass: types.ObjectStorageClassStandard,
-	}
-	if r.owner {
-		id := ""
-		out.Owner = &types.Owner{ID: &id}
+		Owner:        r.owner,
 	}
 	r.left--
 	return out, nil

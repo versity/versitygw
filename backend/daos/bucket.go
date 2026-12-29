@@ -375,6 +375,9 @@ func (d *Daos) ListBucketsAndOwners(context.Context) ([]s3response.Bucket, error
 }
 
 func (d *Daos) ChangeBucketOwner(ctx context.Context, bucket, owner string) error {
+	gate := d.coord.bucketLock(bucket)
+	gate.Lock()
+	defer gate.Unlock()
 	if err := d.bucketExists(bucket); err != nil {
 		return err
 	}

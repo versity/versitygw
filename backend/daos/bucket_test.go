@@ -481,3 +481,59 @@ func TestListVisibleBuckets(t *testing.T) {
 		}
 	}
 }
+
+// An object is not listed with the owner that its bucket had before.
+func TestListObjectsWhileTheOwnerChanges(t *testing.T) {
+	for name, change := range map[string]func(d *Daos, acl []byte) error{
+		"another bucket": func(d *Daos, acl []byte) error {
+			if err := d.DeleteBucket(context.Background(), "bucket"); err != nil {
+				return err
+			}
+			return d.CreateBucket(ownerCtx("bob"), &s3.CreateBucketInput{Bucket: backend.GetPtrFromString("bucket")}, acl)
+		},
+		"another owner": func(d *Daos, _ []byte) error {
+			return d.ChangeBucketOwner(context.Background(), "bucket", "bob")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			alice, err := json.Marshal(auth.ACL{Owner: "alice"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bob, err := json.Marshal(auth.ACL{Owner: "bob"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := NewWithFS(NewFake())
+			if err := d.CreateBucket(ownerCtx("alice"), &s3.CreateBucketInput{Bucket: backend.GetPtrFromString("bucket")}, alice); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			hook := &aclHookFS{FS: d.fs, hook: func() {
+				go func() {
+					err := change(d, bob)
+					if err == nil {
+						err = tryPut(d, "bucket", "obj", "x")
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					done <- err
+				case <-time.After(200 * time.Millisecond):
+				}
+			}}
+			d.fs = hook
+			got, err := d.ListObjects(context.Background(), &s3.ListObjectsInput{Bucket: backend.GetPtrFromString("bucket")})
+			if err != nil || len(got.Contents) != 0 {
+				t.Errorf("listed %+v, %v", got.Contents, err)
+			}
+			if hook.hook != nil {
+				t.Fatal("the owner was not looked up")
+			}
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
