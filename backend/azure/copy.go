@@ -115,8 +115,8 @@ func (az *Azure) serverSideCopyObject(
 
 	// Copy Blob reads absent x-ms-meta-* headers as "inherit the source
 	// metadata", so an empty opts.Metadata cannot express "no metadata". When
-	// filtering empties the set, the destination metadata has to be cleared
-	// after the copy instead.
+	// replacement or filtering leaves the set empty, clear the destination
+	// metadata after the copy.
 	clearMetadata := false
 
 	if input.MetadataDirective == types.MetadataDirectiveReplace {
@@ -131,6 +131,7 @@ func (az *Azure) serverSideCopyObject(
 			meta[string(keyWebsiteRedirect)] = *input.WebsiteRedirectLocation
 		}
 		opts.Metadata = parseMetadata(meta)
+		clearMetadata = len(meta) == 0
 	} else {
 		// MetadataDirective COPY: StartCopyFromURL would otherwise copy the
 		// source blob's metadata verbatim, including internal keys such as

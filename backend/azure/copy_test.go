@@ -20,11 +20,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3response"
 )
 
@@ -182,5 +187,61 @@ func TestDeleteUncopiedMetadata(t *testing.T) {
 	}
 	if !maps.Equal(meta, want) {
 		t.Fatalf("copied metadata = %v, want %v", meta, want)
+	}
+}
+
+func TestServerSideCopyMetadata(t *testing.T) {
+	bucket, key := "dest-bucket", "dest-key"
+	owner := "source"
+	for _, tc := range []struct {
+		name      string
+		directive types.MetadataDirective
+		metadata  map[string]string
+		want      string
+	}{
+		{"nil replacement", types.MetadataDirectiveReplace, nil, ""},
+		{"empty replacement", types.MetadataDirectiveReplace, map[string]string{}, ""},
+		{"explicit replacement", types.MetadataDirectiveReplace, map[string]string{"owner": "new"}, "new"},
+		{"default copy", "", nil, owner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dest atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Header.Get("x-ms-copy-source") != "":
+					// Copy Blob inherits source metadata when no replacement headers are sent.
+					value := r.Header.Get("x-ms-meta-owner")
+					if value == "" {
+						value = owner
+					}
+					dest.Store(value)
+					w.Header().Set("x-ms-copy-status", "success")
+					w.WriteHeader(http.StatusAccepted)
+				case r.Method == http.MethodPut && r.URL.Query().Get("comp") == "metadata":
+					dest.Store(r.Header.Get("x-ms-meta-owner"))
+				}
+			}))
+			defer srv.Close()
+			az := testSharedKeyAzure(t)
+			client, err := azblob.NewClientWithNoCredential(srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			az.client = client
+			dst, err := az.getBlobClient(bucket, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			props := &blob.GetPropertiesResponse{Metadata: map[string]*string{"owner": &owner}}
+			_, err = az.serverSideCopyObject(context.Background(), s3response.CopyObjectInput{
+				Bucket: &bucket, Key: &key, MetadataDirective: tc.directive, Metadata: tc.metadata,
+			}, "src-bucket", "src-key", dst, nil, props)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := dest.Load(); got != tc.want {
+				t.Errorf("destination owner = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

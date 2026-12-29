@@ -1234,8 +1234,9 @@ func CopyObject_default_content_type_with_replace_metadata(s *S3Conf) error {
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
 		srcObj, dstObj := "source-object", "destination-object"
 		_, err := putObjectWithData(1, &s3.PutObjectInput{
-			Bucket: &bucket,
-			Key:    &srcObj,
+			Bucket:   &bucket,
+			Key:      &srcObj,
+			Metadata: map[string]string{"owner": "source"},
 		}, s3client)
 		if err != nil {
 			return err
@@ -1264,6 +1265,9 @@ func CopyObject_default_content_type_with_replace_metadata(s *S3Conf) error {
 			return err
 		}
 
+		if len(res.Metadata) != 0 {
+			return fmt.Errorf("expected empty metadata, instead got %v", res.Metadata)
+		}
 		if getString(res.ContentType) != defaultContentType {
 			return fmt.Errorf("expected default %s Content-Type, instead got %s", defaultContentType, getString(res.ContentType))
 		}
