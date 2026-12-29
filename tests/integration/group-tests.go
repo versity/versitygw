@@ -714,6 +714,8 @@ func TestAbortMultipartUpload(ts *TestState) {
 	ts.Run(AbortMultipartUpload_incorrect_object_key)
 	ts.Run(AbortMultipartUpload_success)
 	ts.Run(AbortMultipartUpload_success_status_code)
+	ts.Run(AbortMultipartUpload_keeps_existing_object)
+	ts.Run(AbortMultipartUpload_parts_not_in_next_upload)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time_date_formats)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time_invalid_date_first)
@@ -3881,6 +3883,8 @@ func GetIntTests() IntTests {
 		"AbortMultipartUpload_incorrect_object_key":                                        AbortMultipartUpload_incorrect_object_key,
 		"AbortMultipartUpload_success":                                                     AbortMultipartUpload_success,
 		"AbortMultipartUpload_success_status_code":                                         AbortMultipartUpload_success_status_code,
+		"AbortMultipartUpload_keeps_existing_object":                                       AbortMultipartUpload_keeps_existing_object,
+		"AbortMultipartUpload_parts_not_in_next_upload":                                    AbortMultipartUpload_parts_not_in_next_upload,
 		"AbortMultipartUpload_if_match_initiated_time":                                     AbortMultipartUpload_if_match_initiated_time,
 		"AbortMultipartUpload_if_match_initiated_time_date_formats":                        AbortMultipartUpload_if_match_initiated_time_date_formats,
 		"AbortMultipartUpload_if_match_initiated_time_invalid_date_first":                  AbortMultipartUpload_if_match_initiated_time_invalid_date_first,

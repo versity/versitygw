@@ -6018,6 +6018,43 @@ func completeMp(client *s3.Client, bucket, key, uploadId string, parts []types.P
 	})
 }
 
+// abortMp aborts the multipart upload
+func abortMp(client *s3.Client, bucket, key, uploadId string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	_, err := client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+		Bucket:   &bucket,
+		Key:      &key,
+		UploadId: &uploadId,
+	})
+	return err
+}
+
+// checkObjectBody checks that the object is stored with the given content
+func checkObjectBody(client *s3.Client, bucket, key string, want []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	out, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	if err != nil {
+		return err
+	}
+	defer out.Body.Close()
+
+	got, err := io.ReadAll(out.Body)
+	if err != nil {
+		return fmt.Errorf("read the object: %w", err)
+	}
+	if !bytes.Equal(got, want) {
+		return fmt.Errorf("expected the object to have the %d bytes written, instead got %d other bytes",
+			len(want), len(got))
+	}
+
+	return nil
+}
+
 // getPart sends a GetPart request and reads the part it returns
 func getPart(client *s3.Client, input *s3.GetPartInput, optFns ...func(*s3.Options)) (*s3.GetPartOutput, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
