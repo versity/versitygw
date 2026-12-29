@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -438,6 +439,45 @@ func TestFailedCreateBucket(t *testing.T) {
 		}
 		if body, err := tryRead(d, name, "obj"); err != nil || body != tt.want {
 			t.Errorf("%s: read %q, %v", tt.title, body, err)
+		}
+	}
+}
+
+func TestListVisibleBuckets(t *testing.T) {
+	d := NewWithFS(NewFake())
+	for name, owner := range map[string]string{"first": "alice", "hidden": "bob", "shared": "bob", "unseen": "bob"} {
+		acl, err := json.Marshal(auth.ACL{Owner: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CreateBucket(ownerCtx(owner), &s3.CreateBucketInput{Bucket: &name}, acl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		max   int32
+		names []string
+		token string
+	}{
+		{1, []string{"first"}, "first"},
+		{2, []string{"first", "shared"}, ""}, // nothing else is visible
+	} {
+		got, err := d.ListBuckets(context.Background(), s3response.ListBucketsInput{
+			Owner:      "alice",
+			MaxBuckets: tt.max,
+			IsVisible: func(_ context.Context, bucket string, _ []byte) (bool, error) {
+				return bucket == "shared", nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, b := range got.Buckets.Bucket {
+			names = append(names, b.Name)
+		}
+		if !slices.Equal(names, tt.names) || got.ContinuationToken != tt.token {
+			t.Errorf("page of %d: %q, token %q", tt.max, names, got.ContinuationToken)
 		}
 	}
 }

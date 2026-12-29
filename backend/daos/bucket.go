@@ -273,7 +273,7 @@ func (d *Daos) HeadBucket(_ context.Context, input *s3.HeadBucketInput) (*s3.Hea
 	return &s3.HeadBucketOutput{}, nil
 }
 
-func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput) (s3response.ListAllMyBucketsResult, error) {
+func (d *Daos) ListBuckets(ctx context.Context, input s3response.ListBucketsInput) (s3response.ListAllMyBucketsResult, error) {
 	ents, err := d.fs.ReadDir("")
 	if err != nil {
 		return s3response.ListAllMyBucketsResult{}, mapFS(err)
@@ -292,16 +292,16 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 		if !strings.HasPrefix(name, input.Prefix) || name <= input.ContinuationToken {
 			continue
 		}
-		if input.MaxBuckets > 0 && len(buckets) == int(input.MaxBuckets) {
-			token = buckets[len(buckets)-1].Name
-			break
-		}
-		info, err := d.listedBucket(name, input)
+		info, err := d.listedBucket(ctx, name, input)
 		if errors.Is(err, errNotExist) {
 			continue
 		}
 		if err != nil {
 			return s3response.ListAllMyBucketsResult{}, err
+		}
+		if input.MaxBuckets > 0 && len(buckets) == int(input.MaxBuckets) {
+			token = buckets[len(buckets)-1].Name
+			break
 		}
 		buckets = append(buckets, s3response.ListAllMyBucketsEntry{
 			Name:         name,
@@ -317,10 +317,10 @@ func (d *Daos) ListBuckets(_ context.Context, input s3response.ListBucketsInput)
 }
 
 // listedBucket looks up a bucket for ListBuckets. It returns errNotExist if the
-// bucket is not to be listed: an admin sees all, and others their own.
-// DeleteBucket waits meanwhile. Otherwise the owner and the date could be those
-// of two buckets that had the name one after the other.
-func (d *Daos) listedBucket(name string, input s3response.ListBucketsInput) (Info, error) {
+// bucket is not to be listed: an admin sees all, and others their own and those
+// that IsVisible allows. DeleteBucket waits meanwhile. Otherwise the owner and
+// the date could be those of two buckets that had the name one after the other.
+func (d *Daos) listedBucket(ctx context.Context, name string, input s3response.ListBucketsInput) (Info, error) {
 	gate := d.coord.bucketLock(name)
 	gate.RLock()
 	defer gate.RUnlock()
@@ -336,7 +336,13 @@ func (d *Daos) listedBucket(name string, input s3response.ListBucketsInput) (Inf
 		if err != nil {
 			return Info{}, err
 		}
-		if acl.Owner != input.Owner {
+		visible := acl.Owner == input.Owner
+		if !visible && input.IsVisible != nil {
+			if visible, err = input.IsVisible(ctx, name, raw); err != nil {
+				return Info{}, err
+			}
+		}
+		if !visible {
 			return Info{}, errNotExist
 		}
 	}
