@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
+	"slices"
 	"strings"
 	"testing"
 
@@ -446,13 +448,13 @@ func TestDeleteSlashKeyDoesNotRemoveSibling(t *testing.T) {
 
 func TestReservedTempKeyIsRejected(t *testing.T) {
 	d, fs := newTest(t)
-	for _, key := range []string{".sgwtmp/user-data", "foo/../.sgwtmp/x", ".sgwtmp", "dir/.sgwtmp/file"} {
+	for _, key := range []string{".sgwtmp/user-data", "foo/../.sgwtmp/x", ".sgwtmp", ".SGWTMP/file"} {
 		_, err := d.PutObject(context.Background(), s3response.PutObjectInput{
 			Bucket: backend.GetPtrFromString("bucket"),
 			Key:    backend.GetPtrFromString(key),
 			Body:   bytes.NewReader([]byte("hidden")),
 		})
-		if !errors.Is(err, s3err.GetAPIError(s3err.ErrInvalidRequest)) {
+		if !errors.Is(err, s3err.GetAPIError(s3err.ErrReservedObjectKey)) {
 			t.Fatalf("put %s = %v", key, err)
 		}
 	}
@@ -477,14 +479,14 @@ func TestReservedTempKeyIsRejected(t *testing.T) {
 		Key:        backend.GetPtrFromString(".sgwtmp/copied"),
 		CopySource: backend.GetPtrFromString("bucket/ok"),
 	})
-	if !errors.Is(err, s3err.GetAPIError(s3err.ErrInvalidRequest)) {
+	if !errors.Is(err, s3err.GetAPIError(s3err.ErrReservedObjectKey)) {
 		t.Fatalf("copy = %v", err)
 	}
 	_, err = d.CreateMultipartUpload(context.Background(), s3response.CreateMultipartUploadInput{
 		Bucket: backend.GetPtrFromString("bucket"),
 		Key:    backend.GetPtrFromString(".sgwtmp/parted"),
 	})
-	if !errors.Is(err, s3err.GetAPIError(s3err.ErrInvalidRequest)) {
+	if !errors.Is(err, s3err.GetAPIError(s3err.ErrReservedObjectKey)) {
 		t.Fatalf("create = %v", err)
 	}
 	if _, err := fs.Stat("bucket/.sgwtmp/user-data"); !errors.Is(err, errNotExist) {
@@ -795,5 +797,33 @@ func TestUploadPartCopyReadsInChunks(t *testing.T) {
 	}
 	if got := fs.ReadCalls(); got < 2 {
 		t.Fatalf("source reads = %d", got)
+	}
+}
+
+func TestTemporaryNameFurtherDown(t *testing.T) {
+	d, _ := newTest(t)
+	key := "dir/" + tmpDirName + "/file"
+	put(t, d, key, "x", "", nil)
+	got, err := d.ListObjects(context.Background(), &s3.ListObjectsInput{Bucket: backend.GetPtrFromString("bucket")})
+	if err != nil || !slices.Equal(objectKeys(got.Contents), []string{key}) {
+		t.Fatalf("listed %q, %v", objectKeys(got.Contents), err)
+	}
+}
+
+func TestTemporaryFilesCannotBeDeleted(t *testing.T) {
+	d, fs := newTest(t)
+	id := startUpload(t, d, "obj").UploadId
+	uploadPart(t, d, "obj", id, 1, "part")
+	part := path.Join(mpHashDir("bucket", "obj"), id, "1")
+	key := strings.TrimPrefix(part, "bucket/")
+	_, err := d.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: backend.GetPtrFromString("bucket"),
+		Key:    &key,
+	})
+	if !errors.Is(err, s3err.GetAPIError(s3err.ErrReservedObjectKey)) {
+		t.Errorf("got %v", err)
+	}
+	if _, err := fs.Stat(part); err != nil {
+		t.Errorf("the part: %v", err)
 	}
 }

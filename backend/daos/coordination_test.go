@@ -617,7 +617,7 @@ func TestTemporaryFilesCannotBeRead(t *testing.T) {
 				Bucket: backend.GetPtrFromString("bucket"),
 				Key:    backend.GetPtrFromString(tmpDirName + "/" + name),
 			})
-			if !errors.Is(err, s3err.GetAPIError(s3err.ErrInvalidRequest)) {
+			if !errors.Is(err, s3err.GetAPIError(s3err.ErrReservedObjectKey)) {
 				t.Errorf("get of %s = %v", name, err)
 			}
 		}

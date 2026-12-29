@@ -464,6 +464,9 @@ func (d *Daos) deleteObject(input *s3.DeleteObjectInput) error {
 	if key == "" {
 		return s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
+	if err := reservedKey(key); err != nil {
+		return err
+	}
 	if strings.HasSuffix(key, "/") {
 		return d.deleteDirectory(bucket, key)
 	}
@@ -796,10 +799,8 @@ func (d *Daos) loadAttrs(obj Object) (attrMap, error) {
 // What a request looks up by name has to come before: libdfs finds the
 // attributes of an open object by its name, and not by the handle.
 func (d *Daos) openLive(bucket, key string, flags int) (info Info, obj Object, lease *readerLease, unlock func(), err error) {
-	// The gateway keeps its own files there. Further down in the bucket the
-	// name is like any other.
-	if dir, _, _ := strings.Cut(clean(key), "/"); strings.EqualFold(dir, tmpDirName) {
-		return Info{}, nil, nil, nil, s3err.GetAPIError(s3err.ErrInvalidRequest)
+	if err := reservedKey(key); err != nil {
+		return Info{}, nil, nil, nil, err
 	}
 	p := objectPath(bucket, key)
 	unlock = d.coord.ns.share(key)
@@ -1105,14 +1106,11 @@ func objectPath(bucket, key string) string {
 	return bucket + "/" + strings.TrimPrefix(key, "/")
 }
 
+// reservedKey refuses a key in the directory of the temporary files, which is at
+// the top of the bucket. Listings leave it out in upper case, too.
 func reservedKey(key string) error {
-	for _, part := range strings.Split(clean(key), "/") {
-		// Case variants must be rejected too: the shared walker skips
-		// the temporary root directory case-insensitively, so an
-		// accepted variant would land in a directory listings hide.
-		if strings.EqualFold(part, tmpDirName) {
-			return s3err.GetAPIError(s3err.ErrInvalidRequest)
-		}
+	if dir, _, _ := strings.Cut(clean(key), "/"); strings.EqualFold(dir, tmpDirName) {
+		return s3err.GetAPIError(s3err.ErrReservedObjectKey)
 	}
 	return nil
 }
