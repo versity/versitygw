@@ -390,3 +390,31 @@ func TestCopySourceConditions(t *testing.T) {
 		t.Errorf("part copy with a bad range = %v", err)
 	}
 }
+
+func TestUploadPartCopyReadsTheSourceOnce(t *testing.T) {
+	d, fs := newTest(t)
+	body := strings.Repeat("a", 3<<20)
+	put(t, d, "src", body, "", nil)
+	created, err := d.CreateMultipartUpload(context.Background(), s3response.CreateMultipartUploadInput{
+		Bucket:            backend.GetPtrFromString("bucket"),
+		Key:               backend.GetPtrFromString("dst"),
+		ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
+		ChecksumType:      types.ChecksumTypeComposite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := fs.BytesRead()
+	if _, err := d.UploadPartCopy(context.Background(), &s3.UploadPartCopyInput{
+		Bucket:     backend.GetPtrFromString("bucket"),
+		Key:        backend.GetPtrFromString("dst"),
+		UploadId:   &created.UploadId,
+		PartNumber: int32ptr(1),
+		CopySource: backend.GetPtrFromString("bucket/src"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.BytesRead() - before; got != int64(len(body)) {
+		t.Errorf("read %d bytes of %d", got, len(body))
+	}
+}

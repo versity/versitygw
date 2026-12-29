@@ -225,28 +225,16 @@ func (d *Daos) UploadPartCopy(_ context.Context, input *s3.UploadPartCopyInput) 
 	if err != nil {
 		return out, err
 	}
-	var reader io.Reader
-	if info.IsDir || length == 0 {
-		reader = bytes.NewReader(nil)
-	} else {
-		reader = io.NewSectionReader(&sectionReaderAt{fs: d.fs, obj: obj}, start, length)
-	}
-	nlen := length
-	var hashed partHash
-	hashed.body = reader
+	hashed := partHash{body: io.NewSectionReader(&sectionReaderAt{fs: d.fs, obj: obj}, start, length)}
 	if stored.Type != "" {
-		sum, err := hashReader(stored.Algorithm, reader, "")
+		alg := utils.HashType(strings.ToLower(string(stored.Algorithm)))
+		r, err := utils.NewHashReader(hashed.body, "", alg)
 		if err != nil {
 			return out, err
 		}
-		hashed.sum = sum
-		hashed.userAlg = utils.HashType(strings.ToLower(string(stored.Algorithm)))
-		hashed.expose = true
-		if _, err := reader.(io.Seeker).Seek(0, io.SeekStart); err != nil {
-			return out, err
-		}
+		hashed = partHash{body: r, user: r, userAlg: alg, expose: true}
 	}
-	etag, err := d.writePart(uploadDir, *input.PartNumber, reader, &nlen, stored, hashed)
+	etag, err := d.writePart(uploadDir, *input.PartNumber, hashed.body, &length, stored, hashed)
 	if err != nil {
 		return out, err
 	}

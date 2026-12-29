@@ -51,17 +51,6 @@ func partCRCReader(body io.Reader) (io.Reader, func() string, error) {
 	return hr, hr.Sum, nil
 }
 
-func hashReader(algo types.ChecksumAlgorithm, r io.Reader, expected string) (string, error) {
-	hr, err := utils.NewHashReader(r, expected, utils.HashType(strings.ToLower(string(algo))))
-	if err != nil {
-		return "", s3err.GetAPIError(s3err.ErrInvalidChecksumAlgorithm)
-	}
-	if _, err := io.Copy(io.Discard, hr); err != nil {
-		return "", err
-	}
-	return hr.Sum(), nil
-}
-
 func (d *Daos) storeChecksums(obj Object, ch s3response.Checksum) error {
 	raw, err := json.Marshal(ch)
 	if err != nil {
@@ -170,7 +159,6 @@ type partHash struct {
 	user    *utils.HashReader
 	crc64   *utils.HashReader
 	trail   middlewares.ChecksumReader
-	sum     string
 	expose  bool
 	userAlg utils.HashType
 }
@@ -251,7 +239,7 @@ func (h partHash) userSum() string {
 	if h.user != nil {
 		return h.user.Sum()
 	}
-	return h.sum
+	return ""
 }
 
 func (h partHash) crc64Sum() string {
