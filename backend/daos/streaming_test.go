@@ -122,51 +122,6 @@ func TestGetReleasesHandleOnClose(t *testing.T) {
 	}
 }
 
-func TestPackedAttrsReadLegacyAndUpgradeOnWrite(t *testing.T) {
-	d, fs := newTest(t)
-	// An early version of the backend kept the attributes in separate xattrs.
-	obj, err := fs.Open("bucket", openRead)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fs.Mkdir("bucket/legacy"); err != nil {
-		t.Fatal(err)
-	}
-	lobj, err := fs.Open("bucket/legacy", openRead)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fs.SetXattr(lobj, attrETag, []byte("\"legacy\"")); err != nil {
-		t.Fatal(err)
-	}
-	if err := fs.SetXattr(lobj, attrContentType, []byte("text/x-legacy")); err != nil {
-		t.Fatal(err)
-	}
-	etag, meta, headers, err := d.attrs(lobj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if etag != "\"legacy\"" || headers.ctype != "text/x-legacy" || meta != nil {
-		t.Fatalf("legacy read: etag %q ctype %q meta %v", etag, headers.ctype, meta)
-	}
-	// The next storeAttrs upgrades the object to the packed blob.
-	if err := d.storeAttrs(lobj, "\"new\"", s3response.PutObjectInput{}, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fs.GetXattr(lobj, attrPacked); err != nil {
-		t.Fatalf("packed blob missing after write: %v", err)
-	}
-	etag2, _, headers2, err := d.attrs(lobj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if etag2 != "\"new\"" || headers2.ctype == "" {
-		t.Fatalf("packed read: etag %q ctype %q", etag2, headers2.ctype)
-	}
-	fs.Release(lobj)
-	fs.Release(obj)
-}
-
 func TestListResolvesEntriesWithoutFullOpens(t *testing.T) {
 	d, fs := newTest(t)
 	put(t, d, "a", "a", "", nil)

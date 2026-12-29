@@ -1342,11 +1342,9 @@ func TestListingsReportErrors(t *testing.T) {
 	putBody(t, d, "dir/", nil)
 	upload := startUpload(t, d, key).UploadId
 	uploadPart(t, d, key, upload, 1, "part")
-	for _, name := range []string{attrPacked, attrETag} {
-		d.fs = unreadableFS{fs, name}
-		if _, err := d.ListParts(ctx, &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload}); err == nil {
-			t.Errorf("listed a part without %s", name)
-		}
+	d.fs = unreadableFS{fs, attrETag}
+	if _, err := d.ListParts(ctx, &s3.ListPartsInput{Bucket: &bucket, Key: &key, UploadId: &upload}); err == nil {
+		t.Error("listed a part without its ETag")
 	}
 	d.fs = unreadableFS{fs, attrPacked}
 	if _, err := d.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket, MaxKeys: int32ptr(10)}); err == nil {

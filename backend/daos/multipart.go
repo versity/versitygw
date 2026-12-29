@@ -832,12 +832,12 @@ func (d *Daos) partSummary(p string) (string, Info, error) {
 		return "", Info{}, err
 	}
 	defer d.fs.Release(obj)
-	etag, err := d.etagOnly(obj)
+	etag, err := d.fs.GetXattr(obj, attrETag)
 	if err != nil {
 		return "", Info{}, err
 	}
 	info, err := d.fs.StatObj(obj)
-	return etag, info, err
+	return string(etag), info, err
 }
 
 func (d *Daos) setXattr(p, name string, value []byte) error {

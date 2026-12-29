@@ -776,39 +776,17 @@ func (d *Daos) attrs(obj Object) (string, map[string]string, objHeaders, error) 
 	return m[attrETag], meta, headers, nil
 }
 
-// loadAttrs reads the attributes of an object. An early version of the backend
-// kept them in separate xattrs.
+// loadAttrs reads the attributes of an object. A file that was not written by
+// the gateway has none.
 func (d *Daos) loadAttrs(obj Object) (attrMap, error) {
 	raw, err := d.fs.GetXattr(obj, attrPacked)
-	if err == nil {
-		return unmarshalAttrs(raw)
+	if errors.Is(err, errNotExist) {
+		return attrMap{}, nil
 	}
-	if !errors.Is(err, errNotExist) {
+	if err != nil {
 		return nil, mapFS(err)
 	}
-	m := attrMap{}
-	for _, name := range attrNames {
-		b, gerr := d.fs.GetXattr(obj, name)
-		if gerr != nil && !errors.Is(gerr, errNotExist) {
-			return nil, mapFS(gerr)
-		}
-		if len(b) > 0 {
-			m[name] = string(b)
-		}
-	}
-	return m, nil
-}
-
-var attrNames = []string{
-	attrETag,
-	attrContentType,
-	attrEncoding,
-	attrLanguage,
-	attrDisposition,
-	attrCacheCtl,
-	attrExpires,
-	attrRedirect,
-	attrMetadata,
+	return unmarshalAttrs(raw)
 }
 
 // openLive opens the object of a key and counts a reader of it. The caller

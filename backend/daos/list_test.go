@@ -164,43 +164,8 @@ func TestListReadsEachObjectOnce(t *testing.T) {
 	if got := fs.StatCalls() - statsBefore; got > 20 {
 		t.Fatalf("StatObj calls = %d, want at most 20", got)
 	}
-	if got := fs.XattrGets("meta.v1"); got != 20 {
-		t.Fatalf("packed reads = %d, want 20", got)
-	}
-	for _, name := range []string{"etag", "content-type", "metadata"} {
-		if got := fs.XattrGets(name); got != 0 {
-			t.Fatalf("legacy %q probes = %d, want 0", name, got)
-		}
-	}
-}
-
-func TestListLegacyEntryProbesOnlyETag(t *testing.T) {
-	d, fs := newTest(t)
-	// An early version of the backend kept the attributes in separate xattrs.
-	put(t, d, "legacy", "x", "", nil)
-	if err := fs.SetXattrRaw("bucket/legacy", "etag", []byte(`"abc"`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := fs.RemoveXattrRaw("bucket/legacy", "meta.v1"); err != nil {
-		t.Fatal(err)
-	}
-	res, err := d.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
-		Bucket: backend.GetPtrFromString("bucket"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Contents) != 1 || awsString(res.Contents[0].ETag) != `"abc"` {
-		t.Fatalf("contents = %+v", res.Contents)
-	}
-	// Only the ETag is read.
-	if got := fs.XattrGets("etag"); got != 1 {
-		t.Fatalf("legacy etag probes = %d, want 1", got)
-	}
-	for _, name := range []string{"content-type", "metadata", "content-encoding"} {
-		if got := fs.XattrGets(name); got != 0 {
-			t.Fatalf("legacy %q probes = %d, want 0", name, got)
-		}
+	if got := fs.XattrGets(attrPacked); got != 20 {
+		t.Fatalf("attributes read %d times, want 20", got)
 	}
 }
 

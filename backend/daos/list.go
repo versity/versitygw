@@ -232,7 +232,7 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 			// its directory did, and a file has that name by now.
 			return s3response.Object{}, backend.ErrSkipObj
 		}
-		return s3response.Object{}, mapFS(rerr)
+		return s3response.Object{}, rerr
 	}
 	// A link to a directory has a slash at the end if the walker asks for the
 	// directory object. The link itself is no object, and neither is a
@@ -271,10 +271,10 @@ func (r *objResolver) get(objPath string, entry fs.DirEntry) (s3response.Object,
 func (d *Daos) relSummary(parent Object, name string) (string, Info, error) {
 	obj, info, err := relLookupStat(d.fs, parent, name, openRead)
 	if err != nil {
-		return "", Info{}, err
+		return "", Info{}, mapFS(err)
 	}
 	defer d.fs.Release(obj)
-	etag, err := d.etagOnly(obj)
+	m, err := d.loadAttrs(obj)
 	if err != nil {
 		return "", Info{}, err
 	}
@@ -283,27 +283,7 @@ func (d *Daos) relSummary(parent Object, name string) (string, Info, error) {
 	if info.IsDir {
 		info.Size = 0
 	}
-	return etag, info, nil
-}
-
-// etagOnly reads the ETag of an object only, see loadAttrs.
-func (d *Daos) etagOnly(obj Object) (string, error) {
-	raw, err := d.fs.GetXattr(obj, attrPacked)
-	if err == nil && len(raw) > 0 {
-		m, uerr := unmarshalAttrs(raw)
-		if uerr == nil {
-			return m[attrETag], nil
-		}
-		return "", nil
-	}
-	if err != nil && !errors.Is(err, errNotExist) {
-		return "", err
-	}
-	raw, err = d.fs.GetXattr(obj, attrETag)
-	if errors.Is(err, errNotExist) {
-		return "", nil
-	}
-	return string(raw), err
+	return m[attrETag], info, nil
 }
 
 func maxKeys(v *int32) int32 {
