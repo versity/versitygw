@@ -38,10 +38,26 @@ func TestS3ApiController_RestoreObject(t *testing.T) {
 	assert.NoError(t, err)
 
 	tests := []struct {
-		name   string
-		input  testInput
-		output testOutput
+		name          string
+		input         testInput
+		output        testOutput
+		wantVersionId *string
 	}{
+		{
+			name: "empty versionId returns 400",
+			input: testInput{
+				locals:  defaultLocals,
+				queries: map[string]string{"versionId": ""},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgEmptyVersionId, ""),
+			},
+		},
 		{
 			name: "verify access fails",
 			input: testInput{
@@ -103,11 +119,30 @@ func TestS3ApiController_RestoreObject(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "successful response with versionId",
+			input: testInput{
+				locals:  defaultLocals,
+				body:    validRestoreBody,
+				queries: map[string]string{"versionId": "ver-123"},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+						EventName:   s3event.EventObjectRestoreCompleted,
+					},
+				},
+			},
+			wantVersionId: utils.GetStringPtr("ver-123"),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var gotVersionId *string
 			be := &BackendMock{
 				RestoreObjectFunc: func(contextMoqParam context.Context, restoreObjectInput *s3.RestoreObjectInput) error {
+					gotVersionId = restoreObjectInput.VersionId
 					return tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
@@ -125,9 +160,11 @@ func TestS3ApiController_RestoreObject(t *testing.T) {
 				tt.output.response,
 				tt.output.err,
 				ctxInputs{
-					locals: tt.input.locals,
-					body:   tt.input.body,
+					locals:  tt.input.locals,
+					body:    tt.input.body,
+					queries: tt.input.queries,
 				})
+			assert.Equal(t, tt.wantVersionId, gotVersionId)
 		})
 	}
 }

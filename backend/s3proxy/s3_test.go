@@ -1219,8 +1219,9 @@ func TestRestoreObject(t *testing.T) {
 		capture.respStatus = http.StatusAccepted
 
 		err := p.RestoreObject(context.Background(), &s3.RestoreObjectInput{
-			Bucket: aws.String("test-bucket"),
-			Key:    aws.String("archived-obj"),
+			Bucket:    aws.String("test-bucket"),
+			Key:       aws.String("archived-obj"),
+			VersionId: aws.String("ver-123"),
 			RestoreRequest: &types.RestoreRequest{
 				Days: aws.Int32(3),
 				GlacierJobParameters: &types.GlacierJobParameters{
@@ -1233,6 +1234,9 @@ func TestRestoreObject(t *testing.T) {
 		}
 		if !capture.query.Has("restore") {
 			t.Errorf("expected restore query param, got %v", capture.query)
+		}
+		if got := capture.query.Get("versionId"); got != "ver-123" {
+			t.Errorf("expected versionId=ver-123, got %q", got)
 		}
 		body := string(capture.body)
 		if !strings.Contains(body, "<Days>3</Days>") || !strings.Contains(body, "<Tier>Standard</Tier>") {
