@@ -695,24 +695,42 @@ func TestUploadPartCopyMissingSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	check := func(source string) {
+	check := func(source string, want error) {
 		t.Helper()
 		_, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
 			Bucket: &bucket, Key: &key, UploadId: &mp.UploadId,
-			PartNumber: aws.Int32(1), CopySource: aws.String(bucket + "/" + source),
+			CopySourceRange: aws.String(""), PartNumber: aws.Int32(1), CopySource: aws.String(bucket + "/" + source),
 		})
-		if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
-			t.Errorf("copy from %q: got %v, want NoSuchKey", source, err)
+		if !errors.Is(err, want) {
+			t.Errorf("copy from %q: got %v, want %v", source, err, want)
 		}
 	}
 
 	putVersion(t, p, "file", "")
-	check("missing")
-	check("file/child")
+	missing := s3err.GetAPIError(s3err.ErrNoSuchKey)
+	check("missing", missing)
+
+	putVersion(t, p, "dir/child", "")
+	// Replace the parent after stat and the delete-marker check, before open.
+	replace := func() {
+		dir := p.ObjectPath(bucket, "dir")
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dir, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := p.meta
+	p.meta = partETagsMeta{removeAfterReadMeta{object: "dir/child", attribute: deleteMarkerKey, remove: &replace}}
+	check("dir/child", missing)
+	p.meta = orig
+	check("file/child", missing)
 
 	if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
 		t.Fatal(err)
 	}
 	version := putVersion(t, p, "file", "data")
-	check("file/child?versionId=" + version)
+	check("file/child", s3err.GetNoSuchVersionErr("file/child", ""))
+	check("file/child?versionId="+version, missing)
 }
