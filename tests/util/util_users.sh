@@ -408,6 +408,10 @@ change_bucket_owner() {
     log 2 "change bucket owner command requires ID, key, bucket name, and new owner"
     return 1
   fi
+  # this command is versitygw-specific
+  if [ "$RUN_VERSITYGW" != "true" ]; then
+    return 0
+  fi
   if [[ $DIRECT == "true" ]]; then
     skip "any direct commands requiring bucket ownership change not yet implemented"
   fi

@@ -113,21 +113,23 @@ get_query() {
 }
 
 check_for_copy_source() {
-  if ! check_param_count_v2 "'OPENSSL' or 'CURL', string or file" 2 $#; then
+  if ! check_param_count_v2 " transfer method ('RAW' or 'CURL'), string or file" 2 $#; then
     return 2
   fi
-  if [ "$1" == "CURL" ]; then
-    if [[ "$2" == *"x-amz-copy-source"* ]]; then
+  local transfer_method="$1" data="$2"
+
+  if [ "$transfer_method" == "CURL" ]; then
+    if [[ "$data" == *"x-amz-copy-source"* ]]; then
       return 0
     fi
     return 1
-  elif [ "$1" == "OPENSSL" ]; then
-    if grep -qi 'x-amz-copy-source' "$2"; then
+  elif [ "$transfer_method" == "RAW" ]; then
+    if grep -qi 'x-amz-copy-source' "$data"; then
       return 0
     fi
     return 1
   fi
-  log 2 "invalid type param: $1"
+  log 2 "invalid transfer method param: '$transfer_method'"
   return 2
 }
 
@@ -174,15 +176,15 @@ parse_curl_rest_command() {
   return 0
 }
 
-get_openssl_method_route_queries() {
+get_raw_command_method_route_queries() {
   if ! check_param_count_v2 "command file" 1 $#; then
     return 1
   fi
-
+  local command_file="$1"
   local method route_string route query
 
-  method=$(awk 'NR==1{print $1}' "$1")
-  route_string=$(awk 'NR==1{print $2}' "$1")
+  method=$(awk 'NR==1{print $1}' "$command_file")
+  route_string=$(awk 'NR==1{print $2}' "$command_file")
   route=$(get_route "$route_string")
   query=$(get_query "$route_string")
 
@@ -201,18 +203,21 @@ write_to_coverage_log() {
   mv "${COVERAGE_LOG}.tmp" "$COVERAGE_LOG"
 }
 
-record_openssl_command() {
+record_raw_transport_command() {
   if [ -z "$COVERAGE_LOG" ]; then
-      return 0
-    fi
+    return 0
+  fi
   if ! check_param_count_v2 "command file" 1 $#; then
     return 1
   fi
-  if ! command_info=$(get_openssl_method_route_queries "$1" 2>&1); then
+  local command_file="$1"
+  local command_info
+
+  if ! command_info=$(get_raw_command_method_route_queries "$command_file" 2>&1); then
     log 2 "error getting command info: $command_info"
     return 1
   fi
-  if [[ "$command_info" == "PUT OBJECT"* ]] && check_for_copy_source "OPENSSL" "$1"; then
+  if [[ "$command_info" == "PUT OBJECT"* ]] && check_for_copy_source "RAW" "$command_file"; then
     command_info+=" x-amz-copy-source"
   fi
   if ! write_to_coverage_log "$command_info"; then
