@@ -1597,15 +1597,16 @@ func genObjVersionKey(key string) string {
 func (p *Posix) deleteNullVersionIdObject(bucket, key string) error {
 	versionPath := filepath.Join(p.genObjVersionPath(bucket, key), nullVersionId)
 
-	err := os.Remove(versionPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	gone, err := removeVersionFile(versionPath)
 	if err != nil {
 		return err
 	}
+	if gone {
+		return nil
+	}
 
 	_ = p.meta.DeleteAttributes(versionPath, "")
+	p.removeParents(filepath.Join(p.versioningDir, bucket), filepath.Join(genObjVersionKey(key), nullVersionId))
 	return nil
 }
 
@@ -6811,6 +6812,17 @@ func (p *Posix) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (
 			}
 			if err != nil {
 				return nil, err
+			}
+
+			// With versioning suspended the delete marker is the null
+			// version: remove the noncurrent null version, if any, now
+			// that the marker is published.
+			if p.isBucketVersioningSuspended(vStatus) {
+				err = p.deleteNullVersionIdObject(bucket, object)
+				if err != nil {
+					// Return the error on purpose: a retry removes the null version.
+					return nil, err
+				}
 			}
 
 			return &s3.DeleteObjectOutput{
