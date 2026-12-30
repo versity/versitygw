@@ -17,7 +17,6 @@ package s3event
 import (
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -30,7 +29,6 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"github.com/versity/versitygw/s3response"
 )
 
 // RabbitmqEventSender sends S3 events to a RabbitMQ exchange/queue.
@@ -57,10 +55,9 @@ import (
 // a queue are lost when the broker restarts, and the broker drops events
 // that match no queue.
 type RabbitmqEventSender struct {
+	eventSource
 	exchange   string
 	routingKey string
-	mu         sync.Mutex
-	filter     EventFilter
 
 	dial    func(ctx context.Context) (amqpSession, error)
 	cfg     rabbitmqConfig
@@ -230,9 +227,12 @@ func sendRabbitmqTestEvent(s amqpSession, exchange, routingKey string, msg amqp.
 func newRabbitmqEventSender(session amqpSession, dial func(context.Context) (amqpSession, error), exchange, routingKey string, filter EventFilter, cfg rabbitmqConfig) *RabbitmqEventSender {
 	ctx, cancel := context.WithCancel(context.Background())
 	rs := &RabbitmqEventSender{
+		eventSource: eventSource{
+			filter:   filter,
+			configId: ConfigurationIdRabbitMQ,
+		},
 		exchange:   exchange,
 		routingKey: routingKey,
-		filter:     filter,
 		dial:       dial,
 		session:    session,
 		cfg:        cfg,
@@ -248,31 +248,9 @@ func newRabbitmqEventSender(session amqpSession, dial func(context.Context) (amq
 }
 
 func (rs *RabbitmqEventSender) SendEvent(ctx fiber.Ctx, meta EventMeta) {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-
-	if rs.filter != nil && !rs.filter.Filter(meta.EventName) {
-		return
+	for _, event := range rs.newEvents(ctx, meta) {
+		rs.enqueue(event)
 	}
-
-	if meta.EventName == EventObjectRemovedDeleteObjects {
-		var dObj s3response.DeleteObjects
-		if err := xml.Unmarshal(ctx.BodyRaw(), &dObj); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to parse delete objects input payload: %v\n", err.Error())
-			return
-		}
-		for _, obj := range dObj.Objects {
-			key := *obj.Key
-			schema := createEventSchema(ctx, meta, ConfigurationIdRabbitMQ)
-			schema.Records[0].S3.Object.Key = key
-			schema.Records[0].S3.Object.VersionId = obj.VersionId
-			rs.enqueue(schema)
-		}
-		return
-	}
-
-	schema := createEventSchema(ctx, meta, ConfigurationIdRabbitMQ)
-	rs.enqueue(schema)
 }
 
 // Close stops taking events and waits up to flushTimeout for the queued

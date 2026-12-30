@@ -24,6 +24,7 @@ import (
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3event"
+	"github.com/versity/versitygw/s3response"
 )
 
 func TestS3ApiController_DeleteObjectTagging(t *testing.T) {
@@ -112,8 +113,8 @@ func TestS3ApiController_DeleteObjectTagging(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			be := &BackendMock{
-				DeleteObjectTaggingFunc: func(contextMoqParam context.Context, bucket, object, versionId string) error {
-					return tt.input.beErr
+				DeleteObjectTaggingFunc: func(contextMoqParam context.Context, bucket, object, versionId string) (s3response.ObjectEvent, error) {
+					return s3response.ObjectEvent{}, tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -200,13 +201,18 @@ func TestS3ApiController_AbortMultipartUpload(t *testing.T) {
 			name: "backend returns error",
 			input: testInput{
 				locals: defaultLocals,
-				beErr:  s3err.GetAPIError(s3err.ErrInvalidRequest),
+				queries: map[string]string{
+					"uploadId": "upload-id",
+				},
+				beErr: s3err.GetAPIError(s3err.ErrInvalidRequest),
 			},
 			output: testOutput{
 				response: &Response{
 					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-						Status:      http.StatusNoContent,
+						BucketOwner:     "root",
+						Status:          http.StatusNoContent,
+						EventName:       s3event.EventMultipartUploadAborted,
+						MultipartUpload: &s3event.EventMultipartUploadData{UploadId: "upload-id"},
 					},
 				},
 				err: s3err.GetAPIError(s3err.ErrInvalidRequest),
@@ -216,12 +222,17 @@ func TestS3ApiController_AbortMultipartUpload(t *testing.T) {
 			name: "successful response",
 			input: testInput{
 				locals: defaultLocals,
+				queries: map[string]string{
+					"uploadId": "upload-id",
+				},
 			},
 			output: testOutput{
 				response: &Response{
 					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-						Status:      http.StatusNoContent,
+						BucketOwner:     "root",
+						Status:          http.StatusNoContent,
+						EventName:       s3event.EventMultipartUploadAborted,
+						MultipartUpload: &s3event.EventMultipartUploadData{UploadId: "upload-id"},
 					},
 				},
 			},
@@ -424,7 +435,8 @@ func TestS3ApiController_DeleteObject(t *testing.T) {
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
 						Status:      http.StatusNoContent,
-						EventName:   s3event.EventObjectRemovedDelete,
+						EventName:   s3event.EventObjectRemovedDeleteMarkerCreated,
+						VersionId:   &versionId,
 					},
 				},
 			},

@@ -710,7 +710,8 @@ func TestDetectStaleEtagDeleteMarkerKeepsLock(t *testing.T) {
 		put, err := testPut(p, bucket, key, []byte("locked"), nil, nil)
 		require.NoError(t, err)
 		require.NoError(t, p.PutObjectLegalHold(ctx, bucket, key, "", true))
-		require.NoError(t, p.PutObjectRetention(ctx, bucket, key, "", retention))
+		_, err = p.PutObjectRetention(ctx, bucket, key, "", retention)
+		require.NoError(t, err)
 
 		fail.Store(true)
 		_, err = p.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})

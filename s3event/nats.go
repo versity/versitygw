@@ -16,21 +16,17 @@ package s3event
 
 import (
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"os"
-	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/nats-io/nats.go"
-	"github.com/versity/versitygw/s3response"
 )
 
 type NatsEventSender struct {
+	eventSource
 	topic  string
 	client *nats.Conn
-	mu     sync.Mutex
-	filter EventFilter
 }
 
 func InitNatsEventService(url, topic string, filter EventFilter) (S3EventSender, error) {
@@ -56,42 +52,18 @@ func InitNatsEventService(url, topic string, filter EventFilter) (S3EventSender,
 	return &NatsEventSender{
 		topic:  topic,
 		client: client,
-		filter: filter,
+		eventSource: eventSource{
+			filter:   filter,
+			configId: ConfigurationIdNats,
+		},
 	}, nil
 }
 
 func (ns *NatsEventSender) SendEvent(ctx fiber.Ctx, meta EventMeta) {
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-
-	if ns.filter != nil && !ns.filter.Filter(meta.EventName) {
-		return
+	// Events aren't sent in the correct order
+	for _, event := range ns.newEvents(ctx, meta) {
+		go ns.send(event)
 	}
-
-	if meta.EventName == EventObjectRemovedDeleteObjects {
-		var dObj s3response.DeleteObjects
-
-		if err := xml.Unmarshal(ctx.BodyRaw(), &dObj); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to parse delete objects input payload: %v\n", err.Error())
-			return
-		}
-
-		// Events aren't send in correct order
-		for _, obj := range dObj.Objects {
-			key := *obj.Key
-			schema := createEventSchema(ctx, meta, ConfigurationIdWebhook)
-			schema.Records[0].S3.Object.Key = key
-			schema.Records[0].S3.Object.VersionId = obj.VersionId
-
-			go ns.send(schema)
-		}
-
-		return
-	}
-
-	schema := createEventSchema(ctx, meta, ConfigurationIdWebhook)
-
-	go ns.send(schema)
 }
 
 func (ns *NatsEventSender) Close() error {

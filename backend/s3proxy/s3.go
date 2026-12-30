@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -1057,7 +1059,22 @@ func (s *S3Proxy) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyIn
 
 		SSECustomerAlgorithm: output.SSECustomerAlgorithm,
 		SSECustomerKeyMD5:    output.SSECustomerKeyMD5,
+
+		Event: s3response.ObjectEvent{Size: copyRangeSize(input.CopySourceRange)},
 	}, nil
+}
+
+// copyRangeSize returns the size of a part copied with the range, nil if the
+// range doesn't tell it. The upstream rejects one that exceeds the source.
+func copyRangeSize(copyRange *string) *int64 {
+	if copyRange == nil || strings.HasSuffix(*copyRange, "-") {
+		return nil
+	}
+	_, size, err := backend.ParseCopySourceRange(math.MaxInt64, *copyRange)
+	if err != nil {
+		return nil
+	}
+	return &size
 }
 
 func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput) (s3response.PutObjectOutput, error) {
@@ -1800,9 +1817,9 @@ func (s *S3Proxy) PutBucketAcl(ctx context.Context, bucket string, data []byte) 
 	return handleError(s.putMetaBucketObj(ctx, bucket, data, metaPrefixAcl))
 }
 
-func (s *S3Proxy) PutObjectTagging(ctx context.Context, bucket, object, versionId string, tags map[string]string) error {
+func (s *S3Proxy) PutObjectTagging(ctx context.Context, bucket, object, versionId string, tags map[string]string) (s3response.ObjectEvent, error) {
 	if bucket == s.metaBucket {
-		return s3err.GetAPIError(s3err.ErrAccessDenied)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
 	tagging := &types.Tagging{
 		TagSet: []types.Tag{},
@@ -1814,13 +1831,17 @@ func (s *S3Proxy) PutObjectTagging(ctx context.Context, bucket, object, versionI
 		})
 	}
 
-	_, err := s.client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+	out, err := s.client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
 		Bucket:    &bucket,
 		Key:       &object,
 		VersionId: backend.GetPtrFromString(versionId),
 		Tagging:   tagging,
 	})
-	return handleError(err)
+	if err != nil {
+		return s3response.ObjectEvent{}, handleError(err)
+	}
+	// the response has no ETag
+	return s3response.ObjectEvent{VersionId: out.VersionId}, nil
 }
 
 func (s *S3Proxy) GetObjectTagging(ctx context.Context, bucket, object, versionId string) (map[string]string, error) {
@@ -1844,16 +1865,20 @@ func (s *S3Proxy) GetObjectTagging(ctx context.Context, bucket, object, versionI
 	return tags, nil
 }
 
-func (s *S3Proxy) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) error {
+func (s *S3Proxy) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) (s3response.ObjectEvent, error) {
 	if bucket == s.metaBucket {
-		return s3err.GetAPIError(s3err.ErrAccessDenied)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
-	_, err := s.client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
+	out, err := s.client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
 		Bucket:    &bucket,
 		Key:       &object,
 		VersionId: backend.GetPtrFromString(versionId),
 	})
-	return handleError(err)
+	if err != nil {
+		return s3response.ObjectEvent{}, handleError(err)
+	}
+	// the response has no ETag
+	return s3response.ObjectEvent{VersionId: out.VersionId}, nil
 }
 
 func (s *S3Proxy) PutBucketCors(ctx context.Context, bucket string, cors []byte) error {
@@ -1942,8 +1967,8 @@ func (s *S3Proxy) GetObjectLockConfiguration(ctx context.Context, bucket string)
 	return nil, s3err.GetBucketErr(s3err.ErrObjectLockConfigurationNotFound, bucket)
 }
 
-func (s *S3Proxy) PutObjectRetention(ctx context.Context, bucket, object, versionId string, retention []byte) error {
-	return s3err.GetAPIError(s3err.ErrNotImplemented)
+func (s *S3Proxy) PutObjectRetention(ctx context.Context, bucket, object, versionId string, retention []byte) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 
 func (s *S3Proxy) GetObjectRetention(ctx context.Context, bucket, object, versionId string) ([]byte, error) {

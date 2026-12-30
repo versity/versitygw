@@ -17,23 +17,20 @@ package s3event
 import (
 	"bytes"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/versity/versitygw/s3response"
 )
 
 type Webhook struct {
+	eventSource
 	url    string
 	client *http.Client
-	filter EventFilter
-	mu     sync.Mutex
 }
 
 func InitWebhookEventSender(url string, filter EventFilter) (S3EventSender, error) {
@@ -56,54 +53,32 @@ func InitWebhookEventSender(url string, filter EventFilter) (S3EventSender, erro
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
-	_, err = client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if err, ok := err.(net.Error); ok && !err.Timeout() {
 			return nil, fmt.Errorf("send webhook test event: %w", err)
 		}
+	} else {
+		closeWebhookResponse(resp)
 	}
 
 	return &Webhook{
 		client: &http.Client{
 			Timeout: 3 * time.Second,
 		},
-		url:    url,
-		filter: filter,
+		url: url,
+		eventSource: eventSource{
+			filter:   filter,
+			configId: ConfigurationIdWebhook,
+		},
 	}, nil
 }
 
 func (w *Webhook) SendEvent(ctx fiber.Ctx, meta EventMeta) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.filter != nil && !w.filter.Filter(meta.EventName) {
-		return
+	// Events aren't sent in the correct order
+	for _, event := range w.newEvents(ctx, meta) {
+		go w.send(event)
 	}
-
-	if meta.EventName == EventObjectRemovedDeleteObjects {
-		var dObj s3response.DeleteObjects
-
-		if err := xml.Unmarshal(ctx.BodyRaw(), &dObj); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to parse delete objects input payload: %v\n", err.Error())
-			return
-		}
-
-		// Events aren't send in correct order
-		for _, obj := range dObj.Objects {
-			key := *obj.Key
-			schema := createEventSchema(ctx, meta, ConfigurationIdWebhook)
-			schema.Records[0].S3.Object.Key = key
-			schema.Records[0].S3.Object.VersionId = obj.VersionId
-
-			go w.send(schema)
-		}
-
-		return
-	}
-
-	schema := createEventSchema(ctx, meta, ConfigurationIdWebhook)
-
-	go w.send(schema)
 }
 
 func (w *Webhook) Close() error {
@@ -119,16 +94,25 @@ func (w *Webhook) send(event EventSchema) {
 
 	req, err := http.NewRequest(http.MethodPost, w.url, bytes.NewReader(eventBytes))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to create webhook event request: %v\n", err.Error())
+		fmt.Fprintf(os.Stderr, "failed to create webhook event request: %v\n", redactURLError(err))
 		return
 	}
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
-	_, err = w.client.Do(req)
+	resp, err := w.client.Do(req)
 	if err != nil {
 		if err, ok := err.(net.Error); ok && !err.Timeout() {
-			fmt.Fprintf(os.Stderr, "failed to send webhook event: %v\n", err.Error())
+			fmt.Fprintf(os.Stderr, "failed to send webhook event: %v\n", redactURLError(err))
 		}
+		return
 	}
+	closeWebhookResponse(resp)
+}
+
+// closeWebhookResponse reads what is left of a short response before closing
+// it, so that its connection is reused for the next event.
+func closeWebhookResponse(resp *http.Response) {
+	_, _ = io.CopyN(io.Discard, resp.Body, 64*1024)
+	resp.Body.Close()
 }

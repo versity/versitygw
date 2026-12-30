@@ -196,12 +196,21 @@ func (c S3ApiController) HandleErrorRoute(err error) Controller {
 type MetaOptions struct {
 	ContentLength int64
 	BucketOwner   string
-	ObjectSize    int64
-	ObjectCount   int64
-	EventName     s3event.EventType
-	ObjectETag    *string
-	VersionId     *string
-	Status        int
+	// ObjectSize is nil when the size is not known.
+	ObjectSize  *int64
+	ObjectCount int64
+	EventName   s3event.EventType
+	ObjectETag  *string
+	VersionId   *string
+	Status      int
+
+	// The fields below are only used by the s3 events.
+
+	// ObjectKey is set when the key is not the one in the request path.
+	ObjectKey       string
+	DeletedObjects  []types.DeletedObject
+	MultipartUpload *s3event.EventMultipartUploadData
+	ObjectRetention *s3event.EventObjectRetentionData
 }
 
 // Response is the type definition for a controller response
@@ -303,6 +312,10 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 	if opts == nil {
 		opts = &MetaOptions{}
 	}
+	var objectSize int64
+	if opts.ObjectSize != nil {
+		objectSize = *opts.ObjectSize
+	}
 	// Send the metrics
 	if svc.MetricsManager != nil {
 		if opts.ObjectCount > 0 {
@@ -318,7 +331,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 			svc.Logger.Log(ctx, err, nil, s3log.LogMeta{
 				Action:      s3action,
 				BucketOwner: opts.BucketOwner,
-				ObjectSize:  opts.ObjectSize,
+				ObjectSize:  objectSize,
 			})
 		}
 
@@ -350,11 +363,15 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 	// even if unexpected issues arise while further parsing the response payload.
 	if svc.EventSender != nil && opts.EventName != "" {
 		svc.EventSender.SendEvent(ctx, s3event.EventMeta{
-			BucketOwner: opts.BucketOwner,
-			ObjectSize:  opts.ObjectSize,
-			ObjectETag:  opts.ObjectETag,
-			VersionId:   opts.VersionId,
-			EventName:   opts.EventName,
+			BucketOwner:     opts.BucketOwner,
+			EventName:       opts.EventName,
+			ObjectKey:       opts.ObjectKey,
+			ObjectSize:      opts.ObjectSize,
+			ObjectETag:      opts.ObjectETag,
+			VersionId:       opts.VersionId,
+			DeletedObjects:  opts.DeletedObjects,
+			MultipartUpload: opts.MultipartUpload,
+			ObjectRetention: opts.ObjectRetention,
 		})
 	}
 
@@ -368,7 +385,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 			svc.Logger.Log(ctx, nil, []byte{}, s3log.LogMeta{
 				Action:      s3action,
 				BucketOwner: opts.BucketOwner,
-				ObjectSize:  opts.ObjectSize,
+				ObjectSize:  objectSize,
 			})
 		}
 		ctx.Status(opts.Status)
@@ -388,7 +405,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 				svc.Logger.Log(ctx, err, nil, s3log.LogMeta{
 					Action:      s3action,
 					BucketOwner: opts.BucketOwner,
-					ObjectSize:  opts.ObjectSize,
+					ObjectSize:  objectSize,
 				})
 			}
 
@@ -410,7 +427,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 			svc.Logger.Log(ctx, nil, responseBytes, s3log.LogMeta{
 				Action:      s3action,
 				BucketOwner: opts.BucketOwner,
-				ObjectSize:  opts.ObjectSize,
+				ObjectSize:  objectSize,
 			})
 		}
 
@@ -425,7 +442,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 			svc.Logger.Log(ctx, err, []byte{}, s3log.LogMeta{
 				Action:      s3action,
 				BucketOwner: opts.BucketOwner,
-				ObjectSize:  opts.ObjectSize,
+				ObjectSize:  objectSize,
 			})
 		}
 
@@ -446,7 +463,7 @@ func ProcessController(ctx fiber.Ctx, controller Controller, s3action string, sv
 		svc.Logger.Log(ctx, nil, responseBytes, s3log.LogMeta{
 			Action:      s3action,
 			BucketOwner: opts.BucketOwner,
-			ObjectSize:  opts.ObjectSize,
+			ObjectSize:  objectSize,
 		})
 	}
 

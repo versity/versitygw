@@ -84,7 +84,7 @@ func (c S3ApiController) PutObjectTagging(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	err = c.be.PutObjectTagging(ctx.RequestCtx(), bucket, key, versionId, tagging)
+	event, err := c.be.PutObjectTagging(ctx.RequestCtx(), bucket, key, versionId, tagging)
 	return &Response{
 		Headers: map[string]*string{
 			"x-amz-version-id": &versionId,
@@ -92,6 +92,8 @@ func (c S3ApiController) PutObjectTagging(ctx fiber.Ctx) (*Response, error) {
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,
 			EventName:   s3event.EventObjectTaggingPut,
+			ObjectETag:  event.ETag,
+			VersionId:   event.VersionId,
 		},
 	}, err
 }
@@ -162,12 +164,28 @@ func (c S3ApiController) PutObjectRetention(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	err = c.be.PutObjectRetention(ctx.RequestCtx(), bucket, key, versionId, data)
+	event, err := c.be.PutObjectRetention(ctx.RequestCtx(), bucket, key, versionId, data)
+	if err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
 	return &Response{
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,
+			EventName:   s3event.EventObjectRetentionPut,
+			ObjectSize:  event.Size,
+			ObjectETag:  event.ETag,
+			VersionId:   event.VersionId,
+			ObjectRetention: &s3event.EventObjectRetentionData{
+				Mode:            retention.Mode,
+				RetainUntilDate: s3event.EventTime(retention.RetainUntilDate.Time),
+			},
 		},
-	}, err
+	}, nil
 }
 
 func (c S3ApiController) PutObjectLegalHold(ctx fiber.Ctx) (*Response, error) {
@@ -368,6 +386,7 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 			ChecksumXXHASH128:    utils.GetStringPtr(checksums[types.ChecksumAlgorithmXxhash128]),
 		})
 	var headers map[string]*string
+	var upload *s3event.EventMultipartUploadData
 	if err == nil {
 		headers = map[string]*string{
 			"ETag":                                            res.ETag,
@@ -384,12 +403,20 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 			"x-amz-server-side-encryption-customer-algorithm": res.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   res.SSECustomerKeyMD5,
 		}
+		upload = &s3event.EventMultipartUploadData{
+			UploadId:   uploadId,
+			PartNumber: partNumber,
+			PartSize:   &contentLength,
+			PartETag:   backend.GetStringFromPtr(res.ETag),
+		}
 	}
 	return &Response{
 		Headers: headers,
 		MetaOpts: &MetaOptions{
-			ContentLength: contentLength,
-			BucketOwner:   parsedAcl.Owner,
+			ContentLength:   contentLength,
+			BucketOwner:     parsedAcl.Owner,
+			EventName:       s3event.EventMultipartUploadPartUploaded,
+			MultipartUpload: upload,
 		},
 	}, err
 
@@ -497,18 +524,27 @@ func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 			ExpectedSourceBucketOwner:      &expectedSrcBucketOwnerUPC,
 		})
 	var headers map[string]*string
+	var upload *s3event.EventMultipartUploadData
 	if err == nil {
 		headers = map[string]*string{
 			"x-amz-copy-source-version-id":                    &resp.CopySourceVersionId,
 			"x-amz-server-side-encryption-customer-algorithm": resp.SSECustomerAlgorithm,
 			"x-amz-server-side-encryption-customer-key-MD5":   resp.SSECustomerKeyMD5,
 		}
+		upload = &s3event.EventMultipartUploadData{
+			UploadId:   uploadId,
+			PartNumber: partNumber,
+			PartSize:   resp.Event.Size,
+			PartETag:   backend.GetStringFromPtr(resp.ETag),
+		}
 	}
 	return &Response{
 		Headers: headers,
 		Data:    resp,
 		MetaOpts: &MetaOptions{
-			BucketOwner: parsedAcl.Owner,
+			BucketOwner:     parsedAcl.Owner,
+			EventName:       s3event.EventMultipartUploadPartCopied,
+			MultipartUpload: upload,
 		},
 	}, err
 }
@@ -545,7 +581,7 @@ func (c S3ApiController) PutObjectAcl(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	err = c.be.PutObjectAcl(ctx.RequestCtx(), &s3.PutObjectAclInput{
+	event, err := c.be.PutObjectAcl(ctx.RequestCtx(), &s3.PutObjectAclInput{
 		Bucket:           &bucket,
 		Key:              &key,
 		GrantFullControl: &grantFullControl,
@@ -559,6 +595,8 @@ func (c S3ApiController) PutObjectAcl(ctx fiber.Ctx) (*Response, error) {
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,
 			EventName:   s3event.EventObjectAclPut,
+			ObjectETag:  event.ETag,
+			VersionId:   event.VersionId,
 		},
 	}, err
 }
@@ -773,6 +811,7 @@ func (c S3ApiController) CopyObject(ctx fiber.Ctx) (*Response, error) {
 		Data: res.CopyObjectResult,
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,
+			ObjectSize:  res.Event.Size,
 			ObjectETag:  etag,
 			VersionId:   res.VersionId,
 			EventName:   s3event.EventObjectCreatedCopy,
@@ -1002,7 +1041,8 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 			ContentLength: contentLength,
 			BucketOwner:   parsedAcl.Owner,
 			ObjectETag:    &res.ETag,
-			ObjectSize:    contentLength,
+			ObjectSize:    &contentLength,
+			VersionId:     utils.GetStringPtr(res.VersionID),
 			EventName:     s3event.EventObjectCreatedPut,
 		},
 	}, err

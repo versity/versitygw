@@ -82,11 +82,11 @@ type Backend interface {
 	ListObjectsV2(context.Context, *s3.ListObjectsV2Input) (s3response.ListObjectsV2Result, error)
 	DeleteObject(context.Context, *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error)
 	DeleteObjects(context.Context, *s3.DeleteObjectsInput) (s3response.DeleteResult, error)
-	PutObjectAcl(context.Context, *s3.PutObjectAclInput) error
+	PutObjectAcl(context.Context, *s3.PutObjectAclInput) (s3response.ObjectEvent, error)
 	ListObjectVersions(context.Context, *s3.ListObjectVersionsInput) (s3response.ListVersionsResult, error)
 
 	// special case object operations
-	RestoreObject(context.Context, *s3.RestoreObjectInput) error
+	RestoreObject(context.Context, *s3.RestoreObjectInput) (s3response.ObjectEvent, error)
 	SelectObjectContent(ctx context.Context, input *s3.SelectObjectContentInput) func(w *bufio.Writer)
 
 	// bucket tagging operations
@@ -96,13 +96,13 @@ type Backend interface {
 
 	// object tagging operations
 	GetObjectTagging(_ context.Context, bucket, object, versionId string) (map[string]string, error)
-	PutObjectTagging(_ context.Context, bucket, object, versionId string, tags map[string]string) error
-	DeleteObjectTagging(_ context.Context, bucket, object, versionId string) error
+	PutObjectTagging(_ context.Context, bucket, object, versionId string, tags map[string]string) (s3response.ObjectEvent, error)
+	DeleteObjectTagging(_ context.Context, bucket, object, versionId string) (s3response.ObjectEvent, error)
 
 	// object lock operations
 	PutObjectLockConfiguration(_ context.Context, bucket string, config []byte) error
 	GetObjectLockConfiguration(_ context.Context, bucket string) ([]byte, error)
-	PutObjectRetention(_ context.Context, bucket, object, versionId string, retention []byte) error
+	PutObjectRetention(_ context.Context, bucket, object, versionId string, retention []byte) (s3response.ObjectEvent, error)
 	GetObjectRetention(_ context.Context, bucket, object, versionId string) ([]byte, error)
 	PutObjectLegalHold(_ context.Context, bucket, object, versionId string, status bool) error
 	GetObjectLegalHold(_ context.Context, bucket, object, versionId string) (*bool, error)
@@ -248,12 +248,12 @@ func (BackendUnsupported) DeleteObject(context.Context, *s3.DeleteObjectInput) (
 func (BackendUnsupported) DeleteObjects(context.Context, *s3.DeleteObjectsInput) (s3response.DeleteResult, error) {
 	return s3response.DeleteResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
-func (BackendUnsupported) PutObjectAcl(context.Context, *s3.PutObjectAclInput) error {
-	return s3err.GetAPIError(s3err.ErrNotImplemented)
+func (BackendUnsupported) PutObjectAcl(context.Context, *s3.PutObjectAclInput) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 
-func (BackendUnsupported) RestoreObject(context.Context, *s3.RestoreObjectInput) error {
-	return s3err.GetAPIError(s3err.ErrNotImplemented)
+func (BackendUnsupported) RestoreObject(context.Context, *s3.RestoreObjectInput) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 func (BackendUnsupported) SelectObjectContent(ctx context.Context, input *s3.SelectObjectContentInput) func(w *bufio.Writer) {
 	return func(w *bufio.Writer) {
@@ -287,11 +287,11 @@ func (BackendUnsupported) DeleteBucketTagging(_ context.Context, bucket string) 
 func (BackendUnsupported) GetObjectTagging(_ context.Context, bucket, object, versionId string) (map[string]string, error) {
 	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
-func (BackendUnsupported) PutObjectTagging(_ context.Context, bucket, object, versionId string, tags map[string]string) error {
-	return s3err.GetAPIError(s3err.ErrNotImplemented)
+func (BackendUnsupported) PutObjectTagging(_ context.Context, bucket, object, versionId string, tags map[string]string) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
-func (BackendUnsupported) DeleteObjectTagging(_ context.Context, bucket, object, versionId string) error {
-	return s3err.GetAPIError(s3err.ErrNotImplemented)
+func (BackendUnsupported) DeleteObjectTagging(_ context.Context, bucket, object, versionId string) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 
 func (BackendUnsupported) PutObjectLockConfiguration(_ context.Context, bucket string, config []byte) error {
@@ -300,8 +300,8 @@ func (BackendUnsupported) PutObjectLockConfiguration(_ context.Context, bucket s
 func (BackendUnsupported) GetObjectLockConfiguration(_ context.Context, bucket string) ([]byte, error) {
 	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
-func (BackendUnsupported) PutObjectRetention(_ context.Context, bucket, object, versionId string, retention []byte) error {
-	return s3err.GetAPIError(s3err.ErrNotImplemented)
+func (BackendUnsupported) PutObjectRetention(_ context.Context, bucket, object, versionId string, retention []byte) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 }
 func (BackendUnsupported) GetObjectRetention(_ context.Context, bucket, object, versionId string) ([]byte, error) {
 	return nil, s3err.GetAPIError(s3err.ErrNotImplemented)

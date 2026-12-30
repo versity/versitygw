@@ -165,6 +165,12 @@ func (az *Azure) serverSideCopyObject(
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err
 	}
+	// Another request may have replaced the copy before its properties were
+	// read: they are not the ones of the copy then.
+	if getString(finalProps.CopyID) != getString(startResp.CopyID) {
+		finalProps = &blob.GetPropertiesResponse{}
+	}
+	event := s3response.ObjectEvent{Size: finalProps.ContentLength}
 
 	if clearMetadata {
 		res, err := dstClient.SetMetadata(ctx, nil, nil)
@@ -230,6 +236,7 @@ func (az *Azure) serverSideCopyObject(
 			LastModified: lastModified,
 			ETag:         backend.GetPtrFromString(etag),
 		},
+		Event: event,
 	}, nil
 }
 
@@ -300,7 +307,7 @@ func (az *Azure) applyCopyObjectLock(ctx context.Context, bucket, key string, in
 		return nil
 	}
 
-	err = az.PutObjectRetention(ctx, bucket, key, "", retention)
+	_, err = az.PutObjectRetention(ctx, bucket, key, "", retention)
 	if err != nil {
 		if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
 			err = s3err.GetAPIError(s3err.ErrMissingObjectLockConfigurationNoSpaces)

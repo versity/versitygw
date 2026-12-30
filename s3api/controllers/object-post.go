@@ -69,7 +69,7 @@ func (c S3ApiController) RestoreObject(ctx fiber.Ctx) (*Response, error) {
 		}, s3err.GetAPIError(s3err.ErrMalformedXML)
 	}
 
-	err = c.be.RestoreObject(ctx.RequestCtx(), &s3.RestoreObjectInput{
+	event, err := c.be.RestoreObject(ctx.RequestCtx(), &s3.RestoreObjectInput{
 		Bucket:         &bucket,
 		Key:            &key,
 		RestoreRequest: &restoreRequest,
@@ -77,7 +77,10 @@ func (c S3ApiController) RestoreObject(ctx fiber.Ctx) (*Response, error) {
 	return &Response{
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,
-			EventName:   s3event.EventObjectRestoreCompleted,
+			EventName:   s3event.EventObjectRestorePost,
+			ObjectSize:  event.Size,
+			ObjectETag:  event.ETag,
+			VersionId:   event.VersionId,
 		},
 	}, err
 }
@@ -441,16 +444,22 @@ func (c S3ApiController) CompleteMultipartUpload(ctx fiber.Ctx) (*Response, erro
 		objUrl := utils.GenerateObjectLocation(ctx, c.virtualDomain, bucket, key)
 		res.Location = &objUrl
 	}
+	eventName := s3event.EventCompleteMultipartUpload
+	if res.Event.Repeated {
+		eventName = ""
+	}
 	return &Response{
 		Data: res,
 		Headers: map[string]*string{
 			"x-amz-version-id": &versid,
 		},
 		MetaOpts: &MetaOptions{
-			BucketOwner: parsedAcl.Owner,
-			ObjectETag:  res.ETag,
-			EventName:   s3event.EventCompleteMultipartUpload,
-			VersionId:   &versid,
+			BucketOwner:     parsedAcl.Owner,
+			ObjectSize:      res.Event.Size,
+			ObjectETag:      res.ETag,
+			EventName:       eventName,
+			VersionId:       &versid,
+			MultipartUpload: &s3event.EventMultipartUploadData{UploadId: uploadId},
 		},
 	}, err
 }

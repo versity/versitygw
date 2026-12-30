@@ -472,35 +472,41 @@ func (s *ScoutFS) glacierFileToObj(bucket string, fetchOwner bool) backend.GetOb
 
 // RestoreObject will set stage request on file if offline and do nothing if
 // file is online
-func (s *ScoutFS) RestoreObject(_ context.Context, input *s3.RestoreObjectInput) (err error) {
+func (s *ScoutFS) RestoreObject(ctx context.Context, input *s3.RestoreObjectInput) (_ s3response.ObjectEvent, err error) {
 	defer backend.MapPermissionErr(&err)
 
 	bucket := *input.Bucket
 	object := *input.Key
 
 	if !s.isBucketValid(bucket) {
-		return s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
+		return s3response.ObjectEvent{}, s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
 	}
 
 	err = s.DoesBucketExist(bucket)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	err = s.ValidateObjectKey(bucket, object)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
-	err = setStaging(s.ObjectPath(bucket, object))
+	f, err := os.Open(s.ObjectPath(bucket, object))
 	if errors.Is(err, fs.ErrNotExist) {
-		return s3err.GetAPIError(s3err.ErrNoSuchKey)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	if err != nil {
-		return fmt.Errorf("stage object: %w", err)
+		return s3response.ObjectEvent{}, fmt.Errorf("open object: %w", err)
+	}
+	defer f.Close()
+
+	err = setStaging(f)
+	if err != nil {
+		return s3response.ObjectEvent{}, fmt.Errorf("stage object: %w", err)
 	}
 
-	return nil
+	return s.ObjectEvent(ctx, f, bucket, object), nil
 }
 
 func isStaging(objname string) (bool, error) {
@@ -518,16 +524,6 @@ func isStaging(objname string) (bool, error) {
 	}
 
 	return flags&Staging == Staging, nil
-}
-
-func setFlag(objname string, flag uint64) error {
-	f, err := os.Open(objname)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	return fsetFlag(f, flag)
 }
 
 func fsetFlag(f *os.File, flag uint64) error {
@@ -559,8 +555,8 @@ func fsetFlag(f *os.File, flag uint64) error {
 	return xattr.FSet(f, flagskey, b)
 }
 
-func setStaging(objname string) error {
-	return setFlag(objname, Staging)
+func setStaging(f *os.File) error {
+	return fsetFlag(f, Staging)
 }
 
 func setNoArchive(f *os.File) error {

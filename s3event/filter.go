@@ -26,23 +26,33 @@ import (
 type EventType string
 
 const (
-	EventObjectCreated              EventType = "s3:ObjectCreated:*" // ObjectCreated
-	EventObjectCreatedPut           EventType = "s3:ObjectCreated:Put"
-	EventObjectCreatedPost          EventType = "s3:ObjectCreated:Post"
-	EventObjectCreatedCopy          EventType = "s3:ObjectCreated:Copy"
-	EventCompleteMultipartUpload    EventType = "s3:ObjectCreated:CompleteMultipartUpload"
-	EventObjectRemoved              EventType = "s3:ObjectRemoved:*"
-	EventObjectRemovedDelete        EventType = "s3:ObjectRemoved:Delete"
-	EventObjectRemovedDeleteObjects EventType = "s3:ObjectRemoved:DeleteObjects" // non AWS custom type for DeleteObjects
-	EventObjectTagging              EventType = "s3:ObjectTagging:*"             // ObjectTagging
+	EventObjectCreated                    EventType = "s3:ObjectCreated:*" // ObjectCreated
+	EventObjectCreatedPut                 EventType = "s3:ObjectCreated:Put"
+	EventObjectCreatedPost                EventType = "s3:ObjectCreated:Post"
+	EventObjectCreatedCopy                EventType = "s3:ObjectCreated:Copy"
+	EventCompleteMultipartUpload          EventType = "s3:ObjectCreated:CompleteMultipartUpload"
+	EventMultipartUpload                  EventType = "s3:MultipartUpload:*" // MultipartUpload
+	EventMultipartUploadPartUploaded      EventType = "s3:MultipartUpload:PartUploaded"
+	EventMultipartUploadPartCopied        EventType = "s3:MultipartUpload:PartCopied"
+	EventMultipartUploadAborted           EventType = "s3:MultipartUpload:Aborted"
+	EventObjectRemoved                    EventType = "s3:ObjectRemoved:*" // ObjectRemoved
+	EventObjectRemovedDelete              EventType = "s3:ObjectRemoved:Delete"
+	EventObjectRemovedDeleteMarkerCreated EventType = "s3:ObjectRemoved:DeleteMarkerCreated"
+	// EventObjectRemovedDeleteObjects is not an S3 event type and no event
+	// is sent with it. The controllers name DeleteObjects requests by it,
+	// and in a filter it decides for the events of these requests, which are
+	// EventObjectRemovedDelete and EventObjectRemovedDeleteMarkerCreated.
+	EventObjectRemovedDeleteObjects EventType = "s3:ObjectRemoved:DeleteObjects"
+	EventObjectTagging              EventType = "s3:ObjectTagging:*" // ObjectTagging
 	EventObjectTaggingPut           EventType = "s3:ObjectTagging:Put"
 	EventObjectTaggingDelete        EventType = "s3:ObjectTagging:Delete"
 	EventObjectAclPut               EventType = "s3:ObjectAcl:Put"
+	EventObjectRetentionPut         EventType = "s3:ObjectRetention:Put"
 	EventObjectRestore              EventType = "s3:ObjectRestore:*" // ObjectRestore
 	EventObjectRestorePost          EventType = "s3:ObjectRestore:Post"
-	EventObjectRestoreCompleted     EventType = "s3:ObjectRestore:Completed"
-	// EventObjectRestorePost       EventType = "s3:ObjectRestore:Post"
-	// EventObjectRestoreDelete     EventType = "s3:ObjectRestore:Delete"
+	// EventObjectRestoreCompleted is accepted in a filter, but not sent: the
+	// gateway doesn't know when a restore it initiated completes.
+	EventObjectRestoreCompleted EventType = "s3:ObjectRestore:Completed"
 )
 
 func (event EventType) IsValid() bool {
@@ -50,22 +60,41 @@ func (event EventType) IsValid() bool {
 	return ok
 }
 
+// hasSequencer reports whether the events of the type carry a sequencer: the
+// ones that write or remove data do.
+func (event EventType) hasSequencer() bool {
+	switch event {
+	case EventObjectCreatedPut, EventObjectCreatedPost, EventObjectCreatedCopy,
+		EventCompleteMultipartUpload,
+		EventMultipartUploadPartUploaded, EventMultipartUploadPartCopied,
+		EventObjectRemovedDelete, EventObjectRemovedDeleteMarkerCreated:
+		return true
+	}
+	return false
+}
+
 var supportedEventFilters = map[EventType]struct{}{
-	EventObjectCreated:              {},
-	EventObjectCreatedPut:           {},
-	EventObjectCreatedPost:          {},
-	EventObjectCreatedCopy:          {},
-	EventCompleteMultipartUpload:    {},
-	EventObjectRemoved:              {},
-	EventObjectRemovedDelete:        {},
-	EventObjectRemovedDeleteObjects: {},
-	EventObjectTagging:              {},
-	EventObjectTaggingPut:           {},
-	EventObjectTaggingDelete:        {},
-	EventObjectAclPut:               {},
-	EventObjectRestore:              {},
-	EventObjectRestorePost:          {},
-	EventObjectRestoreCompleted:     {},
+	EventObjectCreated:                    {},
+	EventObjectCreatedPut:                 {},
+	EventObjectCreatedPost:                {},
+	EventObjectCreatedCopy:                {},
+	EventCompleteMultipartUpload:          {},
+	EventMultipartUpload:                  {},
+	EventMultipartUploadPartUploaded:      {},
+	EventMultipartUploadPartCopied:        {},
+	EventMultipartUploadAborted:           {},
+	EventObjectRemoved:                    {},
+	EventObjectRemovedDelete:              {},
+	EventObjectRemovedDeleteMarkerCreated: {},
+	EventObjectRemovedDeleteObjects:       {},
+	EventObjectTagging:                    {},
+	EventObjectTaggingPut:                 {},
+	EventObjectTaggingDelete:              {},
+	EventObjectAclPut:                     {},
+	EventObjectRetentionPut:               {},
+	EventObjectRestore:                    {},
+	EventObjectRestorePost:                {},
+	EventObjectRestoreCompleted:           {},
 }
 
 type EventFilter map[EventType]bool
@@ -112,6 +141,24 @@ func (ef EventFilter) Validate() error {
 	}
 
 	return nil
+}
+
+// warnings describes the rules that enable less than they did before the
+// gateway sent the S3 event types of delete markers and restore requests.
+func (ef EventFilter) warnings() []string {
+	var warnings []string
+	if _, named := ef[EventObjectRemovedDeleteMarkerCreated]; !named &&
+		ef[EventObjectRemovedDelete] && !ef.Filter(EventObjectRemovedDeleteMarkerCreated) {
+		warnings = append(warnings, fmt.Sprintf(
+			"%v is enabled, but not %v, which is the event of a delete that creates a delete marker. Set it to true or false to remove this warning",
+			EventObjectRemovedDelete, EventObjectRemovedDeleteMarkerCreated))
+	}
+	if ef[EventObjectRestoreCompleted] && !ef.Filter(EventObjectRestorePost) {
+		warnings = append(warnings, fmt.Sprintf(
+			"%v is enabled, but never sent. The event of a restore request is %v, which is not enabled",
+			EventObjectRestoreCompleted, EventObjectRestorePost))
+	}
+	return warnings
 }
 
 func (ef EventFilter) Filter(event EventType) bool {

@@ -222,8 +222,8 @@ func (n *noOp) GetObjectLockConfiguration(_ context.Context, bucket string) ([]b
 	return nil, s3err.GetBucketErr(s3err.ErrObjectLockConfigurationNotFound, bucket)
 }
 
-func (n *noOp) PutObjectTagging(context.Context, string, string, string, map[string]string) error {
-	return nil
+func (n *noOp) PutObjectTagging(context.Context, string, string, string, map[string]string) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, nil
 }
 
 func (n *noOp) GetObjectTagging(context.Context, string, string, string) (map[string]string, error) {
@@ -231,6 +231,6 @@ func (n *noOp) GetObjectTagging(context.Context, string, string, string) (map[st
 	return tags, nil
 }
 
-func (n *noOp) DeleteObjectTagging(context.Context, string, string, string) error {
-	return nil
+func (n *noOp) DeleteObjectTagging(context.Context, string, string, string) (s3response.ObjectEvent, error) {
+	return s3response.ObjectEvent{}, nil
 }

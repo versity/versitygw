@@ -304,14 +304,16 @@ func bucketCalls(ctx context.Context, p *Posix, bucket, object, uploadID string)
 			return err
 		}},
 		{"PutObjectTagging", func(b string) error {
-			return p.PutObjectTagging(ctx, b, object, "", map[string]string{"k": "v"})
+			_, err := p.PutObjectTagging(ctx, b, object, "", map[string]string{"k": "v"})
+			return err
 		}},
 		{"GetObjectTagging", func(b string) error {
 			_, err := p.GetObjectTagging(ctx, b, object, "")
 			return err
 		}},
 		{"DeleteObjectTagging", func(b string) error {
-			return p.DeleteObjectTagging(ctx, b, object, "")
+			_, err := p.DeleteObjectTagging(ctx, b, object, "")
+			return err
 		}},
 		{"PutObjectLegalHold", func(b string) error {
 			return p.PutObjectLegalHold(ctx, b, object, "", true)
@@ -321,7 +323,8 @@ func bucketCalls(ctx context.Context, p *Posix, bucket, object, uploadID string)
 			return err
 		}},
 		{"PutObjectRetention", func(b string) error {
-			return p.PutObjectRetention(ctx, b, object, "", []byte(`{"Mode":"GOVERNANCE"}`))
+			_, err := p.PutObjectRetention(ctx, b, object, "", []byte(`{"Mode":"GOVERNANCE"}`))
+			return err
 		}},
 		{"GetObjectRetention", func(b string) error {
 			_, err := p.GetObjectRetention(ctx, b, object, "")

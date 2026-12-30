@@ -531,7 +531,7 @@ func (az *Azure) PutObject(ctx context.Context, po s3response.PutObjectInput) (s
 		if err != nil {
 			return s3response.PutObjectOutput{}, fmt.Errorf("parse object lock retention: %w", err)
 		}
-		err = az.PutObjectRetention(ctx, *po.Bucket, *po.Key, "", retParsed)
+		_, err = az.PutObjectRetention(ctx, *po.Bucket, *po.Key, "", retParsed)
 		if err != nil {
 			if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
 				err = s3err.GetAPIError(s3err.ErrMissingObjectLockConfigurationNoSpaces)
@@ -1355,7 +1355,7 @@ func (az *Azure) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput
 			IfMatchSize:             obj.Size,
 		})
 		if err == nil {
-			delResult = append(delResult, types.DeletedObject{Key: obj.Key})
+			delResult = append(delResult, types.DeletedObject{Key: obj.Key, VersionId: obj.VersionId})
 		} else {
 			errs = append(errs, s3err.ObjectDeleteError(obj.Key, obj.VersionId, err))
 		}
@@ -1437,25 +1437,25 @@ func (az *Azure) CopyObject(ctx context.Context, input s3response.CopyObjectInpu
 			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrInvalidCopyDest)
 		}
 
-		resp, err := dstClient.GetProperties(ctx, nil)
-		if err != nil {
-			return s3response.CopyObjectOutput{}, azureErrToS3Err(err)
-		}
-
-		if resp.ContentLength != nil && *resp.ContentLength > az.copyObjectThreshold {
-			return s3response.CopyObjectOutput{}, s3err.GetCopySourceObjectTooLargeErr(az.copyObjectThreshold)
-		}
-
 		// Set object meta http headers
-		res, err := dstClient.SetHTTPHeaders(ctx, blob.HTTPHeaders{
-			BlobCacheControl:       input.CacheControl,
-			BlobContentDisposition: input.ContentDisposition,
-			BlobContentEncoding:    input.ContentEncoding,
-			BlobContentLanguage:    input.ContentLanguage,
-			BlobContentType:        input.ContentType,
-		}, nil)
+		var res blob.SetHTTPHeadersResponse
+		resp, err := updateBlob(ctx, dstClient, func(props blob.GetPropertiesResponse, unchanged *blob.AccessConditions) error {
+			if props.ContentLength != nil && *props.ContentLength > az.copyObjectThreshold {
+				return s3err.GetCopySourceObjectTooLargeErr(az.copyObjectThreshold)
+			}
+
+			var err error
+			res, err = dstClient.SetHTTPHeaders(ctx, blob.HTTPHeaders{
+				BlobCacheControl:       input.CacheControl,
+				BlobContentDisposition: input.ContentDisposition,
+				BlobContentEncoding:    input.ContentEncoding,
+				BlobContentLanguage:    input.ContentLanguage,
+				BlobContentType:        input.ContentType,
+			}, &blob.SetHTTPHeadersOptions{AccessConditions: unchanged})
+			return err
+		})
 		if err != nil {
-			return s3response.CopyObjectOutput{}, azureErrToS3Err(err)
+			return s3response.CopyObjectOutput{}, err
 		}
 
 		meta := input.Metadata
@@ -1498,6 +1498,7 @@ func (az *Azure) CopyObject(ctx context.Context, input s3response.CopyObjectInpu
 				LastModified: res.LastModified,
 				ETag:         backend.GetPtrFromString(convertAzureEtag(res.ETag)),
 			},
+			Event: s3response.ObjectEvent{Size: resp.ContentLength},
 		}, nil
 	}
 
@@ -1599,24 +1600,26 @@ func (az *Azure) CopyObject(ctx context.Context, input s3response.CopyObjectInpu
 		CopyObjectResult: &s3response.CopyObjectResult{
 			ETag: &resp.ETag,
 		},
+		Event: s3response.ObjectEvent{Size: resp.Size},
 	}, nil
 }
 
-func (az *Azure) PutObjectTagging(ctx context.Context, bucket, object, _ string, tags map[string]string) error {
+func (az *Azure) PutObjectTagging(ctx context.Context, bucket, object, _ string, tags map[string]string) (s3response.ObjectEvent, error) {
 	if az.isMetaContainer(bucket) {
-		return s3err.GetAPIError(s3err.ErrAccessDenied)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
 	client, err := az.getBlobClient(bucket, object)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	_, err = client.SetTags(ctx, tags, nil)
 	if err != nil {
-		return azureErrToS3Err(err)
+		return s3response.ObjectEvent{}, azureErrToS3Err(err)
 	}
 
-	return nil
+	// the response has neither the ETag nor the size of the blob
+	return s3response.ObjectEvent{}, nil
 }
 
 func (az *Azure) GetObjectTagging(ctx context.Context, bucket, object, _ string) (map[string]string, error) {
@@ -1636,21 +1639,22 @@ func (az *Azure) GetObjectTagging(ctx context.Context, bucket, object, _ string)
 	return parseAzTags(tags.BlobTagSet), nil
 }
 
-func (az *Azure) DeleteObjectTagging(ctx context.Context, bucket, object, _ string) error {
+func (az *Azure) DeleteObjectTagging(ctx context.Context, bucket, object, _ string) (s3response.ObjectEvent, error) {
 	if az.isMetaContainer(bucket) {
-		return s3err.GetAPIError(s3err.ErrAccessDenied)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
 	client, err := az.getBlobClient(bucket, object)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	_, err = client.SetTags(ctx, map[string]string{}, nil)
 	if err != nil {
-		return azureErrToS3Err(err)
+		return s3response.ObjectEvent{}, azureErrToS3Err(err)
 	}
 
-	return nil
+	// the response has neither the ETag nor the size of the blob
+	return s3response.ObjectEvent{}, nil
 }
 
 func (az *Azure) CreateMultipartUpload(ctx context.Context, input s3response.CreateMultipartUploadInput) (s3response.InitiateMultipartUploadResult, error) {
@@ -2223,9 +2227,19 @@ func (az *Azure) AbortMultipartUpload(ctx context.Context, input *s3.AbortMultip
 			return s3err.GetPreconditionFailedErr(s3err.ConditionIfMatchInitiatedTime)
 		}
 	}
-	_, err := az.client.DeleteBlob(ctx, *input.Bucket, tmpPath, nil)
+	completed, err := az.completedUpload(ctx, *input.Bucket, *input.Key, *input.UploadId)
+	if err != nil {
+		return err
+	}
+
+	_, err = az.client.DeleteBlob(ctx, *input.Bucket, tmpPath, nil)
 	if err != nil {
 		return parseMpError(err)
+	}
+	if completed != nil {
+		// CompleteMultipartUpload failed to clean up the upload: the blob is
+		// the completed object, not the uploaded parts
+		return s3err.GetAPIError(s3err.ErrNoSuchUpload)
 	}
 
 	// Cleanup the uploaded parts
@@ -2240,6 +2254,32 @@ func (az *Azure) AbortMultipartUpload(ctx context.Context, input *s3.AbortMultip
 	}
 
 	return nil
+}
+
+// completedUpload returns the properties of the object at key if it was
+// completed from the upload, and nil if it wasn't or there is no object.
+func (az *Azure) completedUpload(ctx context.Context, bucket, key, uploadId string) (*blob.GetPropertiesResponse, error) {
+	client, err := az.getBlobClient(bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	props, err := client.GetProperties(ctx, nil)
+	if err != nil {
+		err = azureErrToS3Err(err)
+		if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	mpMetaStr := props.Metadata[string(keyMpMetadata)]
+	if mpMetaStr == nil {
+		return nil, nil
+	}
+	mpMeta, err := backend.UnmarshalMpUploadMetadata([]byte(*mpMetaStr), true)
+	if err != nil || mpMeta.UploadID != uploadId {
+		return nil, nil
+	}
+	return &props, nil
 }
 
 // Commits all the uncommitted blocks inside the block blob
@@ -2275,21 +2315,16 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 		// completed. Check the final object's mp-metadata and return success
 		// if the upload IDs match.
 		if errors.Is(mpErr, s3err.GetAPIError(s3err.ErrNoSuchUpload)) {
-			finalClient, clientErr := az.getBlobClient(*input.Bucket, *input.Key)
-			if clientErr == nil {
-				finalProps, propErr := finalClient.GetProperties(ctx, nil)
-				if propErr == nil {
-					if mpMetaStr, ok := finalProps.Metadata[string(keyMpMetadata)]; ok && mpMetaStr != nil {
-						mpMeta, metaErr := backend.UnmarshalMpUploadMetadata([]byte(*mpMetaStr), true)
-						if metaErr == nil && mpMeta.UploadID == *input.UploadId {
-							return s3response.CompleteMultipartUploadResult{
-								Bucket: input.Bucket,
-								Key:    input.Key,
-								ETag:   backend.GetPtrFromString(convertAzureEtag(finalProps.ETag)),
-							}, "", nil
-						}
-					}
-				}
+			completed, err := az.completedUpload(ctx, *input.Bucket, *input.Key, *input.UploadId)
+			if err == nil && completed != nil {
+				// deleting the tmp blob is the last step of the request that
+				// completed the upload, and can't fail it
+				return s3response.CompleteMultipartUploadResult{
+					Bucket: input.Bucket,
+					Key:    input.Key,
+					ETag:   backend.GetPtrFromString(convertAzureEtag(completed.ETag)),
+					Event:  s3response.ObjectEvent{Repeated: true},
+				}, "", nil
 			}
 		}
 		return res, "", mpErr
@@ -2436,16 +2471,18 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 		return res, "", parseMpError(err)
 	}
 
-	// cleanup the multipart upload
+	// Cleanup the multipart upload. The object is created by now, so a failure
+	// doesn't fail the request.
 	_, err = blobClient.Delete(ctx, nil)
 	if err != nil {
-		return res, "", parseMpError(err)
+		debuglogger.Logf("delete the completed multipart upload %q of %q/%q: %v", *input.UploadId, *input.Bucket, *input.Key, err)
 	}
 
 	return s3response.CompleteMultipartUploadResult{
 		Bucket: input.Bucket,
 		Key:    input.Key,
 		ETag:   backend.GetPtrFromString(convertAzureEtag(resp.ETag)),
+		Event:  s3response.ObjectEvent{Size: &totalSize},
 	}, "", nil
 }
 
@@ -2584,40 +2621,68 @@ func (az *Azure) GetObjectLockConfiguration(ctx context.Context, bucket string) 
 	return cfg, nil
 }
 
-func (az *Azure) PutObjectRetention(ctx context.Context, bucket, object, versionId string, retention []byte) error {
+func (az *Azure) PutObjectRetention(ctx context.Context, bucket, object, versionId string, retention []byte) (s3response.ObjectEvent, error) {
 	if az.isMetaContainer(bucket) {
-		return s3err.GetAPIError(s3err.ErrAccessDenied)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
 	err := az.isBucketObjectLockEnabled(ctx, bucket)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	blobClient, err := az.getBlobClient(bucket, object)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
-	blobProps, err := blobClient.GetProperties(ctx, nil)
-	if err != nil {
-		return azureErrToS3Err(err)
-	}
-
-	meta := blobProps.Metadata
-	if meta == nil {
-		meta = map[string]*string{
-			string(keyObjRetention): backend.GetPtrFromString(string(retention)),
+	var res blob.SetMetadataResponse
+	blobProps, err := updateBlob(ctx, blobClient, func(props blob.GetPropertiesResponse, unchanged *blob.AccessConditions) error {
+		meta := props.Metadata
+		if meta == nil {
+			meta = map[string]*string{}
 		}
-	} else {
 		meta[string(keyObjRetention)] = backend.GetPtrFromString(string(retention))
-	}
 
-	_, err = blobClient.SetMetadata(ctx, meta, nil)
+		var err error
+		res, err = blobClient.SetMetadata(ctx, meta, &blob.SetMetadataOptions{AccessConditions: unchanged})
+		return err
+	})
 	if err != nil {
-		return azureErrToS3Err(err)
+		return s3response.ObjectEvent{}, err
 	}
 
-	return nil
+	return s3response.ObjectEvent{
+		Size: blobProps.ContentLength,
+		ETag: backend.GetPtrFromString(convertAzureEtag(res.ETag)),
+	}, nil
+}
+
+// maxBlobUpdateRetries bounds the retries of updateBlob.
+const maxBlobUpdateRetries = 10
+
+// updateBlob calls update with the properties of a blob and the condition that
+// the blob hasn't changed since they were read, and starts over when it has.
+// The properties returned are the ones of the blob that was updated.
+func updateBlob(ctx context.Context, client *blob.Client, update func(props blob.GetPropertiesResponse, unchanged *blob.AccessConditions) error) (blob.GetPropertiesResponse, error) {
+	for range maxBlobUpdateRetries {
+		props, err := client.GetProperties(ctx, nil)
+		if err != nil {
+			return blob.GetPropertiesResponse{}, azureErrToS3Err(err)
+		}
+
+		err = update(props, &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: props.ETag},
+		})
+		if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+			continue
+		}
+		if err != nil {
+			return blob.GetPropertiesResponse{}, azureErrToS3Err(err)
+		}
+		return props, nil
+	}
+
+	return blob.GetPropertiesResponse{}, s3err.GetAPIError(s3err.ErrSlowDown)
 }
 
 func (az *Azure) GetObjectRetention(ctx context.Context, bucket, object, versionId string) ([]byte, error) {

@@ -31,6 +31,22 @@ const (
 	iso8601TimeFormatWithTZ   = "2006-01-02T15:04:05-0700"
 )
 
+// ObjectEvent is what a backend call returns for the S3 event of its request,
+// apart from the S3 response. It describes the object the call has changed, as
+// the call itself saw it, so another request can't change what the event says.
+// A field the backend doesn't know is nil, and the event is sent without it.
+// The calls that return the ETag and version ID in their response don't repeat
+// them here.
+type ObjectEvent struct {
+	Size      *int64
+	ETag      *string
+	VersionId *string
+	// Repeated is set when an earlier request does or did the work of this one,
+	// and sends the event. A backend that can't tell that the earlier request
+	// got to its end leaves it unset: an event sent twice is better than none.
+	Repeated bool
+}
+
 type PutObjectOutput struct {
 	ETag              string
 	VersionID         string
@@ -436,6 +452,9 @@ type CopyObjectOutput struct {
 	SSEKMSKeyId             *string
 	ServerSideEncryption    types.ServerSideEncryption
 	VersionId               *string
+
+	// Event has the size of the new object.
+	Event ObjectEvent
 }
 
 type CopyObjectResult struct {
@@ -489,6 +508,9 @@ type CopyPartResult struct {
 	CopySourceVersionId  string  `xml:"-"`
 	SSECustomerAlgorithm *string `xml:"-"`
 	SSECustomerKeyMD5    *string `xml:"-"`
+
+	// Event has the size of the part.
+	Event ObjectEvent `xml:"-"`
 }
 
 func (r CopyPartResult) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
@@ -528,6 +550,9 @@ type CompleteMultipartUploadResult struct {
 	ChecksumXXHASH3   *string
 	ChecksumXXHASH128 *string
 	ChecksumType      *types.ChecksumType
+
+	// Event has the size of the object, and tells a repeated request apart.
+	Event ObjectEvent `xml:"-"`
 }
 
 type AccessControlPolicy struct {
