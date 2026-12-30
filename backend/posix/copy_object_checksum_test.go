@@ -682,3 +682,37 @@ func TestUploadPartCopyComposite(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadPartCopyMissingSource(t *testing.T) {
+	ctx := context.Background()
+	bucket, key := "bucket", "dst"
+	p := newVersionedTestPosix(t, metaModes(t)["xattr"])
+	createTestBucket(t, p, bucket)
+	mp, err := p.CreateMultipartUpload(ctx, s3response.CreateMultipartUploadInput{
+		Bucket: &bucket, Key: &key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(source string) {
+		t.Helper()
+		_, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket: &bucket, Key: &key, UploadId: &mp.UploadId,
+			PartNumber: aws.Int32(1), CopySource: aws.String(bucket + "/" + source),
+		})
+		if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
+			t.Errorf("copy from %q: got %v, want NoSuchKey", source, err)
+		}
+	}
+
+	putVersion(t, p, "file", "")
+	check("missing")
+	check("file/child")
+
+	if err := p.PutBucketVersioning(ctx, bucket, types.BucketVersioningStatusEnabled); err != nil {
+		t.Fatal(err)
+	}
+	version := putVersion(t, p, "file", "data")
+	check("file/child?versionId=" + version)
+}
