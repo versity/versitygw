@@ -34,6 +34,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	"github.com/versity/versitygw/iamapi/iamerr"
 	iamtypes "github.com/versity/versitygw/iamapi/types"
 	"github.com/versity/versitygw/internal/sessiontoken"
 	"github.com/versity/versitygw/s3err"
@@ -1085,4 +1086,37 @@ func getRoleAs(principal *s3IAMPrincipal, roleName string) error {
 	defer cancel()
 	_, err := iam.NewFromConfig(cfg).GetRole(ctx, &iam.GetRoleInput{RoleName: &roleName})
 	return err
+}
+
+// Send the request directly because the SDK rejects a missing required name.
+func checkIAMListMissingName(s *S3Conf, testName, action, field string) error {
+	return authHandler(s, &authConfig{
+		testName: testName,
+		method:   http.MethodPost,
+		service:  "iam",
+		region:   iamAuthRegion,
+		body:     []byte("Action=" + action + "&Version=2010-05-08"),
+		date:     time.Now().UTC(),
+		headers:  map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+	}, func(req *http.Request) error {
+		return checkIAMAuthRequest(s, req, iamerr.MissingValue(field))
+	})
+}
+
+func listIAMGroupsForUser(client *iam.Client, input *iam.ListGroupsForUserInput) (*iam.ListGroupsForUserOutput, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return client.ListGroupsForUser(ctx, input)
+}
+
+func listIAMAttachedRolePolicies(client *iam.Client, input *iam.ListAttachedRolePoliciesInput) (*iam.ListAttachedRolePoliciesOutput, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return client.ListAttachedRolePolicies(ctx, input)
+}
+
+func listIAMInstanceProfilesForRole(client *iam.Client, input *iam.ListInstanceProfilesForRoleInput) (*iam.ListInstanceProfilesForRoleOutput, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	return client.ListInstanceProfilesForRole(ctx, input)
 }

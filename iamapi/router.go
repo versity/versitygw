@@ -69,6 +69,8 @@ func (r *IAMApiRouter) Init() {
 		"GetUser":    r.Ctrl.GetUser,
 		"ListUsers":  r.Ctrl.ListUsers,
 		"UpdateUser": r.Ctrl.UpdateUser,
+		// User Groups
+		"ListGroupsForUser": r.Ctrl.ListGroupsForUser,
 		// User Tagging
 		"TagUser":      r.Ctrl.TagUser,
 		"UntagUser":    r.Ctrl.UntagUser,
@@ -90,6 +92,9 @@ func (r *IAMApiRouter) Init() {
 		"ListRoles":              r.Ctrl.ListRoles,
 		"DeleteRole":             r.Ctrl.DeleteRole,
 		"UpdateAssumeRolePolicy": r.Ctrl.UpdateAssumeRolePolicy,
+		// Role Associations
+		"ListAttachedRolePolicies":    r.Ctrl.ListAttachedRolePolicies,
+		"ListInstanceProfilesForRole": r.Ctrl.ListInstanceProfilesForRole,
 		// Role Tagging
 		"TagRole":      r.Ctrl.TagRole,
 		"UntagRole":    r.Ctrl.UntagRole,
