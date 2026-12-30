@@ -2966,10 +2966,27 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		return res, "", err
 	}
 	err = os.Rename(uploadIDDir, uploadIDInProgress)
-	unlockClaim()
 	if errors.Is(err, fs.ErrNotExist) {
-		// Another call already claimed this slot and is still assembling the object.
+		// The call that completes the upload holds the lock from before it
+		// publishes the object until it returns, so while this one has it the
+		// object and the in-progress directory tell how far the other got.
+		defer unlockClaim()
+
+		// Another call already claimed this slot.
 		if _, statErr := os.Stat(uploadIDInProgress); statErr == nil {
+			completed, err := p.completedUpload(bucket, key, uploadID)
+			if err == nil {
+				// It was cut off after it published the object, and has not
+				// returned what the event needs.
+				return s3response.CompleteMultipartUploadResult{
+					Bucket: &bucket,
+					ETag:   &completed.etag,
+					Key:    &key,
+					Event:  s3response.ObjectEvent{Size: &completed.size},
+				}, completed.versionID, nil
+			}
+
+			// It is still assembling the object.
 			etag := multipartClaimToken
 			if p.dataIntegrityEtag {
 				etag, err = predictDataIntegrityFinalETag(activeUploadName)
@@ -2982,68 +2999,31 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 				Bucket: &bucket,
 				ETag:   &etag,
 				Key:    &key,
+				Event:  s3response.ObjectEvent{Repeated: true},
 			}, "", nil
 		}
 		// Directory is gone: a completed upload is linked before its
 		// in-progress directory is removed, so it is the object at this key
-		// carrying this upload ID. No object, or an object written any other
-		// way (a PutObject or another upload), means there is no such upload.
-		// Multipart uploads are never created for keys with a trailing slash,
-		// and a directory at the object path is the object of such a key.
-		if strings.HasSuffix(object, "/") {
-			return res, "", s3err.GetAPIError(s3err.ErrNoSuchUpload)
-		}
-		fi, err := os.Stat(p.ObjectPath(bucket, object))
-		if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-			return res, "", s3err.GetAPIError(s3err.ErrNoSuchUpload)
-		}
-		if isErrNameTooLong(err) {
-			return res, "", s3err.GetKeyTooLongErr(int64(len(key)), 1024)
-		}
+		// carrying this upload ID.
+		completed, err := p.completedUpload(bucket, key, uploadID)
 		if err != nil {
-			return res, "", fmt.Errorf("stat object: %w", err)
+			return res, "", err
 		}
-		if fi.IsDir() {
-			return res, "", s3err.GetAPIError(s3err.ErrNoSuchUpload)
-		}
-		mpMetaBytes, err := p.meta.RetrieveAttribute(nil, bucket, object, mpMetaKey)
-		if errors.Is(err, meta.ErrNoSuchKey) || errors.Is(err, fs.ErrNotExist) {
-			return res, "", s3err.GetAPIError(s3err.ErrNoSuchUpload)
-		}
-		if err != nil {
-			return res, "", fmt.Errorf("get object multipart metadata: %w", err)
-		}
-		mpMeta, err := backend.UnmarshalMpUploadMetadata(mpMetaBytes, false)
-		if err != nil {
-			return res, "", fmt.Errorf("parse object multipart metadata: %w", err)
-		}
-		if mpMeta.UploadID != uploadID {
-			return res, "", s3err.GetAPIError(s3err.ErrNoSuchUpload)
-		}
-
-		etagBytes, err := p.meta.RetrieveAttribute(nil, bucket, object, etagkey)
-		if err != nil {
-			return res, "", fmt.Errorf("get object etag: %w", err)
-		}
-		etag := string(etagBytes)
 		// A retry has to list the parts the upload was completed with. The
 		// data integrity ETag is the object checksum rather than the ETag of
 		// the parts, so only the upload ID is checked in that mode.
-		if !p.dataIntegrityEtag && etag != multipartClaimToken {
+		if !p.dataIntegrityEtag && completed.etag != multipartClaimToken {
 			return res, "", s3err.GetAPIError(s3err.ErrNoSuchUpload)
-		}
-
-		versionID, err := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
-		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
-			return res, "", fmt.Errorf("get object version id: %w", err)
 		}
 
 		return s3response.CompleteMultipartUploadResult{
 			Bucket: &bucket,
-			ETag:   &etag,
+			ETag:   &completed.etag,
 			Key:    &key,
-		}, string(versionID), nil
+			Event:  s3response.ObjectEvent{Repeated: true},
+		}, completed.versionID, nil
 	}
+	unlockClaim()
 	if err != nil {
 		return res, "", fmt.Errorf("rename upload to etag dir: %w", err)
 	}
@@ -3571,7 +3551,63 @@ func (p *Posix) CompleteMultipartUploadWithCopy(ctx context.Context, input *s3.C
 		ChecksumXXHASH3:   xxhash3,
 		ChecksumXXHASH128: xxhash128,
 		ChecksumType:      &checksums.Type,
+		Event:             s3response.ObjectEvent{Size: &totalsize},
 	}, versionID, nil
+}
+
+// completedObject is the object a multipart upload was completed as.
+type completedObject struct {
+	etag, versionID string
+	size            int64
+}
+
+// completedUpload returns the current object of key if it was completed from
+// the upload. No object, or an object written any other way (a PutObject or
+// another upload), means there is no such upload.
+func (p *Posix) completedUpload(bucket, key, uploadID string) (completedObject, error) {
+	object := p.encodeKey(key)
+	// Multipart uploads are never created for keys with a trailing slash,
+	// and a directory at the object path is the object of such a key.
+	if strings.HasSuffix(object, "/") {
+		return completedObject{}, s3err.GetAPIError(s3err.ErrNoSuchUpload)
+	}
+	fi, err := os.Stat(p.ObjectPath(bucket, object))
+	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+		return completedObject{}, s3err.GetAPIError(s3err.ErrNoSuchUpload)
+	}
+	if isErrNameTooLong(err) {
+		return completedObject{}, s3err.GetKeyTooLongErr(int64(len(key)), 1024)
+	}
+	if err != nil {
+		return completedObject{}, fmt.Errorf("stat object: %w", err)
+	}
+	if fi.IsDir() {
+		return completedObject{}, s3err.GetAPIError(s3err.ErrNoSuchUpload)
+	}
+	mpMetaBytes, err := p.meta.RetrieveAttribute(nil, bucket, object, mpMetaKey)
+	if errors.Is(err, meta.ErrNoSuchKey) || errors.Is(err, fs.ErrNotExist) {
+		return completedObject{}, s3err.GetAPIError(s3err.ErrNoSuchUpload)
+	}
+	if err != nil {
+		return completedObject{}, fmt.Errorf("get object multipart metadata: %w", err)
+	}
+	mpMeta, err := backend.UnmarshalMpUploadMetadata(mpMetaBytes, false)
+	if err != nil {
+		return completedObject{}, fmt.Errorf("parse object multipart metadata: %w", err)
+	}
+	if mpMeta.UploadID != uploadID {
+		return completedObject{}, s3err.GetAPIError(s3err.ErrNoSuchUpload)
+	}
+
+	etag, err := p.meta.RetrieveAttribute(nil, bucket, object, etagkey)
+	if err != nil {
+		return completedObject{}, fmt.Errorf("get object etag: %w", err)
+	}
+	versionID, err := p.meta.RetrieveAttribute(nil, bucket, object, versionIdKey)
+	if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+		return completedObject{}, fmt.Errorf("get object version id: %w", err)
+	}
+	return completedObject{etag: string(etag), versionID: string(versionID), size: fi.Size()}, nil
 }
 
 func validatePartChecksum(checksum s3response.Checksum, part types.CompletedPart, uploadId string) error {
@@ -5604,7 +5640,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		tr = crc64nvmeRdr
 	}
 
-	_, err = io.Copy(f, tr)
+	size, err := io.Copy(f, tr)
 	if err != nil {
 		if errors.Is(err, syscall.EDQUOT) {
 			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrQuotaExceeded)
@@ -5690,6 +5726,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 		ChecksumXXHASH64:    checksums.XXHASH64,
 		ChecksumXXHASH3:     checksums.XXHASH3,
 		ChecksumXXHASH128:   checksums.XXHASH128,
+		Event:               s3response.ObjectEvent{Size: &size},
 	}, nil
 }
 
@@ -6205,7 +6242,7 @@ func (p *Posix) putObject(ctx context.Context, po s3response.PutObjectInput, cop
 
 		// Set object tagging once the etag makes the directory an object
 		if tags != nil {
-			err := p.PutObjectTagging(withCtxNoSlot(ctx), *po.Bucket, *po.Key, "", tags)
+			_, err := p.storeTagging(ctx, *po.Bucket, object, "", tags)
 			if err != nil {
 				return s3response.PutObjectOutput{}, err
 			}
@@ -6615,7 +6652,8 @@ func (p *Posix) storeStagedPutAttrs(f *os.File, po s3response.PutObjectInput, ob
 }
 
 // putObjectLockSettings sets the legal hold and retention requested with
-// the put on the object that was just published.
+// the put on the object that was just published. The caller holds the publish
+// lock of the object.
 func (p *Posix) putObjectLockSettings(ctx context.Context, po s3response.PutObjectInput) error {
 	legalHold, retention, err := p.objectLockSettings(po)
 	if err != nil {
@@ -6636,10 +6674,14 @@ func (p *Posix) putObjectLockSettings(ctx context.Context, po s3response.PutObje
 		return nil
 	}
 
-	err = p.PutObjectRetention(withCtxNoSlot(ctx), *po.Bucket, *po.Key, "", retention)
+	err = p.isBucketObjectLockEnabled(*po.Bucket)
 	if errors.Is(err, s3err.GetAPIError(s3err.ErrMissingObjectLockConfiguration)) {
 		return s3err.GetAPIError(s3err.ErrMissingObjectLockConfigurationNoSpaces)
 	}
+	if err != nil {
+		return err
+	}
+	_, err = p.storeRetention(ctx, *po.Bucket, p.encodeKey(*po.Key), "", retention)
 	return err
 }
 
@@ -9169,6 +9211,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	var xxhash3 *string
 	var xxhash128 *string
 	var chType types.ChecksumType
+	var size *int64
 
 	// The algorithm is accepted in any case, and stored and returned the
 	// way S3 names it.
@@ -9343,6 +9386,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
 		version = backend.GetPtrFromString(string(vId))
+		size = p.objectEvent(ctx, nil, dstBucket, dstObject, "").Size
 
 		// Store the provided object meta properties
 		err = p.storeObjectMetaProperties(nil, dstBucket, dstObject,
@@ -9374,7 +9418,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 				return s3response.CopyObjectOutput{}, err
 			}
 
-			err = p.PutObjectTagging(withCtxNoSlot(ctx), dstBucket, dstKey, "", tags)
+			_, err = p.storeTagging(ctx, dstBucket, dstObject, "", tags)
 			if err != nil {
 				return s3response.CopyObjectOutput{}, err
 			}
@@ -9479,6 +9523,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 			return s3response.CopyObjectOutput{}, err
 		}
 
+		size = res.Size
 		etag = res.ETag
 		version = &res.VersionID
 		crc32 = res.ChecksumCRC32
@@ -9517,6 +9562,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 		},
 		VersionId:           version,
 		CopySourceVersionId: &srcVersionId,
+		Event:               s3response.ObjectEvent{Size: size},
 	}, nil
 }
 
@@ -9967,76 +10013,145 @@ func (p *Posix) getAttrTags(f *os.File, bucket, object, versionId string) (map[s
 	return tags, nil
 }
 
-func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId string, tags map[string]string) (err error) {
+func (p *Posix) PutObjectTagging(ctx context.Context, bucket, object, versionId string, tags map[string]string) (_ s3response.ObjectEvent, err error) {
 	defer backend.MapPermissionErr(&err)
 
 	release, err := p.acquireActionSlot(ctx)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 	defer release()
 
 	if !p.isBucketValid(bucket) {
-		return s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
+		return s3response.ObjectEvent{}, s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
 	}
 	err = p.doesBucketExist(bucket)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	if err := p.validateVersionId(versionId); err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	if versionId != "" && !p.versioningEnabled() {
 		//TODO: Maybe we need to return our custom error here?
-		return s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId)
+		return s3response.ObjectEvent{}, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId)
 	}
 
 	object = p.encodeKey(object)
 	err = p.validateObjectName(bucket, object)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
-	bucket, object, err = p.objVersionAttrPath(bucket, object, versionId)
+
+	unlock, err := p.lockObjectPublish(ctx, bucket, object)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
+	}
+	defer unlock()
+
+	return p.storeTagging(ctx, bucket, object, versionId, tags)
+}
+
+// storeTagging sets the tags of an object version, or removes them when tags
+// is nil. The caller holds the publish lock of the object, so that a write to
+// the key can't move the version away, and leave the tags on another one.
+func (p *Posix) storeTagging(ctx context.Context, bucket, object, versionId string, tags map[string]string) (s3response.ObjectEvent, error) {
+	bucket, object, err := p.objVersionAttrPath(bucket, object, versionId)
+	if err != nil {
+		return s3response.ObjectEvent{}, err
 	}
 
 	err = p.ensureNotDeleteMarker(bucket, object, versionId)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
+
+	event := p.objectEvent(ctx, nil, bucket, object, versionId)
 
 	if tags == nil {
 		err = p.meta.DeleteAttribute(bucket, object, tagHdr)
 		if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 			if versionId != "" {
-				return s3err.GetNoSuchVersionErr(object, versionId)
+				return s3response.ObjectEvent{}, s3err.GetNoSuchVersionErr(object, versionId)
 			}
-			return s3err.GetAPIError(s3err.ErrNoSuchKey)
+			return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 		}
-		if errors.Is(err, meta.ErrNoSuchKey) {
-			return nil
+		if err != nil && !errors.Is(err, meta.ErrNoSuchKey) {
+			return s3response.ObjectEvent{}, fmt.Errorf("remove tags: %w", err)
 		}
-		if err != nil {
-			return fmt.Errorf("remove tags: %w", err)
-		}
-		return nil
+		return event, nil
 	}
 
 	err = p.storeObjectTags(nil, bucket, object, tags)
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 		if versionId != "" {
-			return s3err.GetNoSuchVersionErr(object, versionId)
+			return s3response.ObjectEvent{}, s3err.GetNoSuchVersionErr(object, versionId)
 		}
-		return s3err.GetAPIError(s3err.ErrNoSuchKey)
+		return s3response.ObjectEvent{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	if err != nil {
-		return fmt.Errorf("set tags: %w", err)
+		return s3response.ObjectEvent{}, fmt.Errorf("set tags: %w", err)
 	}
 
-	return nil
+	return event, nil
+}
+
+// ObjectEvent returns the event data of the current version of an object the
+// caller has open in f. All of it is read from the open file.
+func (p *Posix) ObjectEvent(ctx context.Context, f *os.File, bucket, object string) s3response.ObjectEvent {
+	return p.objectEvent(ctx, f, bucket, object, "")
+}
+
+// objectEvent returns the event data of the object version stored at
+// bucket/object. versionId is empty for the current version. It is read from
+// f, or by path when f is nil: the caller then holds the publish lock of the
+// object, so that it is not replaced before the request changes it. An event
+// is not a reason to fail the request, so what can't be read is left out.
+func (p *Posix) objectEvent(ctx context.Context, f *os.File, bucket, object, versionId string) s3response.ObjectEvent {
+	event := s3response.ObjectEvent{VersionId: backend.GetPtrFromString(versionId)}
+
+	var fi fs.FileInfo
+	var err error
+	if f != nil {
+		fi, err = f.Stat()
+	} else {
+		path := p.ObjectPath(bucket, object)
+		fi, err = os.Stat(path)
+		if err == nil {
+			f, fi = p.openForEtag(path, fi)
+			if f != nil {
+				defer f.Close()
+			}
+		}
+	}
+	if err != nil {
+		debuglogger.Logf("stat the object of an event %v/%v: %v", bucket, object, err)
+		return event
+	}
+
+	var size int64
+	if !fi.IsDir() {
+		size = fi.Size()
+	}
+	event.Size = &size
+
+	etag, _, err := p.objectEtag(f, bucket, object, fi)
+	if err != nil {
+		debuglogger.Logf("get the etag of an event %v/%v: %v", bucket, object, err)
+	}
+	event.ETag = backend.GetPtrFromString(etag)
+
+	if versionId == "" && p.versioningEnabled() {
+		current, err := p.liveObjVersionId(ctx, f, bucket, object)
+		if err != nil {
+			debuglogger.Logf("get the version id of an event %v/%v: %v", bucket, object, err)
+		}
+		event.VersionId = backend.GetPtrFromString(current)
+	}
+
+	return event
 }
 
 // storeObjectTags stores tags as the tagging attribute of bucket/object, on
@@ -10050,9 +10165,9 @@ func (p *Posix) storeObjectTags(f *os.File, bucket, object string, tags map[stri
 	return p.meta.StoreAttribute(f, bucket, object, tagHdr, b)
 }
 
-func (p *Posix) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) error {
+func (p *Posix) DeleteObjectTagging(ctx context.Context, bucket, object, versionId string) (s3response.ObjectEvent, error) {
 	if !p.isBucketValid(bucket) {
-		return s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
+		return s3response.ObjectEvent{}, s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
 	}
 	return p.PutObjectTagging(ctx, bucket, object, versionId, nil)
 }
@@ -10543,54 +10658,68 @@ func (p *Posix) GetObjectLegalHold(ctx context.Context, bucket, object, versionI
 	return &result, nil
 }
 
-func (p *Posix) PutObjectRetention(ctx context.Context, bucket, object, versionId string, retention []byte) (err error) {
+func (p *Posix) PutObjectRetention(ctx context.Context, bucket, object, versionId string, retention []byte) (_ s3response.ObjectEvent, err error) {
 	defer backend.MapPermissionErr(&err)
 
 	release, err := p.acquireActionSlot(ctx)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 	defer release()
 
 	if !p.isBucketValid(bucket) {
-		return s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
+		return s3response.ObjectEvent{}, s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
 	}
 	object = p.encodeKey(object)
 	err = p.doesBucketAndObjectExist(bucket, object, versionId)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 	err = p.isBucketObjectLockEnabled(bucket)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
 	if err := p.validateVersionId(versionId); err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
 
-	if versionId != "" {
-		if !p.versioningEnabled() {
-			//TODO: Maybe we need to return our custom error here?
-			return s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId)
-		}
-		bucket, object, err = p.objVersionAttrPath(bucket, object, versionId)
-		if err != nil {
-			return err
-		}
+	if versionId != "" && !p.versioningEnabled() {
+		//TODO: Maybe we need to return our custom error here?
+		return s3response.ObjectEvent{}, s3err.GetInvalidArgumentErr(s3err.InvalidArgVersionId, versionId)
+	}
+
+	unlock, err := p.lockObjectPublish(ctx, bucket, object)
+	if err != nil {
+		return s3response.ObjectEvent{}, err
+	}
+	defer unlock()
+
+	return p.storeRetention(ctx, bucket, object, versionId, retention)
+}
+
+// storeRetention sets the retention of an object version. The caller holds the
+// publish lock of the object, so that a write to the key can't move the
+// version away, and leave the retention on another one.
+func (p *Posix) storeRetention(ctx context.Context, bucket, object, versionId string, retention []byte) (s3response.ObjectEvent, error) {
+	bucket, object, err := p.objVersionAttrPath(bucket, object, versionId)
+	if err != nil {
+		return s3response.ObjectEvent{}, err
 	}
 
 	err = p.ensureNotDeleteMarker(bucket, object, versionId)
 	if err != nil {
-		return err
+		return s3response.ObjectEvent{}, err
 	}
+
+	event := p.objectEvent(ctx, nil, bucket, object, versionId)
 
 	err = p.meta.StoreAttribute(nil, bucket, object, objectRetentionKey, retention)
 	if err != nil {
-		return fmt.Errorf("set object lock config: %w", err)
+		return s3response.ObjectEvent{}, fmt.Errorf("set object lock config: %w", err)
 	}
 
-	return nil
+	return event, nil
 }
 
 func (p *Posix) GetObjectRetention(ctx context.Context, bucket, object, versionId string) ([]byte, error) {

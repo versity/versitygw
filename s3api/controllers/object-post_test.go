@@ -82,7 +82,7 @@ func TestS3ApiController_RestoreObject(t *testing.T) {
 				response: &Response{
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
-						EventName:   s3event.EventObjectRestoreCompleted,
+						EventName:   s3event.EventObjectRestorePost,
 					},
 				},
 				err: s3err.GetAPIError(s3err.ErrNoSuchBucket),
@@ -98,7 +98,7 @@ func TestS3ApiController_RestoreObject(t *testing.T) {
 				response: &Response{
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
-						EventName:   s3event.EventObjectRestoreCompleted,
+						EventName:   s3event.EventObjectRestorePost,
 					},
 				},
 			},
@@ -107,8 +107,8 @@ func TestS3ApiController_RestoreObject(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			be := &BackendMock{
-				RestoreObjectFunc: func(contextMoqParam context.Context, restoreObjectInput *s3.RestoreObjectInput) error {
-					return tt.input.beErr
+				RestoreObjectFunc: func(contextMoqParam context.Context, restoreObjectInput *s3.RestoreObjectInput) (s3response.ObjectEvent, error) {
+					return s3response.ObjectEvent{}, tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -566,10 +566,11 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 						"x-amz-version-id": &versionId,
 					},
 					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-						EventName:   s3event.EventCompleteMultipartUpload,
-						VersionId:   &versionId,
-						ObjectETag:  nil,
+						BucketOwner:     "root",
+						EventName:       s3event.EventCompleteMultipartUpload,
+						MultipartUpload: &s3event.EventMultipartUploadData{},
+						VersionId:       &versionId,
+						ObjectETag:      nil,
 					},
 				},
 				err: s3err.GetAPIError(s3err.ErrNoSuchBucket),
@@ -598,10 +599,11 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 						"x-amz-version-id": &versionId,
 					},
 					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-						EventName:   s3event.EventCompleteMultipartUpload,
-						VersionId:   &versionId,
-						ObjectETag:  &ETag,
+						BucketOwner:     "root",
+						EventName:       s3event.EventCompleteMultipartUpload,
+						MultipartUpload: &s3event.EventMultipartUploadData{},
+						VersionId:       &versionId,
+						ObjectETag:      &ETag,
 					},
 				},
 			},
@@ -624,10 +626,11 @@ func TestS3ApiController_CompleteMultipartUpload(t *testing.T) {
 						"x-amz-version-id": &versionId,
 					},
 					MetaOpts: &MetaOptions{
-						BucketOwner: "root",
-						EventName:   s3event.EventCompleteMultipartUpload,
-						VersionId:   &versionId,
-						ObjectETag:  &ETag,
+						BucketOwner:     "root",
+						EventName:       s3event.EventCompleteMultipartUpload,
+						MultipartUpload: &s3event.EventMultipartUploadData{},
+						VersionId:       &versionId,
+						ObjectETag:      &ETag,
 					},
 				},
 			},

@@ -70,7 +70,7 @@ func (c S3ApiController) DeleteObjectTagging(ctx fiber.Ctx) (*Response, error) {
 		}, err
 	}
 
-	err = c.be.DeleteObjectTagging(ctx.RequestCtx(), bucket, key, versionId)
+	event, err := c.be.DeleteObjectTagging(ctx.RequestCtx(), bucket, key, versionId)
 	return &Response{
 		Headers: map[string]*string{
 			"x-amz-version-id": &versionId,
@@ -79,6 +79,8 @@ func (c S3ApiController) DeleteObjectTagging(ctx fiber.Ctx) (*Response, error) {
 			Status:      http.StatusNoContent,
 			BucketOwner: parsedAcl.Owner,
 			EventName:   s3event.EventObjectTaggingDelete,
+			ObjectETag:  event.ETag,
+			VersionId:   event.VersionId,
 		},
 	}, err
 }
@@ -140,8 +142,10 @@ func (c S3ApiController) AbortMultipartUpload(ctx fiber.Ctx) (*Response, error) 
 		})
 	return &Response{
 		MetaOpts: &MetaOptions{
-			BucketOwner: parsedAcl.Owner,
-			Status:      http.StatusNoContent,
+			BucketOwner:     parsedAcl.Owner,
+			Status:          http.StatusNoContent,
+			EventName:       s3event.EventMultipartUploadAborted,
+			MultipartUpload: &s3event.EventMultipartUploadData{UploadId: uploadId},
 		},
 	}, err
 }
@@ -272,11 +276,17 @@ func (c S3ApiController) DeleteObject(ctx fiber.Ctx) (*Response, error) {
 		headers["x-amz-delete-marker"] = utils.GetStringPtr("true")
 	}
 
+	event, eventVersionId := s3event.DeleteEvent(types.DeletedObject{
+		VersionId:             &versionId,
+		DeleteMarker:          res.DeleteMarker,
+		DeleteMarkerVersionId: res.VersionId,
+	})
 	return &Response{
 		Headers: headers,
 		MetaOpts: &MetaOptions{
 			BucketOwner: parsedAcl.Owner,
-			EventName:   s3event.EventObjectRemovedDelete,
+			EventName:   event,
+			VersionId:   eventVersionId,
 			Status:      http.StatusNoContent,
 		},
 	}, nil

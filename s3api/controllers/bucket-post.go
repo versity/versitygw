@@ -162,6 +162,7 @@ func (c S3ApiController) DeleteObjects(ctx fiber.Ctx) (*Response, error) {
 	}
 
 	result := utils.MergeDeleteObjectsResult(dObj.Objects, checkErrs, backendResult)
+	deleted := result.Deleted
 	// In quiet mode the response lists only the objects that could not be
 	// deleted.
 	if dObj.Quiet {
@@ -174,6 +175,8 @@ func (c S3ApiController) DeleteObjects(ctx fiber.Ctx) (*Response, error) {
 			ObjectCount: int64(len(dObj.Objects)),
 			BucketOwner: parsedAcl.Owner,
 			EventName:   s3event.EventObjectRemovedDeleteObjects,
+			// every deleted object has an event, in quiet mode too
+			DeletedObjects: deleted,
 		},
 	}, err
 }
@@ -407,6 +410,8 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 		}, postObjectPutErr(file, contentLength, err)
 	}
 
+	size := parsed.FileRdr.Length()
+
 	if successActionRedirect, ok := parsed.Fields["success_action_redirect"]; ok {
 		u, err := url.Parse(successActionRedirect)
 		if err == nil {
@@ -422,10 +427,12 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 					"Location": &redirectURI,
 				},
 				MetaOpts: &MetaOptions{
-					ContentLength: parsed.FileRdr.Length(),
+					ContentLength: size,
 					BucketOwner:   parsedAcl.Owner,
+					ObjectKey:     key,
 					ObjectETag:    &res.ETag,
-					ObjectSize:    parsed.FileRdr.Length(),
+					ObjectSize:    &size,
+					VersionId:     utils.GetStringPtr(res.VersionID),
 					EventName:     s3event.EventObjectCreatedPost,
 					Status:        http.StatusSeeOther,
 				},
@@ -471,10 +478,12 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 		},
 		Data: respBody,
 		MetaOpts: &MetaOptions{
-			ContentLength: parsed.FileRdr.Length(),
+			ContentLength: size,
 			BucketOwner:   parsedAcl.Owner,
+			ObjectKey:     key,
 			ObjectETag:    &res.ETag,
-			ObjectSize:    parsed.FileRdr.Length(),
+			ObjectSize:    &size,
+			VersionId:     utils.GetStringPtr(res.VersionID),
 			EventName:     s3event.EventObjectCreatedPost,
 			Status:        respStatus,
 		},

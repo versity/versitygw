@@ -155,8 +155,8 @@ func TestS3ApiController_PutObjectTagging(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			be := &BackendMock{
-				PutObjectTaggingFunc: func(contextMoqParam context.Context, bucket, object, versionId string, tags map[string]string) error {
-					return tt.input.beErr
+				PutObjectTaggingFunc: func(contextMoqParam context.Context, bucket, object, versionId string, tags map[string]string) (s3response.ObjectEvent, error) {
+					return s3response.ObjectEvent{}, tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -182,7 +182,7 @@ func TestS3ApiController_PutObjectTagging(t *testing.T) {
 }
 
 func TestS3ApiController_PutObjectRetention(t *testing.T) {
-	retDate := time.Now().Add(time.Hour * 3)
+	retDate := time.Now().Add(time.Hour * 3).UTC().Truncate(time.Millisecond)
 	validRetentionBody, err := xml.Marshal(
 		s3response.PutObjectRetentionInput{
 			Mode: types.ObjectLockRetentionModeGovernance,
@@ -288,6 +288,11 @@ func TestS3ApiController_PutObjectRetention(t *testing.T) {
 				response: &Response{
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
+						EventName:   s3event.EventObjectRetentionPut,
+						ObjectRetention: &s3event.EventObjectRetentionData{
+							Mode:            types.ObjectLockRetentionModeGovernance,
+							RetainUntilDate: s3event.EventTime(retDate),
+						},
 					},
 				},
 			},
@@ -296,8 +301,8 @@ func TestS3ApiController_PutObjectRetention(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			be := &BackendMock{
-				PutObjectRetentionFunc: func(contextMoqParam context.Context, bucket, object, versionId string, retention []byte) error {
-					return tt.input.beErr
+				PutObjectRetentionFunc: func(contextMoqParam context.Context, bucket, object, versionId string, retention []byte) (s3response.ObjectEvent, error) {
+					return s3response.ObjectEvent{}, tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -579,6 +584,7 @@ func TestS3ApiController_UploadPart(t *testing.T) {
 				response: &Response{
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
+						EventName:   s3event.EventMultipartUploadPartUploaded,
 					},
 				},
 				err: s3err.GetAPIError(s3err.ErrNoSuchBucket),
@@ -600,6 +606,7 @@ func TestS3ApiController_UploadPart(t *testing.T) {
 				},
 				queries: map[string]string{
 					"partNumber": "2",
+					"uploadId":   "upload-id",
 				},
 				headers: map[string]string{
 					"Content-Length": "4",
@@ -629,6 +636,13 @@ func TestS3ApiController_UploadPart(t *testing.T) {
 					MetaOpts: &MetaOptions{
 						BucketOwner:   "root",
 						ContentLength: 4,
+						EventName:     s3event.EventMultipartUploadPartUploaded,
+						MultipartUpload: &s3event.EventMultipartUploadData{
+							UploadId:   "upload-id",
+							PartNumber: 2,
+							PartSize:   new(int64(4)),
+							PartETag:   "ETag",
+						},
 					},
 				},
 			},
@@ -702,7 +716,16 @@ func TestS3ApiController_UploadPartPlainBodyUsesContentLength(t *testing.T) {
 			"x-amz-server-side-encryption-customer-algorithm": nil,
 			"x-amz-server-side-encryption-customer-key-MD5":   nil,
 		},
-		MetaOpts: &MetaOptions{BucketOwner: "root", ContentLength: 5},
+		MetaOpts: &MetaOptions{
+			BucketOwner:   "root",
+			ContentLength: 5,
+			EventName:     s3event.EventMultipartUploadPartUploaded,
+			MultipartUpload: &s3event.EventMultipartUploadData{
+				UploadId:   "upload",
+				PartNumber: 1,
+				PartSize:   new(int64(5)),
+			},
+		},
 	}, nil, ctxInputs{
 		body: []byte("hello"),
 		locals: map[utils.ContextKey]any{
@@ -843,6 +866,7 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 					Data: s3response.CopyPartResult{},
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
+						EventName:   s3event.EventMultipartUploadPartCopied,
 					},
 				},
 				err: s3err.GetAPIError(s3err.ErrNoSuchBucket),
@@ -854,12 +878,15 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 				locals: defaultLocals,
 				queries: map[string]string{
 					"partNumber": "2",
+					"uploadId":   "upload-id",
 				},
 
 				headers: map[string]string{
 					"X-Amz-Copy-Source": "bucket/object",
 				},
 				beRes: s3response.CopyPartResult{
+					ETag:                 utils.GetStringPtr("ETag"),
+					Event:                s3response.ObjectEvent{Size: new(int64(4))},
 					CopySourceVersionId:  "versionId",
 					SSECustomerAlgorithm: utils.GetStringPtr("AES256"),
 					SSECustomerKeyMD5:    utils.GetStringPtr("keyMD5"),
@@ -868,6 +895,8 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 			output: testOutput{
 				response: &Response{
 					Data: s3response.CopyPartResult{
+						ETag:                 utils.GetStringPtr("ETag"),
+						Event:                s3response.ObjectEvent{Size: new(int64(4))},
 						CopySourceVersionId:  "versionId",
 						SSECustomerAlgorithm: utils.GetStringPtr("AES256"),
 						SSECustomerKeyMD5:    utils.GetStringPtr("keyMD5"),
@@ -879,6 +908,13 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 					},
 					MetaOpts: &MetaOptions{
 						BucketOwner: "root",
+						EventName:   s3event.EventMultipartUploadPartCopied,
+						MultipartUpload: &s3event.EventMultipartUploadData{
+							UploadId:   "upload-id",
+							PartNumber: 2,
+							PartSize:   new(int64(4)),
+							PartETag:   "ETag",
+						},
 					},
 				},
 			},
@@ -973,8 +1009,8 @@ func TestS3ApiController_PutObjectAcl(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			be := &BackendMock{
-				PutObjectAclFunc: func(contextMoqParam context.Context, putObjectAclInput *s3.PutObjectAclInput) error {
-					return tt.input.beErr
+				PutObjectAclFunc: func(contextMoqParam context.Context, putObjectAclInput *s3.PutObjectAclInput) (s3response.ObjectEvent, error) {
+					return s3response.ObjectEvent{}, tt.input.beErr
 				},
 				GetBucketPolicyFunc: func(contextMoqParam context.Context, bucket string) ([]byte, error) {
 					return nil, s3err.GetAPIError(s3err.ErrNoSuchBucketPolicy)
@@ -1499,8 +1535,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				BucketOwner:   "root",
 				ObjectETag:    utils.GetStringPtr("etag"),
 				ContentLength: 0,
-				ObjectSize:    0,
+				ObjectSize:    new(int64(0)),
 				EventName:     s3event.EventObjectCreatedPut,
+				VersionId:     utils.GetStringPtr("version-id"),
 			},
 		}, nil, ctxInputs{
 			locals: defaultLocals,
@@ -1556,8 +1593,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				BucketOwner:   "root",
 				ObjectETag:    utils.GetStringPtr("etag"),
 				ContentLength: 0,
-				ObjectSize:    0,
+				ObjectSize:    new(int64(0)),
 				EventName:     s3event.EventObjectCreatedPut,
+				VersionId:     utils.GetStringPtr("version-id"),
 			},
 		}, nil, ctxInputs{
 			locals: defaultLocals,
@@ -1614,8 +1652,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 				BucketOwner:   "root",
 				ObjectETag:    utils.GetStringPtr("etag"),
 				ContentLength: 0,
-				ObjectSize:    0,
+				ObjectSize:    new(int64(0)),
 				EventName:     s3event.EventObjectCreatedPut,
+				VersionId:     utils.GetStringPtr("version-id"),
 			},
 		}, nil, ctxInputs{
 			locals: defaultLocals,
@@ -1773,7 +1812,7 @@ func TestS3ApiController_PutObject(t *testing.T) {
 						BucketOwner:   "root",
 						EventName:     s3event.EventObjectCreatedPut,
 						ContentLength: 3,
-						ObjectSize:    3,
+						ObjectSize:    new(int64(3)),
 						ObjectETag:    emptyStringPtr,
 					},
 				},
@@ -1843,8 +1882,9 @@ func TestS3ApiController_PutObject(t *testing.T) {
 						BucketOwner:   "root",
 						ObjectETag:    utils.GetStringPtr("ETag"),
 						EventName:     s3event.EventObjectCreatedPut,
+						VersionId:     utils.GetStringPtr("versionId"),
 						ContentLength: 3,
-						ObjectSize:    3,
+						ObjectSize:    new(int64(3)),
 					},
 				},
 			},
@@ -1932,8 +1972,9 @@ func TestS3ApiController_PutObjectForwardsContentMD5(t *testing.T) {
 				BucketOwner:   "root",
 				ObjectETag:    utils.GetStringPtr("etag"),
 				EventName:     s3event.EventObjectCreatedPut,
+				VersionId:     utils.GetStringPtr("version-id"),
 				ContentLength: 4,
-				ObjectSize:    4,
+				ObjectSize:    new(int64(4)),
 			},
 		},
 		nil,

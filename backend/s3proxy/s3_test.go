@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -304,6 +305,41 @@ func TestGetObjectAttributesNoObjectParts(t *testing.T) {
 	}
 }
 
+// The event data is what the response of the upstream says about the object. An
+// upstream request to look up the rest could find another object by then.
+func TestObjectEvent(t *testing.T) {
+	ctx := context.Background()
+	p, capture := newCaptureProxy(t)
+	capture.respHeader.Set("X-Amz-Version-Id", "v1")
+
+	want := s3response.ObjectEvent{VersionId: aws.String("v1")}
+	got, err := p.PutObjectTagging(ctx, "test-bucket", "obj", "", map[string]string{"k": "v"})
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("PutObjectTagging: got %+v, %v", got, err)
+	}
+	got, err = p.DeleteObjectTagging(ctx, "test-bucket", "obj", "")
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("DeleteObjectTagging: got %+v, %v", got, err)
+	}
+
+	capture.respBody = `<CopyPartResult><ETag>"e"</ETag><LastModified>2026-01-02T03:04:05Z</LastModified></CopyPartResult>`
+	for copyRange, want := range map[string]*int64{
+		"":             nil,
+		"bytes=0-0":    aws.Int64(1),
+		"bytes=10-29":  aws.Int64(20),
+		"bytes=10-":    nil,
+		"not a range-": nil,
+	} {
+		out, err := p.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket: aws.String("test-bucket"), Key: aws.String("obj"), UploadId: aws.String("id"),
+			PartNumber: aws.Int32(1), CopySource: aws.String("test-bucket/src"), CopySourceRange: &copyRange,
+		})
+		if err != nil || !reflect.DeepEqual(out.Event.Size, want) {
+			t.Errorf("UploadPartCopy, range %q: got size %v, %v", copyRange, aws.ToInt64(out.Event.Size), err)
+		}
+	}
+}
+
 // S3 rejects an empty versionId with 400 InvalidArgument, so the tagging
 // calls must leave the query parameter out when no version was requested.
 func TestObjectTaggingVersionId(t *testing.T) {
@@ -312,15 +348,17 @@ func TestObjectTaggingVersionId(t *testing.T) {
 		call func(p *S3Proxy, versionId string) error
 	}{
 		{"PutObjectTagging", func(p *S3Proxy, versionId string) error {
-			return p.PutObjectTagging(context.Background(), "test-bucket", "obj",
+			_, err := p.PutObjectTagging(context.Background(), "test-bucket", "obj",
 				versionId, map[string]string{"key": "val"})
+			return err
 		}},
 		{"GetObjectTagging", func(p *S3Proxy, versionId string) error {
 			_, err := p.GetObjectTagging(context.Background(), "test-bucket", "obj", versionId)
 			return err
 		}},
 		{"DeleteObjectTagging", func(p *S3Proxy, versionId string) error {
-			return p.DeleteObjectTagging(context.Background(), "test-bucket", "obj", versionId)
+			_, err := p.DeleteObjectTagging(context.Background(), "test-bucket", "obj", versionId)
+			return err
 		}},
 	}
 

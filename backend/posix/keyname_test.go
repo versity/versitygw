@@ -278,7 +278,7 @@ func TestEncodedKeys(t *testing.T) {
 			}
 			checkList(contents, []string{"sort/a:z", "sort/a?", "sort/a?b", "sort/aA", "sort/a\uf03f"})
 
-			if err := p.PutObjectTagging(ctx, bucket, "question?.txt", "", map[string]string{"k": "v"}); err != nil {
+			if _, err := p.PutObjectTagging(ctx, bucket, "question?.txt", "", map[string]string{"k": "v"}); err != nil {
 				t.Fatalf("put tagging: %v", err)
 			}
 			tags, err := p.GetObjectTagging(ctx, bucket, "question?.txt", "")
@@ -365,7 +365,7 @@ func TestEncodedKeys(t *testing.T) {
 				t.Errorf("head legal hold: got %+v, %v", head, err)
 			}
 			retention := []byte(`{"Mode":"GOVERNANCE"}`)
-			if err := p.PutObjectRetention(ctx, bucket, lockKey, "", retention); err != nil {
+			if _, err := p.PutObjectRetention(ctx, bucket, lockKey, "", retention); err != nil {
 				t.Fatalf("put retention: %v", err)
 			}
 			if got, err := p.GetObjectRetention(ctx, bucket, lockKey, ""); err != nil || string(got) != string(retention) {

@@ -126,9 +126,7 @@ func (e *opsEmitter) synthesize() (fiber.Ctx, func()) {
 	utils.ContextKeyRegion.Set(ctx, e.region)
 	utils.ContextKeyStartTime.Set(ctx, e.start)
 	utils.ContextKeyIsRoot.Set(ctx, false)
-	requestID, hostID := utils.EnsureRequestIDs(ctx)
-	ctx.Request().Header.Add("X-Amz-Request-Id", requestID)
-	ctx.Request().Header.Add("X-Amz-Id-2", hostID)
+	utils.EnsureRequestIDs(ctx)
 	return ctx, func() { e.app.ReleaseCtx(ctx) }
 }
 
@@ -180,7 +178,8 @@ func (e *opsEmitter) publish(err error, bytes int64) {
 	if e.ops.Events != nil && e.committed && e.isPut && !e.eventSent {
 		meta := s3event.EventMeta{
 			EventName:  s3event.EventObjectCreatedPut,
-			ObjectSize: bytes,
+			ObjectKey:  e.key,
+			ObjectSize: &bytes,
 		}
 		if e.hasEtag {
 			etag := e.etag

@@ -17,24 +17,18 @@ package s3event
 import (
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/segmentio/kafka-go"
-	"github.com/versity/versitygw/s3response"
 )
 
-var sequencer = 0
-
 type Kafka struct {
+	eventSource
 	key    string
 	writer *kafka.Writer
-	filter EventFilter
-	mu     sync.Mutex
 }
 
 func InitKafkaEventService(url, topic, key string, filter EventFilter) (S3EventSender, error) {
@@ -69,42 +63,18 @@ func InitKafkaEventService(url, topic, key string, filter EventFilter) (S3EventS
 	return &Kafka{
 		key:    key,
 		writer: w,
-		filter: filter,
+		eventSource: eventSource{
+			filter:   filter,
+			configId: ConfigurationIdKafka,
+		},
 	}, nil
 }
 
 func (ks *Kafka) SendEvent(ctx fiber.Ctx, meta EventMeta) {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-
-	if ks.filter != nil && !ks.filter.Filter(meta.EventName) {
-		return
+	// Events aren't sent in the correct order
+	for _, event := range ks.newEvents(ctx, meta) {
+		go ks.send(event)
 	}
-
-	if meta.EventName == EventObjectRemovedDeleteObjects {
-		var dObj s3response.DeleteObjects
-
-		if err := xml.Unmarshal(ctx.BodyRaw(), &dObj); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to parse delete objects input payload: %v\n", err.Error())
-			return
-		}
-
-		// Events aren't send in correct order
-		for _, obj := range dObj.Objects {
-			key := *obj.Key
-			schema := createEventSchema(ctx, meta, ConfigurationIdWebhook)
-			schema.Records[0].S3.Object.Key = key
-			schema.Records[0].S3.Object.VersionId = obj.VersionId
-
-			go ks.send(schema)
-		}
-
-		return
-	}
-
-	schema := createEventSchema(ctx, meta, ConfigurationIdWebhook)
-
-	go ks.send(schema)
 }
 
 func (ks *Kafka) Close() error {
@@ -128,9 +98,4 @@ func (ks *Kafka) send(event EventSchema) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to send kafka event: %v\n", err.Error())
 	}
-}
-
-func genSequencer() string {
-	sequencer = sequencer + 1
-	return fmt.Sprintf("%X", sequencer)
 }

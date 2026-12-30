@@ -1420,19 +1420,19 @@ func ParseEncodingType(ctx fiber.Ctx) (types.EncodingType, error) {
 // the QueryEscape output starts a full escape, so "%2A" can only come from "*".
 var s3KeyNameEscaper = strings.NewReplacer("%2F", "/", "%2A", "*", "~", "%7E")
 
-// urlEncodeString encodes a key name the way S3 does for encoding-type=url:
-// as a query component, so a space becomes "+" and "+" becomes "%2B", with "/"
-// and "*" left as is and "~" escaped as "%7E".
-func urlEncodeString(name string) string {
+// URLEncodeString encodes a key name the way S3 does for encoding-type=url and
+// in event notifications: as a query component, so a space becomes "+" and "+"
+// becomes "%2B", with "/" and "*" left as is and "~" escaped as "%7E".
+func URLEncodeString(name string) string {
 	return s3KeyNameEscaper.Replace(url.QueryEscape(name))
 }
 
-// urlEncodeKeyName is the nil-safe variant of urlEncodeString.
+// urlEncodeKeyName is the nil-safe variant of URLEncodeString.
 func urlEncodeKeyName(name *string) *string {
 	if name == nil {
 		return nil
 	}
-	encoded := urlEncodeString(*name)
+	encoded := URLEncodeString(*name)
 	return &encoded
 }
 
@@ -1495,7 +1495,7 @@ func urlEncodeUploadKeys(uploads []s3response.Upload) []s3response.Upload {
 	}
 	encoded := make([]s3response.Upload, len(uploads))
 	for i, u := range uploads {
-		u.Key = urlEncodeString(u.Key)
+		u.Key = URLEncodeString(u.Key)
 		encoded[i] = u
 	}
 	return encoded
@@ -1508,7 +1508,7 @@ func urlEncodeUploadPrefixes(prefixes []s3response.CommonPrefix) []s3response.Co
 	}
 	encoded := make([]s3response.CommonPrefix, len(prefixes))
 	for i, cp := range prefixes {
-		cp.Prefix = urlEncodeString(cp.Prefix)
+		cp.Prefix = URLEncodeString(cp.Prefix)
 		encoded[i] = cp
 	}
 	return encoded
@@ -1566,10 +1566,10 @@ func URLEncodeListVersionsResult(res s3response.ListVersionsResult, encodingType
 // CommonPrefixes values encoded. The backend's values are left untouched.
 func URLEncodeListMultipartUploadsResult(res s3response.ListMultipartUploadsResult, encodingType types.EncodingType) s3response.ListMultipartUploadsResult {
 	res.EncodingType = string(encodingType)
-	res.Delimiter = urlEncodeString(res.Delimiter)
-	res.KeyMarker = urlEncodeString(res.KeyMarker)
-	res.NextKeyMarker = urlEncodeString(res.NextKeyMarker)
-	res.Prefix = urlEncodeString(res.Prefix)
+	res.Delimiter = URLEncodeString(res.Delimiter)
+	res.KeyMarker = URLEncodeString(res.KeyMarker)
+	res.NextKeyMarker = URLEncodeString(res.NextKeyMarker)
+	res.Prefix = URLEncodeString(res.Prefix)
 	res.Uploads = urlEncodeUploadKeys(res.Uploads)
 	res.CommonPrefixes = urlEncodeUploadPrefixes(res.CommonPrefixes)
 	return res

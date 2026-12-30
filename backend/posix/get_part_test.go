@@ -1004,7 +1004,7 @@ func TestGetPartETagsMakeRoom(t *testing.T) {
 			t.Fatalf("stored metadata = %+v, want the etag of the part", mpMeta)
 		}
 
-		err := p.PutObjectTagging(context.Background(), bucket, key, "", tags)
+		_, err := p.PutObjectTagging(context.Background(), bucket, key, "", tags)
 		if err != nil {
 			t.Fatalf("put object tagging: %v", err)
 		}
@@ -1032,7 +1032,7 @@ func TestGetPartETagsMakeRoom(t *testing.T) {
 		createTestBucket(t, p, bucket)
 		complete(t, p, bucket, key)
 
-		err := p.PutObjectTagging(context.Background(), bucket, key, "", tags)
+		_, err := p.PutObjectTagging(context.Background(), bucket, key, "", tags)
 		if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)) {
 			t.Fatalf("expected the tags not to be stored, got %v", err)
 		}
@@ -1041,7 +1041,7 @@ func TestGetPartETagsMakeRoom(t *testing.T) {
 		if err != nil {
 			t.Fatalf("put object: %v", err)
 		}
-		err = p.PutObjectTagging(context.Background(), bucket, "plain", "", tags)
+		_, err = p.PutObjectTagging(context.Background(), bucket, "plain", "", tags)
 		if !errors.Is(err, s3err.GetAPIError(s3err.ErrNoSpaceLeftOnDevice)) {
 			t.Fatalf("expected the tags of a plain object not to be stored, got %v", err)
 		}
