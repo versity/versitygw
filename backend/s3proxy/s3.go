@@ -1212,6 +1212,7 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		SSEKMSEncryptionContext:   input.SSEKMSEncryptionContext,
 		SSEKMSKeyId:               input.SSEKMSKeyId,
 		WebsiteRedirectLocation:   input.WebsiteRedirectLocation,
+		StorageClass:              input.StorageClass,
 	}, upstreamUploadOptions(input.ChecksumAlgorithm)...)
 	if err != nil {
 		return s3response.PutObjectOutput{}, handleError(err)
@@ -1241,6 +1242,19 @@ func (s *S3Proxy) PutObject(ctx context.Context, input s3response.PutObjectInput
 		SSECustomerAlgorithm: output.SSECustomerAlgorithm,
 		SSECustomerKeyMD5:    output.SSECustomerKeyMD5,
 	}, nil
+}
+
+func (s *S3Proxy) RestoreObject(ctx context.Context, input *s3.RestoreObjectInput) error {
+	if *input.Bucket == s.metaBucket {
+		return s3err.GetAPIError(s3err.ErrAccessDenied)
+	}
+
+	_, err := s.client.RestoreObject(ctx, input)
+	if err != nil {
+		return handleError(err)
+	}
+
+	return nil
 }
 
 func (s *S3Proxy) HeadObject(ctx context.Context, input *s3.HeadObjectInput) (*s3.HeadObjectOutput, error) {

@@ -35,10 +35,19 @@ import (
 func (c S3ApiController) RestoreObject(ctx fiber.Ctx) (*Response, error) {
 	bucket := ctx.Params("bucket")
 	key := strings.TrimPrefix(ctx.Path(), fmt.Sprintf("/%s/", bucket))
+	versionId := ctx.Query("versionId")
 	acct := utils.ContextKeyAccount.Get(ctx).(auth.Account)
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	isBucketPublic := utils.ContextKeyPublicBucket.IsSet(ctx)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
+
+	if err := utils.ValidateVersionId(ctx); err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
 
 	err := c.verifyAccess(ctx,
 		auth.AccessOptions{
@@ -72,6 +81,7 @@ func (c S3ApiController) RestoreObject(ctx fiber.Ctx) (*Response, error) {
 	err = c.be.RestoreObject(ctx.RequestCtx(), &s3.RestoreObjectInput{
 		Bucket:         &bucket,
 		Key:            &key,
+		VersionId:      utils.GetStringPtr(versionId),
 		RestoreRequest: &restoreRequest,
 	})
 	return &Response{
