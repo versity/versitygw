@@ -72,6 +72,7 @@ const (
 	keyObjLegalHold        key = "Objectlegalhold"
 	keyExpires             key = "Vgwexpires"
 	keyWebsiteRedirect     key = "Vgwwebsiteredirect"
+	keyNoMetadata          key = "Vgwnometadata"
 	onameAttr              key = "Objname"
 	onameAttrLower         key = "objname"
 	metaTmpMultipartPrefix key = ".sgwtmp" + "/multipart"
@@ -121,6 +122,7 @@ func (key) Table() map[string]struct{} {
 		"objectretention":    {},
 		"vgwexpires":         {},
 		"vgwwebsiteredirect": {},
+		"vgwnometadata":      {},
 		"objectlegalhold":    {},
 		"objname":            {},
 		".sgwtmp/multipart":  {},

@@ -20,11 +20,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3response"
 )
 
@@ -182,5 +187,103 @@ func TestDeleteUncopiedMetadata(t *testing.T) {
 	}
 	if !maps.Equal(meta, want) {
 		t.Fatalf("copied metadata = %v, want %v", meta, want)
+	}
+}
+
+func TestServerSideCopyMetadata(t *testing.T) {
+	bucket, key := "dest-bucket", "dest-key"
+	owner := "source"
+	redirect := "/old"
+	for _, tc := range []struct {
+		name      string
+		directive types.MetadataDirective
+		metadata  map[string]string
+		srcMeta   map[string]*string
+		want      map[string]string
+	}{
+		{
+			name:      "nil replacement",
+			directive: types.MetadataDirectiveReplace,
+			srcMeta:   map[string]*string{"owner": &owner},
+			want:      map[string]string{},
+		},
+		{
+			name:      "empty replacement",
+			directive: types.MetadataDirectiveReplace,
+			metadata:  map[string]string{},
+			srcMeta:   map[string]*string{"owner": &owner},
+			want:      map[string]string{},
+		},
+		{
+			name:      "explicit replacement",
+			directive: types.MetadataDirectiveReplace,
+			metadata:  map[string]string{"owner": "new"},
+			srcMeta:   map[string]*string{"owner": &owner},
+			want:      map[string]string{"owner": "new"},
+		},
+		{
+			name:    "default copy keeps user metadata",
+			srcMeta: map[string]*string{"owner": &owner},
+			want:    map[string]string{"owner": owner},
+		},
+		{
+			name:    "default copy drops only uncopied metadata",
+			srcMeta: map[string]*string{string(keyWebsiteRedirect): &redirect},
+			want:    map[string]string{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dest atomic.Value
+			var setMetadataCalled atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Header.Get("x-ms-copy-source") != "":
+					// Copy Blob inherits source metadata when no x-ms-meta-* headers are sent.
+					got := make(map[string]*string)
+					for k, vals := range r.Header {
+						if rest, ok := strings.CutPrefix(strings.ToLower(k), "x-ms-meta-"); ok && len(vals) > 0 {
+							v := vals[0]
+							got[rest] = &v
+						}
+					}
+					if len(got) == 0 {
+						for k, v := range tc.srcMeta {
+							got[strings.ToLower(k)] = v
+						}
+					}
+					dest.Store(got)
+					w.Header().Set("x-ms-copy-status", "success")
+					w.WriteHeader(http.StatusAccepted)
+				case r.Method == http.MethodPut && r.URL.Query().Get("comp") == "metadata":
+					setMetadataCalled.Store(true)
+				}
+			}))
+			defer srv.Close()
+			az := testSharedKeyAzure(t)
+			client, err := azblob.NewClientWithNoCredential(srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			az.client = client
+			dst, err := az.getBlobClient(bucket, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			props := &blob.GetPropertiesResponse{Metadata: tc.srcMeta}
+			_, err = az.serverSideCopyObject(context.Background(), s3response.CopyObjectInput{
+				Bucket: &bucket, Key: &key, MetadataDirective: tc.directive, Metadata: tc.metadata,
+			}, "src-bucket", "src-key", dst, nil, props)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if setMetadataCalled.Load() {
+				t.Fatal("unexpected post-copy SetMetadata call")
+			}
+			raw, _ := dest.Load().(map[string]*string)
+			got := parseAndFilterAzMetadata(raw)
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("destination metadata = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

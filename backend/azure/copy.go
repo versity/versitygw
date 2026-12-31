@@ -115,10 +115,9 @@ func (az *Azure) serverSideCopyObject(
 
 	// Copy Blob reads absent x-ms-meta-* headers as "inherit the source
 	// metadata", so an empty opts.Metadata cannot express "no metadata". When
-	// filtering empties the set, the destination metadata has to be cleared
-	// after the copy instead.
-	clearMetadata := false
-
+	// replacement or filtering leaves the set empty, send an internal
+	// placeholder key that reads hide so the destination is written in one
+	// request without inheriting source metadata.
 	if input.MetadataDirective == types.MetadataDirectiveReplace {
 		meta := input.Metadata
 		if meta == nil {
@@ -130,7 +129,11 @@ func (az *Azure) serverSideCopyObject(
 		if getString(input.WebsiteRedirectLocation) != "" {
 			meta[string(keyWebsiteRedirect)] = *input.WebsiteRedirectLocation
 		}
-		opts.Metadata = parseMetadata(meta)
+		if len(meta) == 0 {
+			opts.Metadata = parseMetadata(map[string]string{string(keyNoMetadata): "1"})
+		} else {
+			opts.Metadata = parseMetadata(meta)
+		}
 	} else {
 		// MetadataDirective COPY: StartCopyFromURL would otherwise copy the
 		// source blob's metadata verbatim, including internal keys such as
@@ -143,8 +146,10 @@ func (az *Azure) serverSideCopyObject(
 		}
 		if meta := parseAzMetadata(srcProps.Metadata); meta != nil {
 			deleteUncopiedMetadata(meta)
+			if len(meta) == 0 {
+				meta[string(keyNoMetadata)] = "1"
+			}
 			opts.Metadata = parseMetadata(meta)
-			clearMetadata = len(meta) == 0
 		}
 	}
 
@@ -164,19 +169,6 @@ func (az *Azure) serverSideCopyObject(
 	finalProps, err := az.waitForCopy(ctx, dstClient, startResp.CopyStatus)
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err
-	}
-
-	if clearMetadata {
-		res, err := dstClient.SetMetadata(ctx, nil, nil)
-		if err != nil {
-			return s3response.CopyObjectOutput{}, azureErrToS3Err(err)
-		}
-		if res.LastModified != nil {
-			finalProps.LastModified = res.LastModified
-		}
-		if res.ETag != nil {
-			finalProps.ETag = res.ETag
-		}
 	}
 
 	if input.MetadataDirective == types.MetadataDirectiveReplace {
@@ -321,4 +313,5 @@ func deleteUncopiedMetadata(meta map[string]string) {
 	delete(meta, string(keyObjRetention))
 	delete(meta, string(keyObjLegalHold))
 	delete(meta, string(keyMpMetadata))
+	delete(meta, string(keyNoMetadata))
 }
