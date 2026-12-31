@@ -2818,6 +2818,55 @@ func CompleteMultipartUpload_racey_data_integrity(s *S3Conf) error {
 	})
 }
 
+// Two uploads of a key have parts of the same numbers: completing one uses its
+// own data
+func CompleteMultipartUpload_concurrent_uploads_of_a_key(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_concurrent_uploads_of_a_key"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		first, parts, data, err := uploadPartsWithData(s3client, bucket, obj, []int64{5 * 1024 * 1024, 100})
+		if err != nil {
+			return err
+		}
+		second, secondParts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{5 * 1024 * 1024, 5 * 1024 * 1024, 200})
+		if err != nil {
+			return err
+		}
+
+		if err := checkListedParts(s3client, bucket, obj, first, parts); err != nil {
+			return fmt.Errorf("first upload: %w", err)
+		}
+		if err := checkListedParts(s3client, bucket, obj, second, secondParts); err != nil {
+			return fmt.Errorf("second upload: %w", err)
+		}
+
+		_, err = completeMp(s3client, bucket, obj, first, parts)
+		if err != nil {
+			return err
+		}
+
+		return checkObjectBody(s3client, bucket, obj, bytes.Join(data, nil))
+	})
+}
+
+func CompleteMultipartUpload_subset_of_parts(s *S3Conf) error {
+	testName := "CompleteMultipartUpload_subset_of_parts"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj, []int64{5 * 1024 * 1024, 100, 200})
+		if err != nil {
+			return err
+		}
+
+		_, err = completeMp(s3client, bucket, obj, uploadId, []types.Part{parts[0], parts[2]})
+		if err != nil {
+			return err
+		}
+
+		return checkObjectBody(s3client, bucket, obj, slices.Concat(data[0], data[2]))
+	})
+}
+
 func CompleteMultipartUpload_body_size_limit(s *S3Conf) error {
 	testName := "CompleteMultipartUpload_body_size_limit"
 	return actionHandler(s, testName, func(_ *s3.Client, bucket string) error {

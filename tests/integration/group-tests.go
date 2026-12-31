@@ -570,6 +570,7 @@ func TestUploadPart(ts *TestState) {
 		ts.Run(UploadPart_concurrent_complete)
 	}
 	ts.Run(UploadPart_success)
+	ts.Run(UploadPart_replace_empty_part)
 	ts.Run(UploadPart_multipart_form_data_body)
 	ts.Run(UploadPart_plain_body_with_decoded_length)
 	ts.Run(UploadPart_etag_quoting_consistency)
@@ -716,6 +717,8 @@ func TestAbortMultipartUpload(ts *TestState) {
 	ts.Run(AbortMultipartUpload_success_status_code)
 	ts.Run(AbortMultipartUpload_keeps_existing_object)
 	ts.Run(AbortMultipartUpload_parts_not_in_next_upload)
+	ts.Run(AbortMultipartUpload_overwrite_object_after_abort)
+	ts.Run(AbortMultipartUpload_parts_not_listed_in_next_upload)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time_date_formats)
 	ts.Run(AbortMultipartUpload_if_match_initiated_time_invalid_date_first)
@@ -759,6 +762,8 @@ func TestCompleteMultipartUpload(ts *TestState) {
 		ts.Run(CompleteMultipartUpload_with_metadata)
 	}
 	ts.Run(CompleteMultipartUpload_success)
+	ts.Run(CompleteMultipartUpload_concurrent_uploads_of_a_key)
+	ts.Run(CompleteMultipartUpload_subset_of_parts)
 	ts.Run(CompleteMultipartUpload_already_completed)
 	ts.Run(CompleteMultipartUpload_upload_of_another_bucket)
 	ts.Run(CompleteMultipartUpload_upload_of_another_key)
@@ -3774,6 +3779,7 @@ func GetIntTests() IntTests {
 		"UploadPart_no_checksum_with_composite_checksum_type":                              UploadPart_no_checksum_with_composite_checksum_type,
 		"UploadPart_with_checksums_success":                                                UploadPart_with_checksums_success,
 		"UploadPart_success":                                                               UploadPart_success,
+		"UploadPart_replace_empty_part":                                                    UploadPart_replace_empty_part,
 		"UploadPart_multipart_form_data_body":                                              UploadPart_multipart_form_data_body,
 		"UploadPart_etag_quoting_consistency":                                              UploadPart_etag_quoting_consistency,
 		"UploadPart_object_lock_checksum_required":                                         UploadPart_object_lock_checksum_required,
@@ -3885,6 +3891,8 @@ func GetIntTests() IntTests {
 		"AbortMultipartUpload_success_status_code":                                         AbortMultipartUpload_success_status_code,
 		"AbortMultipartUpload_keeps_existing_object":                                       AbortMultipartUpload_keeps_existing_object,
 		"AbortMultipartUpload_parts_not_in_next_upload":                                    AbortMultipartUpload_parts_not_in_next_upload,
+		"AbortMultipartUpload_overwrite_object_after_abort":                                AbortMultipartUpload_overwrite_object_after_abort,
+		"AbortMultipartUpload_parts_not_listed_in_next_upload":                             AbortMultipartUpload_parts_not_listed_in_next_upload,
 		"AbortMultipartUpload_if_match_initiated_time":                                     AbortMultipartUpload_if_match_initiated_time,
 		"AbortMultipartUpload_if_match_initiated_time_date_formats":                        AbortMultipartUpload_if_match_initiated_time_date_formats,
 		"AbortMultipartUpload_if_match_initiated_time_invalid_date_first":                  AbortMultipartUpload_if_match_initiated_time_invalid_date_first,
@@ -3921,6 +3929,8 @@ func GetIntTests() IntTests {
 		"CompleteMultipartUpload_should_ignore_the_final_checksum":                         CompleteMultipartUpload_should_ignore_the_final_checksum,
 		"CompleteMultipartUpload_should_succeed_without_final_checksum_type":               CompleteMultipartUpload_should_succeed_without_final_checksum_type,
 		"CompleteMultipartUpload_success":                                                  CompleteMultipartUpload_success,
+		"CompleteMultipartUpload_concurrent_uploads_of_a_key":                              CompleteMultipartUpload_concurrent_uploads_of_a_key,
+		"CompleteMultipartUpload_subset_of_parts":                                          CompleteMultipartUpload_subset_of_parts,
 		"CompleteMultipartUpload_data_integrity_etag":                                      CompleteMultipartUpload_data_integrity_etag,
 		"CompleteMultipartUpload_already_completed":                                        CompleteMultipartUpload_already_completed,
 		"CompleteMultipartUpload_upload_of_another_bucket":                                 CompleteMultipartUpload_upload_of_another_bucket,

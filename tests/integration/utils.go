@@ -6030,6 +6030,31 @@ func abortMp(client *s3.Client, bucket, key, uploadId string) error {
 	return err
 }
 
+// checkListedParts checks that ListParts returns the given parts
+func checkListedParts(client *s3.Client, bucket, key, uploadId string, want []types.Part) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+	defer cancel()
+	out, err := client.ListParts(ctx, &s3.ListPartsInput{
+		Bucket:   &bucket,
+		Key:      &key,
+		UploadId: &uploadId,
+	})
+	if err != nil {
+		return err
+	}
+	if len(out.Parts) != len(want) {
+		return fmt.Errorf("expected %d listed parts, instead got %d", len(want), len(out.Parts))
+	}
+	for i, part := range out.Parts {
+		if *part.PartNumber != *want[i].PartNumber || *part.ETag != *want[i].ETag || *part.Size != *want[i].Size {
+			return fmt.Errorf("expected part %d with ETag %s and %d bytes, instead got part %d with ETag %s and %d bytes",
+				*want[i].PartNumber, *want[i].ETag, *want[i].Size, *part.PartNumber, *part.ETag, *part.Size)
+		}
+	}
+
+	return nil
+}
+
 // checkObjectBody checks that the object is stored with the given content
 func checkObjectBody(client *s3.Client, bucket, key string, want []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
