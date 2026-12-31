@@ -461,6 +461,7 @@ func TestCopyObject(ts *TestState) {
 	ts.Run(CopyObject_overwrite_resets_attributes)
 	ts.Run(CopyObject_invalid_website_redirect_location)
 	ts.Run(CopyObject_default_content_type_with_replace_metadata)
+	ts.Run(CopyObject_replace_metadata_clears_lock_and_redirect)
 	ts.Run(CopyObject_missing_bucket_lock)
 	ts.Run(CopyObject_invalid_legal_hold)
 	ts.Run(CopyObject_invalid_object_lock_mode)
@@ -3696,6 +3697,7 @@ func GetIntTests() IntTests {
 		"CopyObject_overwrite_resets_attributes":                                           CopyObject_overwrite_resets_attributes,
 		"CopyObject_invalid_website_redirect_location":                                     CopyObject_invalid_website_redirect_location,
 		"CopyObject_default_content_type_with_replace_metadata":                            CopyObject_default_content_type_with_replace_metadata,
+		"CopyObject_replace_metadata_clears_lock_and_redirect":                             CopyObject_replace_metadata_clears_lock_and_redirect,
 		"CopyObject_missing_bucket_lock":                                                   CopyObject_missing_bucket_lock,
 		"CopyObject_invalid_legal_hold":                                                    CopyObject_invalid_legal_hold,
 		"CopyObject_invalid_object_lock_mode":                                              CopyObject_invalid_object_lock_mode,

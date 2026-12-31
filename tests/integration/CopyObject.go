@@ -1276,6 +1276,100 @@ func CopyObject_default_content_type_with_replace_metadata(s *S3Conf) error {
 	})
 }
 
+func CopyObject_replace_metadata_clears_lock_and_redirect(s *S3Conf) error {
+	testName := "CopyObject_replace_metadata_clears_lock_and_redirect"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		srcObj, dstNoMeta, dstLegalHold := "source-object", "dst-no-meta", "dst-legal-hold"
+		retDate := time.Now().Add(time.Hour * 7)
+		_, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket:                    &bucket,
+			Key:                       &srcObj,
+			Metadata:                  map[string]string{"owner": "source"},
+			WebsiteRedirectLocation:   getPtr("/redirect-target"),
+			ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn,
+			ObjectLockMode:            types.ObjectLockModeGovernance,
+			ObjectLockRetainUntilDate: &retDate,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:            &bucket,
+			Key:               &dstNoMeta,
+			CopySource:        getPtr(fmt.Sprintf("%s/%s", bucket, srcObj)),
+			MetadataDirective: types.MetadataDirectiveReplace,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		res, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &dstNoMeta,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(res.Metadata) != 0 {
+			return fmt.Errorf("expected empty metadata, instead got %v", res.Metadata)
+		}
+		if getString(res.WebsiteRedirectLocation) != "" {
+			return fmt.Errorf("expected empty website redirect, instead got %q", getString(res.WebsiteRedirectLocation))
+		}
+		if res.ObjectLockLegalHoldStatus != "" {
+			return fmt.Errorf("expected no legal hold, instead got %v", res.ObjectLockLegalHoldStatus)
+		}
+		if res.ObjectLockMode != "" || res.ObjectLockRetainUntilDate != nil {
+			return fmt.Errorf("expected no retention, instead got mode=%v until=%v", res.ObjectLockMode, res.ObjectLockRetainUntilDate)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:                    &bucket,
+			Key:                       &dstLegalHold,
+			CopySource:                getPtr(fmt.Sprintf("%s/%s", bucket, srcObj)),
+			MetadataDirective:         types.MetadataDirectiveReplace,
+			ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		res, err = s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &dstLegalHold,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(res.Metadata) != 0 {
+			return fmt.Errorf("expected empty metadata, instead got %v", res.Metadata)
+		}
+		if getString(res.WebsiteRedirectLocation) != "" {
+			return fmt.Errorf("expected empty website redirect, instead got %q", getString(res.WebsiteRedirectLocation))
+		}
+		if res.ObjectLockLegalHoldStatus != types.ObjectLockLegalHoldStatusOn {
+			return fmt.Errorf("expected legal hold %v, instead got %v", types.ObjectLockLegalHoldStatusOn, res.ObjectLockLegalHoldStatus)
+		}
+		if res.ObjectLockMode != "" || res.ObjectLockRetainUntilDate != nil {
+			return fmt.Errorf("expected no retention, instead got mode=%v until=%v", res.ObjectLockMode, res.ObjectLockRetainUntilDate)
+		}
+
+		return cleanupLockedObjects(s3client, bucket, []objToDelete{
+			{key: srcObj, removeLegalHold: true},
+			{key: dstLegalHold, removeOnlyLeglHold: true},
+		})
+	}, withLock())
+}
+
 func CopyObject_missing_bucket_lock(s *S3Conf) error {
 	testName := "CopyObject_missing_bucket_lock"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
