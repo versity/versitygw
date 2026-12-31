@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -756,6 +757,142 @@ func UnsignedStreamingPayloadTrailer_aborted_connection(s *S3Conf) error {
 		cancel()
 		if err == nil {
 			return fmt.Errorf("expected the aborted upload to leave no object, but %v exists", object)
+		}
+
+		return nil
+	})
+}
+
+type abortedChunkedBody struct {
+	name    string
+	trailer string
+	body    []byte
+}
+
+// abortedChunkedBodies returns the decoded length of an aws-chunked payload and
+// the ways a Transfer-Encoding: chunked upload of it can be cut short or
+// malformed.
+func abortedChunkedBodies() (int64, []abortedChunkedBody, error) {
+	decoded, payload, err := constructUnsignedPaylod(65536)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to construct the payload: %w", err)
+	}
+	cut := len(payload) / 4
+	// the HTTP chunk announces more bytes than arrive
+	midChunk := fmt.Appendf(nil, "%x\r\n%s", len(payload), payload[:cut])
+	// the HTTP chunk is complete, but its closing CRLF never arrives
+	missingCRLF := fmt.Appendf(nil, "%x\r\n%s", cut, payload[:cut])
+	// a complete HTTP chunk followed by a malformed next chunk-size line
+	malformedSize := fmt.Appendf(nil, "%x\r\n%s\r\nzz\r\n", cut, payload[:cut])
+
+	return decoded, []abortedChunkedBody{
+		{"no-trailer", "", midChunk},
+		{"crc32", "x-amz-checksum-crc32", midChunk},
+		{"crc64nvme", "x-amz-checksum-crc64nvme", midChunk},
+		{"missing-crlf", "x-amz-checksum-crc32", missingCRLF},
+		{"malformed-chunk-size", "x-amz-checksum-crc32", malformedSize},
+	}, nil
+}
+
+// UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject checks that a
+// Transfer-Encoding: chunked PutObject whose stream is cut short or malformed
+// fails with IncompleteBody, creates no object and leaves an existing one
+// intact.
+func UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject(s *S3Conf) error {
+	testName := "UnsignedStreamingPayloadTrailer_aborted_chunked_PutObject"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		decoded, tests, err := abortedChunkedBodies()
+		if err != nil {
+			return err
+		}
+
+		existing, data := "existing", []byte("original data")
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		putOut, err := s3client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &existing,
+			Body:   bytes.NewReader(data),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		origETag := getString(putOut.ETag)
+
+		for _, test := range tests {
+			for _, object := range []string{test.name, existing} {
+				resp, err := sendAbortedChunkedPut(s, bucket+"/"+object, test.trailer, decoded, test.body)
+				if err != nil {
+					return fmt.Errorf("%s: %w", test.name, err)
+				}
+				if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrIncompleteBody)); err != nil {
+					return fmt.Errorf("%s: %w", test.name, err)
+				}
+			}
+
+			_, err := headObjectETag(s3client, bucket, test.name)
+			if err := checkErrStatusCode(err, http.StatusNotFound); err != nil {
+				return fmt.Errorf("%s: %w", test.name, err)
+			}
+			if err := checkObjectData(s3client, bucket, existing, "", data); err != nil {
+				return fmt.Errorf("%s: %w", test.name, err)
+			}
+			gotETag, err := headObjectETag(s3client, bucket, existing)
+			if err != nil {
+				return fmt.Errorf("%s: %w", test.name, err)
+			}
+			if gotETag != origETag {
+				return fmt.Errorf("%s: existing object ETag changed: got %s, want %s", test.name, gotETag, origETag)
+			}
+		}
+
+		return nil
+	})
+}
+
+// UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked checks that a
+// Transfer-Encoding: chunked UploadPart whose stream is cut short or malformed
+// fails with IncompleteBody, adds no part and leaves an existing one intact.
+func UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked(s *S3Conf) error {
+	testName := "UnsignedStreamingPayloadTrailer_UploadPart_aborted_chunked"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		decoded, tests, err := abortedChunkedBodies()
+		if err != nil {
+			return err
+		}
+
+		object := "aborted-chunked-part"
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, object, []int64{1024})
+		if err != nil {
+			return err
+		}
+
+		for _, test := range tests {
+			// part 1 exists, part 2 doesn't
+			for _, partNumber := range []int{1, 2} {
+				path := fmt.Sprintf("%s/%s?uploadId=%s&partNumber=%d", bucket, object, url.QueryEscape(uploadId), partNumber)
+				resp, err := sendAbortedChunkedPut(s, path, test.trailer, decoded, test.body)
+				if err != nil {
+					return fmt.Errorf("%s: part %d: %w", test.name, partNumber, err)
+				}
+				if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrIncompleteBody)); err != nil {
+					return fmt.Errorf("%s: part %d: %w", test.name, partNumber, err)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			out, err := s3client.ListParts(ctx, &s3.ListPartsInput{
+				Bucket:   &bucket,
+				Key:      &object,
+				UploadId: &uploadId,
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", test.name, err)
+			}
+			if !compareParts(parts, out.Parts) {
+				return fmt.Errorf("%s: expected the parts %+v, instead got %+v", test.name, parts, out.Parts)
+			}
 		}
 
 		return nil

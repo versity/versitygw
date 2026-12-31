@@ -15,15 +15,12 @@
 package integration
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -1987,68 +1984,15 @@ func PutObject_false_negative_object_names(s *S3Conf) error {
 //
 // It returns the status code of the gateway's answer.
 func putObjectAborted(s *S3Conf, bucket, obj string, declared int, body []byte, payloadHash string, headers map[string]string) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
-		fmt.Sprintf("%s/%s/%s", s.endpoint, bucket, obj), bytes.NewReader(body))
+	req, err := createSignedReq(http.MethodPut, s.endpoint, bucket+"/"+obj, s.awsID, s.awsSecret,
+		"s3", s.awsRegion, payloadHash, nil, time.Now(), headers)
 	if err != nil {
-		return 0, fmt.Errorf("create the request: %w", err)
-	}
-	req.ContentLength = int64(declared)
-	req.Header.Set("x-amz-content-sha256", payloadHash)
-	for k, v := range headers {
-		req.Header.Set(k, v)
+		return 0, err
 	}
 
-	signer := v4.NewSigner()
-	if err := signer.SignHTTP(ctx,
-		aws.Credentials{AccessKeyID: s.awsID, SecretAccessKey: s.awsSecret},
-		req, payloadHash, "s3", s.awsRegion, time.Now()); err != nil {
-		return 0, fmt.Errorf("sign the request: %w", err)
-	}
-
-	addr := req.URL.Host
-	if req.URL.Port() == "" {
-		port := "80"
-		if req.URL.Scheme == "https" {
-			port = "443"
-		}
-		addr = net.JoinHostPort(req.URL.Hostname(), port)
-	}
-
-	var conn net.Conn
-	if req.URL.Scheme == "https" {
-		dialer := &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: s.tlsStatus}}
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}
+	resp, err := sendPartialBody(s, req, int64(declared), body)
 	if err != nil {
-		return 0, fmt.Errorf("connect to %v: %w", addr, err)
-	}
-	defer conn.Close()
-	if deadline, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(deadline)
-	}
-
-	// Request.Write sends the headers and the body, then fails because the
-	// body is shorter than ContentLength. That failure is the point, so only
-	// a failed flush counts.
-	bw := bufio.NewWriter(conn)
-	_ = req.Write(bw)
-	if err := bw.Flush(); err != nil {
-		return 0, fmt.Errorf("send the request: %w", err)
-	}
-
-	// Both *net.TCPConn and *tls.Conn can shut down just their write side.
-	if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
-		return 0, fmt.Errorf("close the write side: %w", err)
-	}
-
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
-	if err != nil {
-		return 0, fmt.Errorf("read the response: %w", err)
+		return 0, err
 	}
 	resp.Body.Close()
 

@@ -80,12 +80,13 @@ var (
 	errInvalidHashType = errors.New("unsupported or invalid checksum type")
 )
 
-// NewHashReader intializes an io.Reader from an underlying io.Reader that
+// NewHashReader initializes an io.Reader from an underlying io.Reader that
 // calculates the checksum while the reader is being read from. If the
-// sum provided is not "", the reader will return an error when the underlying
-// reader returns io.EOF if the checksum does not match the provided expected
-// checksum.  If the provided sum is "", then the Sum() method can still
-// be used to get the current checksum for the data read so far.
+// sum provided is not "", the reader validates it when the underlying
+// reader returns io.EOF and returns an S3 checksum mismatch error if it
+// does not match. If the underlying reader returns io.ErrUnexpectedEOF,
+// Read returns s3err.ErrIncompleteBody. Sum() returns the checksum of
+// the data read so far.
 func NewHashReader(r io.Reader, expectedSum string, ht HashType) (*HashReader, error) {
 	hash, err := NewHash(ht)
 	if err != nil {
@@ -133,16 +134,13 @@ func NewHash(ht HashType) (hash.Hash, error) {
 // Read allows *HashReader to be used as an io.Reader
 func (hr *HashReader) Read(p []byte) (int, error) {
 	n, readerr := hr.r.Read(p)
-	// Treat ErrUnexpectedEOF as EOF so a truncated body triggers checksum
-	// validation (which will fail on partial data) rather than leaking a
-	// raw Go error as an internal server error.
-	if readerr == io.ErrUnexpectedEOF {
-		debuglogger.Logf("client connection terminated early")
-		readerr = io.EOF
-	}
 	_, err := hr.hash.Write(p[:n])
 	if err != nil {
 		return n, err
+	}
+	if errors.Is(readerr, io.ErrUnexpectedEOF) {
+		debuglogger.Logf("client connection terminated early")
+		return n, s3err.GetAPIError(s3err.ErrIncompleteBody)
 	}
 	if errors.Is(readerr, io.EOF) && hr.sum != "" {
 		switch hr.hashType {

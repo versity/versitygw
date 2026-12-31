@@ -222,14 +222,9 @@ func (ucr *UnsignedChunkReader) Read(p []byte) (int, error) {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				debuglogger.Logf("unsigned chunk reader reached EOF while reading chunk %v payload: copied %v bytes into caller buffer, %v bytes still expected in current chunk", ucr.lastChunkNumber, n, ucr.chunkDataLeft)
-				err = s3err.GetAPIError(s3err.ErrIncompleteBody)
-			} else {
-				debuglogger.Logf("unsigned chunk reader failed while reading chunk %v payload after copying %v bytes into caller buffer: %v", ucr.lastChunkNumber, n, err)
-			}
+			debuglogger.Logf("unsigned chunk reader failed while reading chunk %v payload after copying %v bytes into caller buffer: %v", ucr.lastChunkNumber, n, err)
 			ucr.logState("unsigned chunk reader state after chunk payload read failure")
-			return n, err
+			return n, s3err.GetAPIError(s3err.ErrIncompleteBody)
 		}
 		if read == 0 {
 			debuglogger.Infof("unsigned chunk reader read zero bytes from underlying reader before filling caller buffer:\n  buffer_size=%v\n  returned_bytes=%v", len(p), n)

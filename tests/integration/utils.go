@@ -5753,11 +5753,11 @@ func sendBodyLimitRequest(s *S3Conf, l requestBodyLimit, bucket string, body []b
 	return s.httpClient.Do(req)
 }
 
-// sendPartialBody sends req declaring a body of declared bytes, but carries
-// only body, then shuts down the write side of the connection and reads the
-// response.
-func sendPartialBody(s *S3Conf, req *http.Request, declared int64, body []byte) (*http.Response, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+// sendHalfClosedRequest dials the endpoint in req, calls writeReq to write the
+// HTTP request bytes, flushes, shuts down the write side of the connection, and
+// reads the full HTTP response before closing the connection.
+func sendHalfClosedRequest(s *S3Conf, req *http.Request, writeReq func(w *bufio.Writer)) (*http.Response, error) {
+	ctx, cancel := context.WithTimeout(req.Context(), shortTimeout)
 	defer cancel()
 
 	addr := req.URL.Host
@@ -5785,13 +5785,8 @@ func sendPartialBody(s *S3Conf, req *http.Request, declared int64, body []byte) 
 		conn.SetDeadline(deadline)
 	}
 
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = declared
-	// Request.Write sends the headers and the body, then fails because the
-	// body is shorter than ContentLength. That failure is the point, so only
-	// a failed flush counts.
 	bw := bufio.NewWriter(conn)
-	_ = req.Write(bw)
+	writeReq(bw)
 	if err := bw.Flush(); err != nil {
 		return nil, fmt.Errorf("send the request: %w", err)
 	}
@@ -5814,6 +5809,44 @@ func sendPartialBody(s *S3Conf, req *http.Request, declared int64, body []byte) 
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
 	return resp, nil
+}
+
+// sendPartialBody sends req declaring a body of declared bytes, but carries
+// only body, then shuts down the write side of the connection and reads the
+// response.
+func sendPartialBody(s *S3Conf, req *http.Request, declared int64, body []byte) (*http.Response, error) {
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.ContentLength = declared
+	return sendHalfClosedRequest(s, req, func(w *bufio.Writer) {
+		// Request.Write sends the headers and the body, then fails because the
+		// body is shorter than ContentLength. That failure is the point, so only
+		// a failed flush counts.
+		_ = req.Write(w)
+	})
+}
+
+// sendAbortedChunkedPut sends a STREAMING-UNSIGNED-PAYLOAD-TRAILER PUT with
+// Transfer-Encoding: chunked, writes chunkedBody verbatim as its HTTP chunks,
+// then shuts down the write side of the connection and reads the response.
+func sendAbortedChunkedPut(s *S3Conf, path, trailer string, decoded int64, chunkedBody []byte) (*http.Response, error) {
+	headers := map[string]string{"x-amz-decoded-content-length": fmt.Sprint(decoded)}
+	if trailer != "" {
+		headers["x-amz-trailer"] = trailer
+	}
+	req, err := createSignedReq(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+		"s3", s.awsRegion, "STREAMING-UNSIGNED-PAYLOAD-TRAILER", nil, time.Now(), headers)
+	if err != nil {
+		return nil, err
+	}
+
+	return sendHalfClosedRequest(s, req, func(w *bufio.Writer) {
+		// net/http would terminate the chunked body, so the request is written
+		// by hand
+		fmt.Fprintf(w, "PUT %s HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n", req.URL.RequestURI(), req.Host)
+		req.Header.Write(w)
+		w.WriteString("\r\n")
+		w.Write(chunkedBody)
+	})
 }
 
 // checkNotHTTPResponseApiErr fails if resp is the error unexpected.

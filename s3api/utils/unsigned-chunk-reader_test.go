@@ -26,6 +26,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/versity/versitygw/s3err"
 )
@@ -357,6 +358,37 @@ func TestUnsignedChunkReaderAllocationsDoNotGrowWithBody(t *testing.T) {
 	largeAllocs := testing.AllocsPerRun(10, decode(large, 256*minChunkSize))
 	if largeAllocs != smallAllocs {
 		t.Fatalf("decoding 256 chunks allocated %v times, 4 chunks %v times; want no allocations per chunk", largeAllocs, smallAllocs)
+	}
+}
+
+func TestUnsignedChunkReaderPayloadReadErrorReturnsIncompleteBody(t *testing.T) {
+	// The payload and caller buffer are larger than maxHeaderSize, so the last
+	// bytes are read directly past bufio.Reader along with the error.
+	payload := strings.Repeat("a", 3*maxHeaderSize)
+	body := fmt.Sprintf("%x\r\n%s", 2*len(payload), payload)
+
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "EOF", err: io.EOF},
+		{name: "unexpected EOF", err: io.ErrUnexpectedEOF},
+		{name: "other error", err: errors.New("connection reset by peer")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			src := iotest.DataErrReader(io.MultiReader(strings.NewReader(body), iotest.ErrReader(test.err)))
+			reader, err := NewUnsignedChunkReader(src, checksumTypeCrc32, int64(2*len(payload)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			buf := make([]byte, 2*len(payload))
+			n, err := reader.Read(buf)
+			if string(buf[:n]) != payload {
+				t.Fatalf("read %d bytes, want the %d bytes of the payload", n, len(payload))
+			}
+			requireAPIErrorCode(t, err, s3err.GetAPIError(s3err.ErrIncompleteBody).Code)
+		})
 	}
 }
 

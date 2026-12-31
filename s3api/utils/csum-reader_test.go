@@ -22,16 +22,20 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
 	"hash/crc64"
 	"io"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/versity/versitygw/s3err"
 	"github.com/zeebo/xxh3"
 )
 
@@ -168,6 +172,59 @@ func TestNewHashReader_NewChecksumAlgorithms(t *testing.T) {
 			assert.Equal(t, expected, rdr.Sum())
 		})
 	}
+}
+
+func TestHashReaderUnexpectedEOF(t *testing.T) {
+	partial := "partial"
+	incompleteBody := s3err.GetAPIError(s3err.ErrIncompleteBody).Code
+	fullMD5 := base64HashForTest(md5.New(), []byte("partial and more"))
+
+	for _, tt := range []struct {
+		name string
+		sum  string
+		err  error
+	}{
+		{name: "no expected checksum", err: io.ErrUnexpectedEOF},
+		{name: "wrapped error", err: fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)},
+		{name: "mismatched checksum", sum: fullMD5, err: io.ErrUnexpectedEOF},
+		{name: "matching checksum", sum: base64HashForTest(md5.New(), []byte(partial)), err: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := iotest.DataErrReader(io.MultiReader(strings.NewReader(partial), iotest.ErrReader(tt.err)))
+			rdr, err := NewHashReader(src, tt.sum, HashTypeContentMD5)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := io.ReadAll(rdr)
+			if string(got) != partial {
+				t.Fatalf("read data = %q, want %q", got, partial)
+			}
+			requireAPIErrorCode(t, err, incompleteBody)
+		})
+	}
+
+	t.Run("checksum mismatch on clean EOF", func(t *testing.T) {
+		rdr, err := NewHashReader(strings.NewReader(partial), fullMD5, HashTypeContentMD5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(rdr)
+		requireAPIErrorCode(t, err, s3err.GetAPIError(s3err.ErrBadDigest).Code)
+	})
+
+	t.Run("other errors pass through", func(t *testing.T) {
+		wantErr := errors.New("read failed")
+		src := io.MultiReader(strings.NewReader(partial), iotest.ErrReader(wantErr))
+		rdr, err := NewHashReader(src, fullMD5, HashTypeContentMD5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(rdr)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got err %v, want %v", err, wantErr)
+		}
+	})
 }
 
 func TestNewCompositeChecksumReader_NewChecksumAlgorithms(t *testing.T) {
