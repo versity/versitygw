@@ -87,3 +87,17 @@ check_param_count_ge_le() {
   fi
   return 0
 }
+
+check_param_count_zero() {
+  if [ $# -ne 1 ]; then
+    log 2 "'check_param_count_zero' requires param count"
+    return 1
+  fi
+  local param_count="$1"
+
+  if [ "$param_count" -ne 0 ]; then
+    log_with_stack_ref 2 "function '${FUNCNAME[1]}' requires no parameters, but $param_count were passed"
+    return 1
+  fi
+  return 0
+}

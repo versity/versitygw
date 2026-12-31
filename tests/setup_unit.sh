@@ -19,14 +19,23 @@ source ./tests/setup_common.sh
 export UNIT_TEST=true
 
 setup() {
+  local start_timestamp
+  start_timestamp=$(monotonic_sec)
+
   if ! setup_env; then
-    echo "error with env setup" >&2
+    log 1 "error with env setup"
     return 1
   fi
+  if ! setup_time_logging_if_enabled "$start_timestamp" "$TIME_LOG_LEVEL"; then
+    log 1 "error setting up time logging"
+    return 1
+  fi
+  record_multiple_event_times "$TIME_LOG_PHASE_IDX" "setup" "$TIME_LOG_END_IDX" "$TIME_LOG_PHASE_IDX" "main" "$TIME_LOG_START_IDX"
   return 0
 }
 
 teardown() {
+  record_multiple_event_times "$TIME_LOG_PHASE_IDX" "main" "$TIME_LOG_END_IDX" "$TIME_LOG_PHASE_IDX" "teardown" "$TIME_LOG_START_IDX"
   if ! teardown_logs; then
     echo "log teardown errors" >&2
     return 1

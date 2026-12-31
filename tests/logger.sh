@@ -48,7 +48,7 @@ log_with_stack_ref() {
   if [[ $1 -gt ${LOG_LEVEL_INT:=4} ]]; then
     return 0
   fi
-  log_level=""
+  local log_level=""
   case "$1" in
     1) log_level="CRIT";;
     2) log_level="ERROR";;

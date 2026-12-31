@@ -23,45 +23,90 @@ if [ -n "$BASH_VERSION" ] && [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
 fi
 
 get_log_name_from_placeholders() {
-  local test_log_file_string="$TEST_LOG_FILE_PATTERN" timestamp test_filename filename_root
-
-  if [[ "$test_log_file_string" == *"{timestamp}"* ]]; then
-    timestamp="$(date '+%Y%m%dT%H%M%S')"
-    test_log_file_string="${test_log_file_string//\{timestamp\}/$timestamp}"
+  if ! check_param_count_v2 "pattern, variable name" 2 $#; then
+    return 1
   fi
-  if [[ "$test_log_file_string" == *"{filename}"* ]]; then
+  local log_file_name_string="$1" variable_name="$2" timestamp test_filename filename_root
+
+  if [[ "$log_file_name_string" == *"{timestamp}"* ]]; then
+    timestamp="$(date '+%Y%m%dT%H%M%S')"
+    log_file_name_string="${log_file_name_string//\{timestamp\}/$timestamp}"
+  fi
+  if [[ "$log_file_name_string" == *"{filename}"* ]]; then
     test_filename="$(basename "$BATS_TEST_FILENAME")"
     filename_root="${test_filename%.*}"
-    test_log_file_string="${test_log_file_string//\{filename\}/$filename_root}"
+    log_file_name_string="${log_file_name_string//\{filename\}/$filename_root}"
   fi
-  export TEST_LOG_FILE="$test_log_file_string"
+  if [[ "$log_file_name_string" == *"{test_id}"* ]]; then
+    log_file_name_string="${log_file_name_string//\{test_id\}/$TEST_ID}"
+  fi
+  if [[ "$log_file_name_string" == *"{test_run_id}"* ]]; then
+    log_file_name_string="${log_file_name_string//\{test_run_id\}/$TEST_RUN_ID}"
+  fi
+
+  printf -v "$variable_name" '%s' "$log_file_name_string"
+  # shellcheck disable=SC2163
+  export "$variable_name"
 }
 
 get_log_name() {
-  if [ -n "$TEST_LOG_FILE_PATTERN" ]; then
-    if [ -n "$TEST_LOG_FILE" ]; then
-      echo "both TEST_LOG_FILE_PATTERN and TEST_LOG_FILE cannot be defined" >&2
+  if ! check_param_count_v2 "pattern variable, non-pattern variable" 2 $#; then
+    return 1
+  fi
+  local pattern_var="$1" non_pattern_var="$2"
+
+  if [ -n "${!pattern_var}" ]; then
+    if [ -n "${!non_pattern_var}" ]; then
+      echo "both '$pattern_var' and '$non_pattern_var' cannot be defined" >&2
       return 1
     fi
-    if [[ ( "$TEST_LOG_FILE_PATTERN" == *'{'* ) || ( "$TEST_LOG_FILE_PATTERN" == *'}'* ) ]]; then
-      get_log_name_from_placeholders
+    if [[ ( "${!pattern_var}" == *'{'* ) || ( "${!pattern_var}" == *'}'* ) ]]; then
+      if ! get_log_name_from_placeholders "${!pattern_var}" "$non_pattern_var"; then
+        printf "error getting log name from pattern '%s'\n" "$pattern_var" >&2
+        return 1
+      fi
     else
-      export TEST_LOG_FILE="$TEST_LOG_FILE_PATTERN"
+      export "$non_pattern_var"="${!pattern_var}"
     fi
+  elif [ -n "${!non_pattern_var}" ]; then
+    export "$non_pattern_var"="${!non_pattern_var}"
   fi
+  return 0
 }
 
-setup_test_logging() {
-  if [ -n "$TEST_LOG_FILE" ] || [ -n "$TEST_LOG_FILE_PATTERN" ]; then
-    if ! get_log_name; then
+setup_log_folders_and_file() {
+  if ! check_param_count_ge_le "pattern var, non-pattern var, temp log suffix (optional)" 2 3 $#; then
+    return 1
+  fi
+  local pattern_var="$1" non_pattern_var="$2" temp_log_suffix="$3"
+  local expected_log_name
+
+  if [ -n "${!pattern_var}" ] || [ -n "${!non_pattern_var}" ]; then
+    if ! get_log_name "$pattern_var" "$non_pattern_var"; then
       echo "error getting log file name" >&2
       return 1
     fi
-    if ! error=$(touch "$TEST_LOG_FILE.$TEST_ID" 2>&1); then
-      echo "error creating test log file: $error" >&2
+    if ! mkdir -p -- "$(dirname -- "${!non_pattern_var}")"; then
+      printf 'Unable to create log directory for %s\n' "${!non_pattern_var}" >&2
       return 1
     fi
-    export TEST_LOG_FILE
+    expected_log_name="${!non_pattern_var}"
+    if [ -n "$temp_log_suffix" ]; then
+      expected_log_name+=".${temp_log_suffix}"
+    fi
+    if ! touch -- "$expected_log_name"; then
+      printf 'Unable to create test log %s\n' "$expected_log_name" >&2
+      return 1
+    fi
+  fi
+  log 5 "logging '$non_pattern_var' data to '$expected_log_name'"
+  return 0
+}
+
+setup_test_logging() {
+  if ! setup_log_folders_and_file "TEST_LOG_FILE_PATTERN" "TEST_LOG_FILE" "$TEST_ID"; then
+    printf "error setting up main log folder and file" >&2
+    return 1
   fi
   if [ -z "$LOG_ON_SUCCESS" ]; then
     LOG_ON_SUCCESS="true"
@@ -249,6 +294,9 @@ check_universal_vars() {
       DIRECT_POST_COMMAND_DELAY=0
     fi
     export DIRECT_POST_COMMAND_DELAY
+  elif [ "$DIRECT" != "false" ]; then
+    log 1 "'DIRECT' env var must be 'true' or 'false'"
+    return 1
   fi
   if [ -n "$MAX_FILE_DOWNLOAD_CHUNK_SIZE" ]; then
     export MAX_FILE_DOWNLOAD_CHUNK_SIZE
@@ -516,9 +564,6 @@ teardown_logs() {
   local response teardown_result=0
 
   log 5 "tearing down logs"
-  if [[ $LOG_LEVEL -ge 4 ]] || [[ -n "$TIME_LOG" ]]; then
-    teardown_time_log || teardown_result=$?
-  fi
   if [[ -f "${TEST_LOG_FILE}.${TEST_ID}" ]]; then
     echo "********************************** END TEST LOG **********************************" >> "${TEST_LOG_FILE}.${TEST_ID}"
   fi
@@ -538,21 +583,14 @@ teardown_logs() {
     cat "${TEST_LOG_FILE}.${TEST_ID}"
   fi
   main_log_cleanup || teardown_result=$?
+  if [[ $LOG_LEVEL -ge 4 ]] || [[ -n "$TIME_LOG" ]]; then
+    teardown_time_log || teardown_result=$?
+  fi
   return $teardown_result
 }
 
 teardown_time_log() {
-  local end_time total_time
-
-  end_time=$(date +%s)
-  total_time=$((end_time - START_TIME))
-  log 4 "Total test time: $total_time"
-  if [[ -n "$TIME_LOG" ]]; then
-    if ! echo "$BATS_TEST_NAME: ${total_time}s" >> "$TIME_LOG"; then
-      log 3 "unable to write to '$TIME_LOG', check permissions"
-      return 1
-    fi
-  fi
+  record_multiple_event_times "$TIME_LOG_PHASE_IDX" "teardown" "$TIME_LOG_END_IDX" "$TIME_LOG_TEST_IDX" "$TEST_ID" "$TIME_LOG_END_IDX"
   return 0
 }
 

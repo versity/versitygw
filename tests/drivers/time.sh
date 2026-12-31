@@ -40,6 +40,27 @@ monotonic_sec() {
   python3 -c 'import time; print(time.monotonic_ns() / 1000000000)'
 }
 
+setup_time_logging_if_enabled() {
+  if ! check_param_count_ge_le "timestamp, log level (optional)" 1 2 $#; then
+    return 1
+  fi
+  local timestamp="$1" log_level="$2"
+
+  if ! setup_log_folders_and_file "TIME_LOG_PATTERN" "TIME_LOG"; then
+    log 2 "error setting up main log folder and file"
+    return 1
+  fi
+  if [ -n "$log_level" ] && ! set_time_log_level "$log_level"; then
+    log 2 "error setting time log level"
+    return 1
+  fi
+  if ! record_multiple_event_times_with_timestamp "$timestamp" "$TIME_LOG_TEST_IDX" "$TEST_ID" "$TIME_LOG_START_IDX" "$TIME_LOG_PHASE_IDX" "$TEST_ID startup" "$TIME_LOG_START_IDX"; then
+    log 2 "error recording test start time"
+    return 1
+  fi
+  return 0
+}
+
 set_time_log_level() {
   [ -n "${TIME_LOG:-}" ] || return 0
   if ! check_param_count_v2 "level" 1 $#; then
@@ -176,9 +197,24 @@ record_multiple_event_times() {
     log 2 "parameter count must be a multiple of 3"
     return 1
   fi
-  local timestamp no_errors=0 at_least_one_success=1 response_code
+  local timestamp
 
   timestamp=$(monotonic_sec)
+  record_multiple_event_times_with_timestamp "$timestamp" "$@"
+  return $?
+}
+
+record_multiple_event_times_with_timestamp() {
+  [ -n "${TIME_LOG:-}" ] || return 0
+  if ! check_param_count_ge "timestamp, groups of log level, event, event type" 4 $#; then
+    return 1
+  fi
+  if (( $# % 3 != 1 )); then
+    log 2 "parameter count must be timestamp, then multiples of 3"
+    return 1
+  fi
+  local timestamp="$1" no_errors=0 at_least_one_success=1 response_code
+  shift 1
   while [ "$#" -gt 0 ]; do
     local time_log_level="$1" event="$2" event_type="$3"
     response_code=0
