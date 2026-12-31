@@ -5480,7 +5480,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	objPath := p.ObjectPath(srcBucket, srcObject)
 	fi, err := os.Stat(objPath)
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-		if p.versioningEnabled() && vEnabled {
+		if p.versioningEnabled() && vEnabled && srcVersionId != "" {
 			return s3response.CopyPartResult{}, s3err.GetNoSuchVersionErr(srcKey, srcVersionId)
 		}
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -5501,6 +5501,9 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	srcSize := fi.Size()
 	if fi.IsDir() {
 		isObj, err := p.isDirObject(srcBucket, srcObject)
+		if IsEntryGone(err) {
+			return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
+		}
 		if err != nil {
 			return s3response.CopyPartResult{}, err
 		}
@@ -5519,7 +5522,7 @@ func (p *Posix) UploadPartCopy(ctx context.Context, upi *s3.UploadPartCopyInput)
 	}
 
 	srcf, err := os.Open(objPath)
-	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
+	if IsEntryGone(err) {
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
 	}
 	if err != nil {
@@ -9100,7 +9103,7 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	objPath := joinPathWithTrailer(p.BucketPath(srcBucket), srcObject)
 	f, err := os.Open(objPath)
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
-		if p.versioningEnabled() && vEnabled {
+		if p.versioningEnabled() && vEnabled && srcVersionId != "" {
 			return s3response.CopyObjectOutput{}, s3err.GetNoSuchVersionErr(origSrcObject, srcVersionId)
 		}
 		return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
@@ -9131,6 +9134,9 @@ func (p *Posix) CopyObjectWithPreReadFunc(ctx context.Context, input s3response.
 	var srcBody io.Reader = f
 	if fi.IsDir() {
 		isObj, err := p.isDirObject(srcBucket, srcObject)
+		if IsEntryGone(err) {
+			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrNoSuchKey)
+		}
 		if err != nil {
 			return s3response.CopyObjectOutput{}, err
 		}

@@ -484,6 +484,37 @@ func UploadPartCopy_non_existing_source_object_key(s *S3Conf) error {
 	})
 }
 
+func UploadPartCopy_source_parent_is_object(s *S3Conf) error {
+	testName := "UploadPartCopy_source_parent_is_object"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		dstObj, srcObj := "dst-obj", "dir"
+		_, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &srcObj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		out, err := createMp(s3client, bucket, dstObj)
+		if err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		partNumber := int32(1)
+		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:     &bucket,
+			CopySource: getPtr(bucket + "/dir/k3"),
+			UploadId:   out.UploadId,
+			Key:        &dstObj,
+			PartNumber: &partNumber,
+		})
+		cancel()
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrNoSuchKey))
+	})
+}
+
 func UploadPartCopy_success(s *S3Conf) error {
 	testName := "UploadPartCopy_success"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {

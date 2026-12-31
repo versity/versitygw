@@ -588,6 +588,7 @@ func TestUploadPartCopy(ts *TestState) {
 	ts.Run(UploadPartCopy_copy_source_encoded_version_id_separator)
 	ts.Run(UploadPartCopy_non_existing_source_bucket)
 	ts.Run(UploadPartCopy_non_existing_source_object_key)
+	ts.Run(UploadPartCopy_source_parent_is_object)
 	ts.Run(UploadPartCopy_success)
 	ts.Run(UploadPartCopy_ignores_range_header)
 	ts.Run(UploadPartCopy_by_range_invalid_ranges)
@@ -2475,6 +2476,7 @@ func TestVersioning(ts *TestState) {
 	ts.Run(Versioning_UploadPartCopy_invalid_versionId)
 	ts.Run(Versioning_UploadPartCopy_encoded_versionid_separator_stays_in_key)
 	ts.Run(Versioning_UploadPartCopy_non_existing_versionId)
+	ts.Run(Versioning_UploadPartCopy_source_parent_is_object)
 	ts.Run(Versioning_UploadPartCopy_from_an_object_version)
 	ts.Run(Versioning_UploadPartCopy_from_a_delete_marker)
 	// Object lock configuration
@@ -3787,6 +3789,7 @@ func GetIntTests() IntTests {
 		"UploadPartCopy_copy_source_encoded_version_id_separator":                          UploadPartCopy_copy_source_encoded_version_id_separator,
 		"UploadPartCopy_non_existing_source_bucket":                                        UploadPartCopy_non_existing_source_bucket,
 		"UploadPartCopy_non_existing_source_object_key":                                    UploadPartCopy_non_existing_source_object_key,
+		"UploadPartCopy_source_parent_is_object":                                           UploadPartCopy_source_parent_is_object,
 		"UploadPartCopy_success":                                                           UploadPartCopy_success,
 		"UploadPartCopy_ignores_range_header":                                              UploadPartCopy_ignores_range_header,
 		"UploadPartCopy_by_range_invalid_ranges":                                           UploadPartCopy_by_range_invalid_ranges,
@@ -4439,6 +4442,7 @@ func GetIntTests() IntTests {
 		"Versioning_UploadPartCopy_invalid_versionId":                                      Versioning_UploadPartCopy_invalid_versionId,
 		"Versioning_UploadPartCopy_encoded_versionid_separator_stays_in_key":               Versioning_UploadPartCopy_encoded_versionid_separator_stays_in_key,
 		"Versioning_UploadPartCopy_non_existing_versionId":                                 Versioning_UploadPartCopy_non_existing_versionId,
+		"Versioning_UploadPartCopy_source_parent_is_object":                                Versioning_UploadPartCopy_source_parent_is_object,
 		"Versioning_UploadPartCopy_from_an_object_version":                                 Versioning_UploadPartCopy_from_an_object_version,
 		"Versioning_UploadPartCopy_from_a_delete_marker":                                   Versioning_UploadPartCopy_from_a_delete_marker,
 		"Versioning_object_lock_not_enabled_on_bucket_creation":                            Versioning_object_lock_not_enabled_on_bucket_creation,
