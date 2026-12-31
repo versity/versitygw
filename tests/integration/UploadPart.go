@@ -550,6 +550,44 @@ func UploadPart_non_existing_key(s *S3Conf) error {
 	})
 }
 
+// A part with data takes the place of an empty one with its number
+func UploadPart_replace_empty_part(s *S3Conf) error {
+	testName := "UploadPart_replace_empty_part"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		uploadId, parts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{0})
+		if err != nil {
+			return err
+		}
+
+		body := []byte("no longer empty")
+		size := int64(len(body))
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			UploadId:   &uploadId,
+			PartNumber: parts[0].PartNumber,
+			Body:       bytes.NewReader(body),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		parts[0].ETag, parts[0].Size = out.ETag, &size
+
+		if err := checkListedParts(s3client, bucket, obj, uploadId, parts); err != nil {
+			return err
+		}
+		_, err = completeMp(s3client, bucket, obj, uploadId, parts)
+		if err != nil {
+			return err
+		}
+
+		return checkObjectBody(s3client, bucket, obj, body)
+	})
+}
+
 func UploadPart_success(s *S3Conf) error {
 	testName := "UploadPart_success"
 	partNumber := int32(1)

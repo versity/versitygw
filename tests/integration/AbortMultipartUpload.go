@@ -15,12 +15,14 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -205,6 +207,160 @@ func AbortMultipartUpload_success_status_code(s *S3Conf) error {
 		}
 
 		return nil
+	})
+}
+
+func AbortMultipartUpload_keeps_existing_object(s *S3Conf) error {
+	testName := "AbortMultipartUpload_keeps_existing_object"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		body := []byte("existing object")
+		_, err := putObjectWithData(int64(len(body)), &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+			Body:   bytes.NewReader(body),
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		uploadId, _, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100})
+		if err != nil {
+			return err
+		}
+		if err := abortMp(s3client, bucket, obj, uploadId); err != nil {
+			return err
+		}
+
+		return checkObjectBody(s3client, bucket, obj, body)
+	})
+}
+
+// The parts of an aborted upload must not end up in, or fail, the next upload
+// of the same key
+func AbortMultipartUpload_parts_not_in_next_upload(s *S3Conf) error {
+	testName := "AbortMultipartUpload_parts_not_in_next_upload"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		for _, test := range []struct {
+			name  string
+			sizes []int64
+		}{
+			{"fewer parts", []int64{50}},
+			{"empty part", []int64{0}},
+			{"empty last part", []int64{5 * 1024 * 1024, 0}},
+		} {
+			obj := "my-obj"
+			_, err := putObjects(s3client, []string{obj}, bucket)
+			if err != nil {
+				return err
+			}
+
+			uploadId, _, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100, 100, 100})
+			if err != nil {
+				return err
+			}
+			if err := abortMp(s3client, bucket, obj, uploadId); err != nil {
+				return err
+			}
+
+			uploadId, parts, data, err := uploadPartsWithData(s3client, bucket, obj, test.sizes)
+			if err != nil {
+				return err
+			}
+			_, err = completeMp(s3client, bucket, obj, uploadId, parts)
+			if err != nil {
+				return fmt.Errorf("%s: complete the next upload: %w", test.name, err)
+			}
+
+			err = checkObjectBody(s3client, bucket, obj, bytes.Join(data, nil))
+			if err != nil {
+				return fmt.Errorf("%s: %w", test.name, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// The key can be written again after an abort, with an object as large as those
+// that a backend uploads in blocks
+func AbortMultipartUpload_overwrite_object_after_abort(s *S3Conf) error {
+	testName := "AbortMultipartUpload_overwrite_object_after_abort"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		_, err := putObjects(s3client, []string{obj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		uploadId, _, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{100})
+		if err != nil {
+			return err
+		}
+		if err := abortMp(s3client, bucket, obj, uploadId); err != nil {
+			return err
+		}
+
+		body := bytes.Repeat([]byte("new data"), 256*1024) // 2 MiB
+		_, err = putObjectWithData(int64(len(body)), &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &obj,
+			Body:   bytes.NewReader(body),
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		return checkObjectBody(s3client, bucket, obj, body)
+	})
+}
+
+// The next upload of a key neither lists nor completes with the parts of an
+// aborted one
+func AbortMultipartUpload_parts_not_listed_in_next_upload(s *S3Conf) error {
+	testName := "AbortMultipartUpload_parts_not_listed_in_next_upload"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		obj := "my-obj"
+		_, err := putObjects(s3client, []string{obj}, bucket)
+		if err != nil {
+			return err
+		}
+
+		aborted, abortedParts, _, err := uploadPartsWithData(s3client, bucket, obj, []int64{5 * 1024 * 1024, 100})
+		if err != nil {
+			return err
+		}
+		if err := abortMp(s3client, bucket, obj, aborted); err != nil {
+			return err
+		}
+
+		uploadId, _, _, err := uploadPartsWithData(s3client, bucket, obj, nil)
+		if err != nil {
+			return err
+		}
+		if err := checkListedParts(s3client, bucket, obj, uploadId, nil); err != nil {
+			return err
+		}
+
+		partNumber := int32(1)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     &bucket,
+			Key:        &obj,
+			UploadId:   &uploadId,
+			PartNumber: &partNumber,
+			Body:       bytes.NewReader(make([]byte, 5*1024*1024)),
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		_, err = completeMp(s3client, bucket, obj, uploadId, []types.Part{
+			{ETag: out.ETag, PartNumber: &partNumber},
+			abortedParts[1],
+		})
+		return checkSdkApiErr(err, "InvalidPart")
 	})
 }
 

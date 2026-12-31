@@ -81,6 +81,10 @@ const (
 	// keyMpObjectLock marks, in the sgwtmp metadata, an upload with Object
 	// Lock parameters, each of whose parts must carry an integrity check.
 	keyMpObjectLock key = "Mpobjectlock"
+	// keyMpScopedBlocks marks, in the sgwtmp metadata, an upload whose block IDs
+	// hold the upload ID (see mpBlockID). Uploads started by older versions
+	// don't have it.
+	keyMpScopedBlocks key = "Mpscopedblocks"
 	// keyMpMetadata stores multipart upload part-offset metadata on the final
 	// committed blob so that GetObject/HeadObject can serve individual parts
 	// by part-number.
@@ -1733,6 +1737,8 @@ func (az *Azure) CreateMultipartUpload(ctx context.Context, input s3response.Cre
 		meta[string(keyMpObjectLock)] = backend.GetPtrFromString("1")
 	}
 
+	meta[string(keyMpScopedBlocks)] = backend.GetPtrFromString("1")
+
 	uploadId := uuid.New().String()
 
 	tmpPath := createMetaTmpPath(*input.Key, uploadId)
@@ -1793,7 +1799,6 @@ func (az *Azure) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s3
 		return nil, err
 	}
 
-	// block id serves as etag here
 	etag := blockIDInt32ToBase64(*input.PartNumber)
 	quotedETag := quoteETag(etag)
 
@@ -1819,9 +1824,13 @@ func (az *Azure) UploadPart(ctx context.Context, input *s3.UploadPartInput) (*s3
 		return nil, err
 	}
 
-	_, err = client.StageBlock(ctx, etag, rdr, nil)
+	_, err = client.StageBlock(ctx, mpBlockID(mpMeta, *input.UploadId, *input.PartNumber), rdr, nil)
 	if err != nil {
 		return nil, parseMpError(err)
+	}
+	err = az.untrackZeroBytePart(ctx, *input.Bucket, *input.Key, *input.UploadId, *input.PartNumber, mpMeta)
+	if err != nil {
+		return nil, err
 	}
 
 	return &s3.UploadPartOutput{
@@ -1851,7 +1860,7 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 		return s3response.CopyPartResult{}, err
 	}
 
-	err = az.checkIfMpExists(ctx, *input.Bucket, *input.Key, *input.UploadId)
+	mpMeta, err := az.getMpMetadata(ctx, *input.Bucket, *input.Key, *input.UploadId)
 	if err != nil {
 		return s3response.CopyPartResult{}, err
 	}
@@ -1859,12 +1868,16 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 	eTag := blockIDInt32ToBase64(*input.PartNumber)
 	//TODO: handle block copy by range
 	//TODO: the action returns not implemented on azurite, maybe in production this will work?
-	_, err = client.StageBlockFromURL(ctx, eTag, *input.CopySource, nil)
+	_, err = client.StageBlockFromURL(ctx, mpBlockID(mpMeta, *input.UploadId, *input.PartNumber), *input.CopySource, nil)
 	if err != nil {
 		return s3response.CopyPartResult{}, parseMpError(err)
 	}
+	err = az.untrackZeroBytePart(ctx, *input.Bucket, *input.Key, *input.UploadId, *input.PartNumber, mpMeta)
+	if err != nil {
+		return s3response.CopyPartResult{}, err
+	}
 
-	// The staged block id serves as the part ETag, returned quoted to match
+	// The encoded part number serves as the part ETag, returned quoted to match
 	// the S3 contract and the form UploadPart/ListParts emit.
 	quotedETag := quoteETag(eTag)
 	return s3response.CopyPartResult{
@@ -1978,7 +1991,7 @@ func (az *Azure) GetPart(ctx context.Context, input *s3.GetPartInput) (*s3.GetPa
 		body = download.Body
 	}
 
-	// the block ID of a part serves as its ETag
+	// the encoded number of a part serves as its ETag
 	etag := quoteETag(blockIDInt32ToBase64(partNumber))
 
 	return &s3.GetPartOutput{
@@ -1997,7 +2010,7 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 	if az.isMetaContainer(*input.Bucket) {
 		return s3response.ListPartsResult{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
-	err := az.checkIfMpExists(ctx, *input.Bucket, *input.Key, *input.UploadId)
+	mpMeta, err := az.getMpMetadata(ctx, *input.Bucket, *input.Key, *input.UploadId)
 	if err != nil {
 		return s3response.ListPartsResult{}, err
 	}
@@ -2041,27 +2054,33 @@ func (az *Azure) ListParts(ctx context.Context, input *s3.ListPartsInput) (s3res
 		// parts exist). Continue so we can still return those from metadata.
 	}
 
+	zbParts := parseZeroByteParts(mpMeta)
+
 	parts := []s3response.Part{}
 	if blockListErr == nil {
 		for _, el := range resp.UncommittedBlocks {
-			partNumber, err := decodeBlockId(*el.Name)
-			if err != nil {
-				return s3response.ListPartsResult{}, err
+			partNumber, ok := mpPartNumber(mpMeta, *input.UploadId, *el.Name)
+			if !ok {
+				// staged by another upload, or by PutObject
+				continue
 			}
-			if partNumberMarker >= partNumber {
+			if partNumberMarker >= int(partNumber) {
+				continue
+			}
+			if slices.Contains(zbParts, partNumber) {
+				// leftover block, replaced by a zero-byte part
 				continue
 			}
 			parts = append(parts, s3response.Part{
 				Size:         *el.Size,
-				ETag:         quoteETag(*el.Name),
-				PartNumber:   partNumber,
+				ETag:         quoteETag(blockIDInt32ToBase64(partNumber)),
+				PartNumber:   int(partNumber),
 				LastModified: time.Now(),
 			})
 		}
 	}
 
 	// Merge in zero-byte parts tracked in the sgwtmp metadata.
-	zbParts, _ := az.getZeroByteParts(ctx, *input.Bucket, *input.Key, *input.UploadId)
 	for _, zbPartNum := range zbParts {
 		if partNumberMarker >= int(zbPartNum) {
 			continue
@@ -2200,8 +2219,11 @@ func (az *Azure) ListMultipartUploads(ctx context.Context, input *s3.ListMultipa
 	}, nil
 }
 
-// Deletes the block blob with committed/uncommitted blocks
 // Cleans up the initiated multipart upload in .sgwtmp namespace
+// The parts are uncommitted blocks of the object blob itself, and Azure can't
+// discard them without deleting the blob, which may hold an object or the parts
+// of another upload. They are left to Azure, which drops them on the next write
+// to the blob, or after a week. No other upload takes them for its own.
 func (az *Azure) AbortMultipartUpload(ctx context.Context, input *s3.AbortMultipartUploadInput) error {
 	if az.isMetaContainer(*input.Bucket) {
 		return s3err.GetAPIError(s3err.ErrAccessDenied)
@@ -2226,17 +2248,6 @@ func (az *Azure) AbortMultipartUpload(ctx context.Context, input *s3.AbortMultip
 	_, err := az.client.DeleteBlob(ctx, *input.Bucket, tmpPath, nil)
 	if err != nil {
 		return parseMpError(err)
-	}
-
-	// Cleanup the uploaded parts
-	_, err = az.client.DeleteBlob(ctx, *input.Bucket, *input.Key, nil)
-	if err != nil {
-		err = azureErrToS3Err(err)
-		if errors.Is(err, s3err.GetAPIError(s3err.ErrNoSuchKey)) {
-			return nil
-		}
-
-		return err
 	}
 
 	return nil
@@ -2314,27 +2325,19 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 	}
 
 	// Collect zero-byte parts tracked in the sgwtmp metadata.
-	zbParts, err := az.getZeroByteParts(ctx, *input.Bucket, *input.Key, *input.UploadId)
-	if err != nil {
-		return res, "", err
-	}
+	zbParts := parseZeroByteParts(props.Metadata)
 	zbPartsMap := make(map[int32]bool, len(zbParts))
 	for _, p := range zbParts {
 		zbPartsMap[p] = true
 	}
 
-	if len(blockList.UncommittedBlocks)+len(zbParts) != len(input.MultipartUpload.Parts) {
-		return res, "", s3err.GetInvalidPartErr(*input.UploadId, 0, "")
-	}
-
+	// The blob may also hold blocks of other uploads, and parts of this one that
+	// aren't in the request. The commit discards them.
 	uncommittedBlocks := map[int32]*blockblob.Block{}
 	for _, el := range blockList.UncommittedBlocks {
-		ptNumber, err := decodeBlockId(backend.GetStringFromPtr(el.Name))
-		if err != nil {
-			return res, "", fmt.Errorf("invalid block name: %w", err)
+		if partNumber, ok := mpPartNumber(props.Metadata, *input.UploadId, backend.GetStringFromPtr(el.Name)); ok {
+			uncommittedBlocks[partNumber] = el
 		}
-
-		uncommittedBlocks[int32(ptNumber)] = el
 	}
 
 	// The initial value is the lower limit of partNumber: 0
@@ -2353,7 +2356,7 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 		}
 		// Clients may submit the part ETag in quoted form (as returned by
 		// UploadPart/ListParts) or raw; normalize before comparing to the
-		// raw Azure block id.
+		// raw encoded part number.
 		clientETag := getString(backend.TrimEtag(part.ETag))
 		if *part.PartNumber < 1 {
 			return res, "", s3err.GetInvalidArgumentErr(s3err.InvalidArgCompleteMpPartNumber, fmt.Sprint(*part.PartNumber))
@@ -2366,28 +2369,28 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 		}
 		partNumber = *part.PartNumber
 
-		block, ok := uncommittedBlocks[*part.PartNumber]
-		if !ok {
-			// Check if this is a tracked zero-byte part.
-			if zbPartsMap[*part.PartNumber] {
-				expectedETag := blockIDInt32ToBase64(*part.PartNumber)
-				if clientETag != expectedETag {
-					return res, "", s3err.GetInvalidPartErr(*input.UploadId, *part.PartNumber, clientETag)
-				}
-				// Non-last zero-byte parts violate the minimum part size.
-				if i < last {
-					return res, "", s3err.GetEntityTooSmallErr(0, backend.MinPartSize)
-				}
-				// Zero-byte parts contribute no data; skip adding to blockIds.
-				partSizes = append(partSizes, totalSize)
-				continue
-			}
+		expectedETag := blockIDInt32ToBase64(*part.PartNumber)
+		if clientETag != expectedETag {
 			return res, "", s3err.GetInvalidPartErr(*input.UploadId, *part.PartNumber, clientETag)
 		}
 
-		if clientETag != *block.Name {
+		// A tracked zero-byte part takes precedence over a block with the same
+		// number, which is then a leftover.
+		if zbPartsMap[*part.PartNumber] {
+			// Non-last zero-byte parts violate the minimum part size.
+			if i < last {
+				return res, "", s3err.GetEntityTooSmallErr(0, backend.MinPartSize)
+			}
+			// Zero-byte parts contribute no data; skip adding to blockIds.
+			partSizes = append(partSizes, totalSize)
+			continue
+		}
+
+		block, ok := uncommittedBlocks[*part.PartNumber]
+		if !ok {
 			return res, "", s3err.GetInvalidPartErr(*input.UploadId, *part.PartNumber, clientETag)
 		}
+
 		// all parts except the last need to be greater, than
 		// the minimum allowed size (5 Mib)
 		if i < last && *block.Size < backend.MinPartSize {
@@ -2406,6 +2409,7 @@ func (az *Azure) CompleteMultipartUpload(ctx context.Context, input *s3.Complete
 	// Remove internal tracking keys from metadata before storing on the final blob.
 	delete(props.Metadata, string(keyMpZeroBytesParts))
 	delete(props.Metadata, string(keyMpObjectLock))
+	delete(props.Metadata, string(keyMpScopedBlocks))
 
 	// Serialize multipart metadata so GetObject/HeadObject can serve by part-number.
 	mpMeta := backend.MpUploadMetadata{UploadID: *input.UploadId, Parts: partSizes, Consecutive: !nonConsecutive}
@@ -2921,12 +2925,11 @@ func getReadSeekCloser(input io.Reader) (io.ReadSeekCloser, error) {
 	return streaming.NopCloser(bytes.NewReader(buffer.Bytes())), nil
 }
 
-// quoteETag wraps a raw Azure block id (used as a multipart part ETag) in
+// quoteETag wraps a raw encoded part number (used as a multipart part ETag) in
 // double quotes. S3 ETags are quoted strings, and the posix backend follows
 // the same convention (see backend.GenerateEtag). Keeping all Azure part-ETag
 // surfaces (UploadPart, ListParts, UploadPartCopy) quoted ensures the values
-// returned to clients are consistent, while the raw (unquoted) block id is
-// still used for the Azure StageBlock/GetBlockList APIs.
+// returned to clients are consistent.
 func quoteETag(etag string) string {
 	return fmt.Sprintf("%q", etag)
 }
@@ -2938,14 +2941,33 @@ func blockIDInt32ToBase64(blockID int32) string {
 	return base64.StdEncoding.EncodeToString(binaryBlockID[:])
 }
 
-// Decodes Base64 encoded string to integer
-func decodeBlockId(blockID string) (int, error) {
-	slice, err := base64.StdEncoding.DecodeString(blockID)
-	if err != nil {
-		return 0, nil
+// mpBlockID returns the ID of the block that a part of an upload is staged as.
+// It holds the part number and then the upload ID, as the uploads of a key all
+// stage their blocks on the same blob. Azure wants the uncommitted blocks of a
+// blob to have IDs of one length: 64 bytes, as those of UploadStream, which
+// writes the larger objects.
+//
+// An upload started by an older version keeps the IDs that it began with, which
+// are only the part number.
+func mpBlockID(mpMeta map[string]*string, uploadId string, partNumber int32) string {
+	if mpMeta[string(keyMpScopedBlocks)] == nil {
+		return blockIDInt32ToBase64(partNumber)
 	}
+	var id [64]byte
+	binary.LittleEndian.PutUint32(id[:], uint32(partNumber))
+	copy(id[4:], uploadId)
+	return base64.StdEncoding.EncodeToString(id[:])
+}
 
-	return int(binary.LittleEndian.Uint32(slice)), nil
+// mpPartNumber returns the number of the part of an upload that is staged as the
+// block, and false for a block that isn't of this upload.
+func mpPartNumber(mpMeta map[string]*string, uploadId, blockID string) (int32, bool) {
+	id, err := base64.StdEncoding.DecodeString(blockID)
+	if err != nil || len(id) < 4 {
+		return 0, false
+	}
+	partNumber := int32(binary.LittleEndian.Uint32(id))
+	return partNumber, blockID == mpBlockID(mpMeta, uploadId, partNumber)
 }
 
 func encodeBytes(b []byte) string {
@@ -3308,49 +3330,64 @@ func createMetaTmpPath(obj, uploadId string) string {
 // trackZeroBytePart records a zero-byte upload part in the sgwtmp metadata.
 // Azure StageBlock rejects Content-Length: 0, so zero-byte parts are stored here.
 func (az *Azure) trackZeroBytePart(ctx context.Context, bucket, key, uploadId string, partNumber int32) error {
-	tmpPath := createMetaTmpPath(key, uploadId)
-	blobClient, err := az.getBlobClient(bucket, tmpPath)
+	return az.updateZeroByteParts(ctx, bucket, key, uploadId, func(parts []int32) []int32 {
+		if slices.Contains(parts, partNumber) {
+			return parts
+		}
+		return append(parts, partNumber)
+	})
+}
+
+// untrackZeroBytePart drops a part from the zero-byte parts in the sgwtmp
+// metadata, once a part with data has replaced it. It sends no request when
+// mpMeta, the metadata of the upload, doesn't track the part.
+func (az *Azure) untrackZeroBytePart(ctx context.Context, bucket, key, uploadId string, partNumber int32, mpMeta map[string]*string) error {
+	if !slices.Contains(parseZeroByteParts(mpMeta), partNumber) {
+		return nil
+	}
+	return az.updateZeroByteParts(ctx, bucket, key, uploadId, func(parts []int32) []int32 {
+		return slices.DeleteFunc(parts, func(p int32) bool { return p == partNumber })
+	})
+}
+
+// updateZeroByteParts replaces the zero-byte parts in the sgwtmp metadata with
+// what update makes of them. It starts over when the metadata changes meanwhile,
+// so that the parts tracked by a concurrent request aren't lost.
+func (az *Azure) updateZeroByteParts(ctx context.Context, bucket, key, uploadId string, update func([]int32) []int32) error {
+	blobClient, err := az.getBlobClient(bucket, createMetaTmpPath(key, uploadId))
 	if err != nil {
 		return err
 	}
 
-	props, err := blobClient.GetProperties(ctx, nil)
-	if err != nil {
-		return azureErrToS3Err(err)
+	for {
+		props, err := blobClient.GetProperties(ctx, nil)
+		if err != nil {
+			return parseMpError(err)
+		}
+
+		meta := props.Metadata
+		if meta == nil {
+			meta = map[string]*string{}
+		}
+		if parts := update(parseZeroByteParts(meta)); len(parts) == 0 {
+			delete(meta, string(keyMpZeroBytesParts))
+		} else {
+			serialized := serializeZeroByteParts(parts)
+			meta[string(keyMpZeroBytesParts)] = &serialized
+		}
+
+		_, err = blobClient.SetMetadata(ctx, meta, &blob.SetMetadataOptions{
+			AccessConditions: &blob.AccessConditions{
+				ModifiedAccessConditions: &blob.ModifiedAccessConditions{
+					IfMatch: props.ETag,
+				},
+			},
+		})
+		if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+			continue
+		}
+		return parseMpError(err)
 	}
-
-	meta := props.Metadata
-	if meta == nil {
-		meta = map[string]*string{}
-	}
-
-	// Deduplicate: replace an existing entry for the same partNumber.
-	parts := parseZeroByteParts(meta)
-	found := slices.Contains(parts, partNumber)
-	if !found {
-		parts = append(parts, partNumber)
-	}
-
-	serialized := serializeZeroByteParts(parts)
-	meta[string(keyMpZeroBytesParts)] = &serialized
-	_, err = blobClient.SetMetadata(ctx, meta, nil)
-	return azureErrToS3Err(err)
-}
-
-// getZeroByteParts returns the list of zero-byte parts tracked in the sgwtmp metadata.
-func (az *Azure) getZeroByteParts(ctx context.Context, bucket, key, uploadId string) ([]int32, error) {
-	tmpPath := createMetaTmpPath(key, uploadId)
-	blobClient, err := az.getBlobClient(bucket, tmpPath)
-	if err != nil {
-		return nil, err
-	}
-
-	props, err := blobClient.GetProperties(ctx, nil)
-	if err != nil {
-		return nil, azureErrToS3Err(err)
-	}
-
-	return parseZeroByteParts(props.Metadata), nil
 }
 
 func parseZeroByteParts(meta map[string]*string) []int32 {
