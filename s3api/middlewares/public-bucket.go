@@ -146,6 +146,13 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 		}
 
 		if streamBody {
+			// an aws-chunked upload announces its size in x-amz-decoded-content-length
+			if !utils.IsUnsignedStreamingPayload(payloadHash) {
+				if err := checkContentLength(ctx); err != nil {
+					return err
+				}
+			}
+
 			if utils.IsUnsignedStreamingPayload(payloadHash) {
 				cLength, err := utils.ParseDecodedContentLength(ctx)
 				if err != nil {
@@ -164,9 +171,6 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 				})
 
 				return err
-			} else if contentLengthHeader(ctx) == "" {
-				// Content-Length has to be set for data uploads: PutObject, UploadPart
-				return s3err.GetAPIError(s3err.ErrMissingContentLength)
 			} else if utils.IsUnsignedPaylod(payloadHash) {
 				// for UNSIGNED-PAYLOD simply store the body reader in context locals
 				utils.ContextKeyBodyReader.Set(ctx, requestBodyStream(ctx))

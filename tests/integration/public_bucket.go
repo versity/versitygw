@@ -2680,7 +2680,8 @@ func PublicBucket_unsigned_streaming_payload_without_content_length(s *S3Conf) e
 		// net/http doesn't know the length of a MultiReader and sends the
 		// body with Transfer-Encoding: chunked
 		body := io.MultiReader(strings.NewReader("5\r\nhello\r\n0\r\n\r\n"))
-		req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/%s/%s", s.endpoint, bucket, "obj"), body)
+		object := "obj"
+		req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/%s/%s", s.endpoint, bucket, object), body)
 		if err != nil {
 			return err
 		}
@@ -2696,6 +2697,22 @@ func PublicBucket_unsigned_streaming_payload_without_content_length(s *S3Conf) e
 
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("expected response status code to be %v, instead got %v", http.StatusOK, resp.StatusCode)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := s3client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &bucket,
+			Key:    &object,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if out.ContentLength == nil {
+			return fmt.Errorf("expected non nil content length")
+		}
+		if *out.ContentLength != 5 {
+			return fmt.Errorf("expected the object size to be 5, instead got %v", *out.ContentLength)
 		}
 
 		return nil

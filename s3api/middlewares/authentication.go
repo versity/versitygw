@@ -112,7 +112,7 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 		utils.ContextKeyAccount.Set(ctx, account)
 
 		var contentLength int64
-		contentLengthStr := contentLengthHeader(ctx)
+		contentLengthStr := ctx.Get("Content-Length")
 		if contentLengthStr != "" {
 			contentLength, err = strconv.ParseInt(contentLengthStr, 10, 64)
 			//TODO: not sure if InvalidRequest should be returned in this case
@@ -178,17 +178,7 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 				return nil
 			}
 
-			// Content-Length has to be set for data uploads: PutObject, UploadPart
-			if contentLengthStr == "" {
-				return s3err.GetAPIError(s3err.ErrMissingContentLength)
-			}
-			// the upload limit for big data actions: PutObject, UploadPart
-			// is 5gb. If the size exceeds the limit, return 'EntityTooLarge' err
-			if contentLength > maxObjSizeLimit {
-				return s3err.GetEntityTooLargeErr(contentLength, maxObjSizeLimit)
-			}
-
-			return nil
+			return checkContentLength(ctx)
 		}
 
 		// any other action reads its body, if it takes one, with

@@ -2281,8 +2281,9 @@ func withMetadata(m map[string]string) mpOpt {
 }
 
 // checkMissingContentLength checks that an upload to path which announces no
-// length is rejected, whether it is signed, presigned or anonymous. net/http
-// always sends a length for a PUT, so the requests are written raw.
+// length is rejected, whether it is signed, presigned or anonymous, and that
+// one sent with Transfer-Encoding: chunked is as well. net/http always sends a
+// length for a PUT, so the requests are written raw.
 func checkMissingContentLength(s *S3Conf, s3client *s3.Client, bucket, path string) error {
 	if err := grantPublicBucketPolicy(s3client, bucket, policyTypeObject); err != nil {
 		return err
@@ -2302,7 +2303,7 @@ func checkMissingContentLength(s *S3Conf, s3client *s3.Client, bucket, path stri
 	for name, req := range map[string]*http.Request{
 		"signed":    signed,
 		"presigned": presigned,
-		"anonymous": {URL: signed.URL},
+		"anonymous": {URL: signed.URL, Header: http.Header{}},
 	} {
 		// sendRawRequest writes the host itself
 		req.Header.Del("Host")
@@ -2312,6 +2313,15 @@ func checkMissingContentLength(s *S3Conf, s3client *s3.Client, bucket, path stri
 		}
 		if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrMissingContentLength)); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
+		}
+
+		req.Header.Set("Transfer-Encoding", "chunked")
+		resp, err = sendRawRequest(s, http.MethodPut, req.URL.RequestURI(), req.URL.Host, req.Header)
+		if err != nil {
+			return fmt.Errorf("%s chunked: %w", name, err)
+		}
+		if err := checkHTTPResponseApiErr(resp, s3err.GetNotImplementedErr("Transfer-Encoding", "")); err != nil {
+			return fmt.Errorf("%s chunked: %w", name, err)
 		}
 	}
 

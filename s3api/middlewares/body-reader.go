@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/cumiddleware"
 	"github.com/versity/versitygw/s3api/utils"
+	"github.com/versity/versitygw/s3err"
 )
 
 // ChecksumReader extends io.Reader with checksum-related metadata.
@@ -100,26 +101,33 @@ func requestBodyReader(ctx fiber.Ctx) io.Reader {
 	return bytes.NewReader(ctx.Request().Body())
 }
 
-// contentLengthHeader returns the Content-Length the client sent, or an empty
-// string if it sent none. fasthttp reports "0" for a request with neither
-// Content-Length nor Transfer-Encoding, so a "0" is looked up in the headers
-// as they were received.
-func contentLengthHeader(ctx fiber.Ctx) string {
-	length := ctx.Get("Content-Length")
-	if length != "0" {
-		return length
-	}
-	// an RDMA upload has no HTTP body and may leave the header out
-	if _, ok := cumiddleware.GetRDMADescriptor(ctx.RequestCtx()); ok {
-		return length
-	}
+// checkContentLength checks the length announced for the body of a PutObject or
+// UploadPart that isn't aws-chunked. The headers are looked up as they were
+// received, because fasthttp drops "Transfer-Encoding: identity" and reports a
+// missing Content-Length as 0.
+func checkContentLength(ctx fiber.Ctx) error {
+	header := &ctx.Request().Header
 
-	for line := range bytes.Lines(ctx.Request().Header.RawHeaders()) {
+	// an RDMA upload has no HTTP body and may leave the length out
+	_, hasLength := cumiddleware.GetRDMADescriptor(ctx.RequestCtx())
+	for line := range bytes.Lines(header.RawHeaders()) {
 		name, _, _ := bytes.Cut(line, []byte(":"))
+		if bytes.EqualFold(name, []byte("Transfer-Encoding")) {
+			// only an aws-chunked upload may be sent with it
+			return s3err.GetNotImplementedErr("Transfer-Encoding", "")
+		}
 		if bytes.EqualFold(name, []byte("Content-Length")) {
-			return length
+			hasLength = true
 		}
 	}
+	if !hasLength {
+		return s3err.GetAPIError(s3err.ErrMissingContentLength)
+	}
 
-	return ""
+	// the upload limit is 5gb
+	if length := int64(header.ContentLength()); length > maxObjSizeLimit {
+		return s3err.GetEntityTooLargeErr(length, maxObjSizeLimit)
+	}
+
+	return nil
 }
