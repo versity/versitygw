@@ -22,14 +22,15 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
 	"hash/crc64"
 	"io"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/cespare/xxhash/v2"
@@ -174,127 +175,54 @@ func TestNewHashReader_NewChecksumAlgorithms(t *testing.T) {
 }
 
 func TestHashReaderUnexpectedEOF(t *testing.T) {
-	partial := []byte("partial")
-	full := []byte("partial-and-more")
-	fullMD5 := base64HashForTest(md5.New(), full)
-	partialMD5 := base64HashForTest(md5.New(), partial)
-	emptyMD5 := base64HashForTest(md5.New(), nil)
-	fullCRC64 := base64HashForTest(crc64.New(crc64NVMETable), full)
-	partialCRC64 := base64HashForTest(crc64.New(crc64NVMETable), partial)
-	fullSHA256Bytes := sha256.Sum256(full)
-	fullSHA256Hex := hex.EncodeToString(fullSHA256Bytes[:])
-	partialSHA256Bytes := sha256.Sum256(partial)
-	partialSHA256Hex := hex.EncodeToString(partialSHA256Bytes[:])
+	partial := "partial"
+	incompleteBody := s3err.GetAPIError(s3err.ErrIncompleteBody).Code
+	fullMD5 := base64HashForTest(md5.New(), []byte("partial and more"))
 
-	t.Run("compute-only mode preserves io.ErrUnexpectedEOF", func(t *testing.T) {
-		for _, tc := range []struct {
-			name            string
-			streamErr       error
-			errWithLastData bool
-		}{
-			{name: "raw unexpected EOF", streamErr: io.ErrUnexpectedEOF},
-			{name: "raw unexpected EOF with final bytes", streamErr: io.ErrUnexpectedEOF, errWithLastData: true},
-			{name: "wrapped unexpected EOF", streamErr: fmt.Errorf("short stream: %w", io.ErrUnexpectedEOF)},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				src := &errAfterPrefixReader{
-					data:            partial,
-					err:             tc.streamErr,
-					errWithLastData: tc.errWithLastData,
-				}
-				rdr, err := NewHashReader(src, "", HashTypeCRC64NVME)
-				if err != nil {
-					t.Fatal(err)
-				}
-				got, err := io.ReadAll(rdr)
-				if string(got) != string(partial) {
-					t.Fatalf("read data = %q, want %q", got, partial)
-				}
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
-					t.Fatalf("got err %v, want io.ErrUnexpectedEOF", err)
-				}
-			})
-		}
-	})
-
-	t.Run("expected checksum mismatch on io.ErrUnexpectedEOF returns S3 checksum error", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			hashType    HashType
-			expectedSum string
-			streamErr   error
-			wantCode    string
-		}{
-			{
-				name:        "Content-MD5 mismatch",
-				hashType:    HashTypeContentMD5,
-				expectedSum: fullMD5,
-				streamErr:   io.ErrUnexpectedEOF,
-				wantCode:    s3err.GetAPIError(s3err.ErrBadDigest).Code,
-			},
-			{
-				name:        "SHA256 hex mismatch",
-				hashType:    HashTypeSha256Hex,
-				expectedSum: fullSHA256Hex,
-				streamErr:   io.ErrUnexpectedEOF,
-				wantCode:    s3err.GetAPIError(s3err.ErrContentSHA256Mismatch).Code,
-			},
-			{
-				name:        "CRC64NVME mismatch on wrapped unexpected EOF",
-				hashType:    HashTypeCRC64NVME,
-				expectedSum: fullCRC64,
-				streamErr:   fmt.Errorf("truncated: %w", io.ErrUnexpectedEOF),
-				wantCode:    s3err.GetChecksumBadDigestErr(types.ChecksumAlgorithmCrc64nvme).BaseError().Code,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				src := &errAfterPrefixReader{data: partial, err: tc.streamErr}
-				rdr, err := NewHashReader(src, tc.expectedSum, tc.hashType)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, err = io.ReadAll(rdr)
-				requireAPIErrorCode(t, err, tc.wantCode)
-			})
-		}
-	})
-
-	t.Run("matching checksum on io.ErrUnexpectedEOF still returns io.ErrUnexpectedEOF", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			data        []byte
-			hashType    HashType
-			expectedSum string
-		}{
-			{name: "partial Content-MD5 match", data: partial, hashType: HashTypeContentMD5, expectedSum: partialMD5},
-			{name: "empty Content-MD5 match", data: nil, hashType: HashTypeContentMD5, expectedSum: emptyMD5},
-			{name: "partial SHA256 hex match", data: partial, hashType: HashTypeSha256Hex, expectedSum: partialSHA256Hex},
-			{name: "partial CRC64NVME match", data: partial, hashType: HashTypeCRC64NVME, expectedSum: partialCRC64},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				src := &errAfterPrefixReader{data: tc.data, err: io.ErrUnexpectedEOF}
-				rdr, err := NewHashReader(src, tc.expectedSum, tc.hashType)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, err = io.ReadAll(rdr)
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
-					t.Fatalf("got err %v, want io.ErrUnexpectedEOF", err)
-				}
-			})
-		}
-	})
-
-	t.Run("non-EOF errors pass through unchanged", func(t *testing.T) {
-		incomplete := s3err.GetAPIError(s3err.ErrIncompleteBody)
-		for _, expectedSum := range []string{"", fullCRC64} {
-			src := &errAfterPrefixReader{data: partial, err: incomplete}
-			rdr, err := NewHashReader(src, expectedSum, HashTypeCRC64NVME)
+	for _, tt := range []struct {
+		name string
+		sum  string
+		err  error
+	}{
+		{name: "no expected checksum", err: io.ErrUnexpectedEOF},
+		{name: "wrapped error", err: fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)},
+		{name: "mismatched checksum", sum: fullMD5, err: io.ErrUnexpectedEOF},
+		{name: "matching checksum", sum: base64HashForTest(md5.New(), []byte(partial)), err: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := iotest.DataErrReader(io.MultiReader(strings.NewReader(partial), iotest.ErrReader(tt.err)))
+			rdr, err := NewHashReader(src, tt.sum, HashTypeContentMD5)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = io.ReadAll(rdr)
-			requireAPIErrorCode(t, err, incomplete.Code)
+
+			got, err := io.ReadAll(rdr)
+			if string(got) != partial {
+				t.Fatalf("read data = %q, want %q", got, partial)
+			}
+			requireAPIErrorCode(t, err, incompleteBody)
+		})
+	}
+
+	t.Run("checksum mismatch on clean EOF", func(t *testing.T) {
+		rdr, err := NewHashReader(strings.NewReader(partial), fullMD5, HashTypeContentMD5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(rdr)
+		requireAPIErrorCode(t, err, s3err.GetAPIError(s3err.ErrBadDigest).Code)
+	})
+
+	t.Run("other errors pass through", func(t *testing.T) {
+		wantErr := errors.New("read failed")
+		src := io.MultiReader(strings.NewReader(partial), iotest.ErrReader(wantErr))
+		rdr, err := NewHashReader(src, fullMD5, HashTypeContentMD5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(rdr)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got err %v, want %v", err, wantErr)
 		}
 	})
 }

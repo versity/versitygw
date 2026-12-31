@@ -15,7 +15,6 @@
 package utils
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
@@ -27,8 +26,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
-	"github.com/valyala/fasthttp"
 	"github.com/versity/versitygw/s3err"
 )
 
@@ -362,260 +361,35 @@ func TestUnsignedChunkReaderAllocationsDoNotGrowWithBody(t *testing.T) {
 	}
 }
 
-func TestUnsignedChunkReaderPrematureStreamErrorsReturnIncompleteBody(t *testing.T) {
-	incompleteBody := s3err.GetAPIError(s3err.ErrIncompleteBody).Code
-	brokenChunk := newFastHTTPBrokenChunkErr(t)
-	otherErr := errors.New("connection reset by peer")
+func TestUnsignedChunkReaderPayloadReadErrorReturnsIncompleteBody(t *testing.T) {
+	// The payload and caller buffer are larger than maxHeaderSize, so the last
+	// bytes are read directly past bufio.Reader along with the error.
+	payload := strings.Repeat("a", 3*maxHeaderSize)
+	body := fmt.Sprintf("%x\r\n%s", 2*len(payload), payload)
 
-	for _, tc := range []struct {
-		name            string
-		prefix          string
-		decodedLen      int64
-		checksumType    checksumType
-		streamErr       error
-		errWithLastData bool
-		wantData        string
-		wantAPICode     string
-		wantErrIs       error
+	for _, test := range []struct {
+		name string
+		err  error
 	}{
-		{
-			name:         "mid-chunk unexpected EOF",
-			prefix:       "64\r\npartial payload",
-			decodedLen:   100,
-			checksumType: checksumTypeCrc32,
-			streamErr:    io.ErrUnexpectedEOF,
-			wantData:     "partial payload",
-			wantAPICode:  incompleteBody,
-		},
-		{
-			name:            "mid-chunk unexpected EOF returned with final bytes",
-			prefix:          "64\r\npartial payload",
-			decodedLen:      100,
-			checksumType:    checksumTypeCrc32,
-			streamErr:       io.ErrUnexpectedEOF,
-			errWithLastData: true,
-			wantData:        "partial payload",
-			wantAPICode:     incompleteBody,
-		},
-		{
-			name:         "mid-chunk wrapped unexpected EOF",
-			prefix:       "64\r\npartial payload",
-			decodedLen:   100,
-			checksumType: "",
-			streamErr:    fmt.Errorf("chunked stream aborted: %w", io.ErrUnexpectedEOF),
-			wantData:     "partial payload",
-			wantAPICode:  incompleteBody,
-		},
-		{
-			name:         "mid-chunk fasthttp ErrBrokenChunk",
-			prefix:       "64\r\npartial payload",
-			decodedLen:   100,
-			checksumType: checksumTypeCrc32,
-			streamErr:    brokenChunk,
-			wantData:     "partial payload",
-			wantAPICode:  incompleteBody,
-		},
-		{
-			name:            "mid-chunk wrapped fasthttp ErrBrokenChunk with final bytes",
-			prefix:          "64\r\npartial payload",
-			decodedLen:      100,
-			checksumType:    checksumTypeCrc64nvme,
-			streamErr:       fmt.Errorf("read chunk: %w", brokenChunk),
-			errWithLastData: true,
-			wantData:        "partial payload",
-			wantAPICode:     incompleteBody,
-		},
-		{
-			name:            "chunk payload ended with unexpected EOF before CRLF",
-			prefix:          "5\r\nhello",
-			decodedLen:      5,
-			checksumType:    checksumTypeCrc32,
-			streamErr:       io.ErrUnexpectedEOF,
-			errWithLastData: true,
-			wantData:        "hello",
-			wantAPICode:     incompleteBody,
-		},
-		{
-			name:            "chunk payload ended with ErrBrokenChunk before CRLF",
-			prefix:          "5\r\nhello",
-			decodedLen:      5,
-			checksumType:    "",
-			streamErr:       brokenChunk,
-			errWithLastData: true,
-			wantData:        "hello",
-			wantAPICode:     incompleteBody,
-		},
-		{
-			name:         "mid-chunk plain EOF without trailer",
-			prefix:       "64\r\npartial payload",
-			decodedLen:   100,
-			checksumType: "",
-			streamErr:    io.EOF,
-			wantData:     "partial payload",
-			wantAPICode:  incompleteBody,
-		},
-		{
-			name:         "non-EOF transport error passes through",
-			prefix:       "64\r\npartial payload",
-			decodedLen:   100,
-			checksumType: checksumTypeCrc32,
-			streamErr:    otherErr,
-			wantData:     "partial payload",
-			wantErrIs:    otherErr,
-		},
+		{name: "EOF", err: io.EOF},
+		{name: "unexpected EOF", err: io.ErrUnexpectedEOF},
+		{name: "other error", err: errors.New("connection reset by peer")},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			src := &errAfterPrefixReader{
-				data:            []byte(tc.prefix),
-				err:             tc.streamErr,
-				errWithLastData: tc.errWithLastData,
-			}
-			reader, err := NewUnsignedChunkReader(src, tc.checksumType, tc.decodedLen)
+		t.Run(test.name, func(t *testing.T) {
+			src := iotest.DataErrReader(io.MultiReader(strings.NewReader(body), iotest.ErrReader(test.err)))
+			reader, err := NewUnsignedChunkReader(src, checksumTypeCrc32, int64(2*len(payload)))
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			out, err := io.ReadAll(reader)
-			if string(out) != tc.wantData {
-				t.Fatalf("read data = %q, want %q", out, tc.wantData)
+			buf := make([]byte, 2*len(payload))
+			n, err := reader.Read(buf)
+			if string(buf[:n]) != payload {
+				t.Fatalf("read %d bytes, want the %d bytes of the payload", n, len(payload))
 			}
-			if tc.wantAPICode != "" {
-				requireAPIErrorCode(t, err, tc.wantAPICode)
-				return
-			}
-			if !errors.Is(err, tc.wantErrIs) {
-				t.Fatalf("got err %v, want %v", err, tc.wantErrIs)
-			}
+			requireAPIErrorCode(t, err, s3err.GetAPIError(s3err.ErrIncompleteBody).Code)
 		})
 	}
-
-	// Exercise the direct-read path where bufio.Reader's buffer is empty after
-	// parsing the chunk header and the caller's buffer is >= maxHeaderSize, so
-	// ucr.reader.Read invokes the underlying reader directly and observes
-	// (read > 0, err != nil) in the same call.
-	t.Run("direct read returning payload bytes alongside stream error", func(t *testing.T) {
-		const (
-			declared = 4 * maxHeaderSize
-			partial  = 2 * maxHeaderSize
-		)
-		payload := bytes.Repeat([]byte("z"), partial)
-		for _, tc := range []struct {
-			name      string
-			streamErr error
-		}{
-			{name: "unexpected EOF", streamErr: io.ErrUnexpectedEOF},
-			{name: "fasthttp ErrBrokenChunk", streamErr: brokenChunk},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				src := &stepReader{
-					steps: []readStep{
-						{data: fmt.Appendf(nil, "%x\r\n", declared)},
-						{data: payload, err: tc.streamErr},
-					},
-				}
-				reader, err := NewUnsignedChunkReader(src, checksumTypeCrc32, declared)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				buf := make([]byte, declared)
-				n, err := reader.Read(buf)
-				if n != partial || !bytes.Equal(buf[:n], payload) {
-					t.Fatalf("read = %d bytes, want %d matching payload bytes", n, partial)
-				}
-				requireAPIErrorCode(t, err, incompleteBody)
-			})
-		}
-	})
-}
-
-type readStep struct {
-	data []byte
-	err  error
-}
-
-// stepReader returns one pre-scripted Read result per call so tests can
-// separate header reads from large direct payload reads across bufio.Reader.
-type stepReader struct {
-	steps []readStep
-	idx   int
-}
-
-func (r *stepReader) Read(p []byte) (int, error) {
-	if r.idx >= len(r.steps) {
-		return 0, io.EOF
-	}
-	step := r.steps[r.idx]
-	r.idx++
-	n := copy(p, step.data)
-	return n, step.err
-}
-
-func TestUnsignedChunkReaderWrappedInComputeOnlyHashReader(t *testing.T) {
-	incompleteBody := s3err.GetAPIError(s3err.ErrIncompleteBody).Code
-	brokenChunk := newFastHTTPBrokenChunkErr(t)
-
-	for _, tc := range []struct {
-		name         string
-		checksumType checksumType
-		streamErr    error
-	}{
-		{name: "crc32 trailer + unexpected EOF", checksumType: checksumTypeCrc32, streamErr: io.ErrUnexpectedEOF},
-		{name: "trailerless + unexpected EOF", checksumType: "", streamErr: io.ErrUnexpectedEOF},
-		{name: "crc32 trailer + ErrBrokenChunk", checksumType: checksumTypeCrc32, streamErr: brokenChunk},
-		{name: "trailerless + ErrBrokenChunk", checksumType: "", streamErr: brokenChunk},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			src := &errAfterPrefixReader{
-				data: []byte("64\r\npartial payload"),
-				err:  tc.streamErr,
-			}
-			ucr, err := NewUnsignedChunkReader(src, tc.checksumType, 100)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hr, err := NewHashReader(ucr, "", HashTypeCRC64NVME)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			_, err = io.ReadAll(hr)
-			requireAPIErrorCode(t, err, incompleteBody)
-		})
-	}
-}
-
-// errAfterPrefixReader serves data and then returns err, either on the Read
-// that finishes data (when errWithLastData is true) or on the following Read.
-type errAfterPrefixReader struct {
-	data            []byte
-	pos             int
-	err             error
-	errWithLastData bool
-}
-
-func (r *errAfterPrefixReader) Read(p []byte) (int, error) {
-	if r.pos >= len(r.data) {
-		return 0, r.err
-	}
-	n := copy(p, r.data[r.pos:])
-	r.pos += n
-	if r.pos >= len(r.data) && r.errWithLastData {
-		return n, r.err
-	}
-	return n, nil
-}
-
-func newFastHTTPBrokenChunkErr(t *testing.T) error {
-	t.Helper()
-	var req fasthttp.Request
-	raw := "PUT /bucket/key HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX"
-	err := req.Read(bufio.NewReader(strings.NewReader(raw)))
-	var broken fasthttp.ErrBrokenChunk
-	if !errors.As(err, &broken) {
-		t.Fatalf("expected fasthttp.ErrBrokenChunk, got %T: %v", err, err)
-	}
-	return err
 }
 
 // endlessSource serves head followed by fill repeated without end. It fails

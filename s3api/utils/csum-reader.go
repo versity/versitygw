@@ -83,10 +83,9 @@ var (
 // NewHashReader initializes an io.Reader from an underlying io.Reader that
 // calculates the checksum while the reader is being read from. If the
 // sum provided is not "", the reader validates it when the underlying
-// reader returns io.EOF or io.ErrUnexpectedEOF and returns an S3 checksum
-// mismatch error if it does not match. io.ErrUnexpectedEOF is never
-// rewritten to io.EOF, so it is returned unchanged when expectedSum is ""
-// or when the checksum happens to match. Sum() returns the checksum of
+// reader returns io.EOF and returns an S3 checksum mismatch error if it
+// does not match. If the underlying reader returns io.ErrUnexpectedEOF,
+// Read returns s3err.ErrIncompleteBody. Sum() returns the checksum of
 // the data read so far.
 func NewHashReader(r io.Reader, expectedSum string, ht HashType) (*HashReader, error) {
 	hash, err := NewHash(ht)
@@ -139,20 +138,11 @@ func (hr *HashReader) Read(p []byte) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	if readerr == nil {
-		return n, nil
-	}
-
-	// When an expected checksum is set, validate it on io.ErrUnexpectedEOF as
-	// well as io.EOF so a truncated body reports the checksum mismatch instead
-	// of leaking a raw Go error. Never rewrite io.ErrUnexpectedEOF into io.EOF:
-	// when no expected checksum is set, or if the partial data's checksum
-	// happens to match, the caller must still see the truncation error.
-	unexpectedEOF := errors.Is(readerr, io.ErrUnexpectedEOF)
-	if unexpectedEOF {
+	if errors.Is(readerr, io.ErrUnexpectedEOF) {
 		debuglogger.Logf("client connection terminated early")
+		return n, s3err.GetAPIError(s3err.ErrIncompleteBody)
 	}
-	if (errors.Is(readerr, io.EOF) || unexpectedEOF) && hr.sum != "" {
+	if errors.Is(readerr, io.EOF) && hr.sum != "" {
 		switch hr.hashType {
 		case HashTypeContentMD5:
 			sum := hr.Sum()

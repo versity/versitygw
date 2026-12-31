@@ -32,7 +32,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/cespare/xxhash/v2"
 	"github.com/minio/crc64nvme"
-	"github.com/valyala/fasthttp"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/s3err"
 	"github.com/zeebo/xxh3"
@@ -223,15 +222,9 @@ func (ucr *UnsignedChunkReader) Read(p []byte) (int, error) {
 			}
 		}
 		if err != nil {
-			var brokenChunk fasthttp.ErrBrokenChunk
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &brokenChunk) {
-				debuglogger.Logf("unsigned chunk reader reached premature EOF while reading chunk %v payload: copied %v bytes into caller buffer, %v bytes still expected in current chunk: %v", ucr.lastChunkNumber, n, ucr.chunkDataLeft, err)
-				err = s3err.GetAPIError(s3err.ErrIncompleteBody)
-			} else {
-				debuglogger.Logf("unsigned chunk reader failed while reading chunk %v payload after copying %v bytes into caller buffer: %v", ucr.lastChunkNumber, n, err)
-			}
+			debuglogger.Logf("unsigned chunk reader failed while reading chunk %v payload after copying %v bytes into caller buffer: %v", ucr.lastChunkNumber, n, err)
 			ucr.logState("unsigned chunk reader state after chunk payload read failure")
-			return n, err
+			return n, s3err.GetAPIError(s3err.ErrIncompleteBody)
 		}
 		if read == 0 {
 			debuglogger.Infof("unsigned chunk reader read zero bytes from underlying reader before filling caller buffer:\n  buffer_size=%v\n  returned_bytes=%v", len(p), n)
