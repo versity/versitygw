@@ -5887,6 +5887,37 @@ func Versioning_UploadPartCopy_non_existing_versionId(s *S3Conf) error {
 	}, withVersioning(types.BucketVersioningStatusEnabled))
 }
 
+func Versioning_UploadPartCopy_source_parent_is_object(s *S3Conf) error {
+	testName := "Versioning_UploadPartCopy_source_parent_is_object"
+	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
+		dstObj, srcObj := "dst-obj", "dir"
+		_, err := putObjectWithData(10, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    &srcObj,
+		}, s3client)
+		if err != nil {
+			return err
+		}
+
+		mp, err := createMp(s3client, bucket, dstObj)
+		if err != nil {
+			return err
+		}
+
+		pNumber := int32(1)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:     &bucket,
+			Key:        &dstObj,
+			UploadId:   mp.UploadId,
+			PartNumber: &pNumber,
+			CopySource: getPtr(bucket + "/dir/k3"),
+		})
+		cancel()
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrNoSuchKey))
+	}, withVersioning(types.BucketVersioningStatusEnabled))
+}
+
 func Versioning_UploadPartCopy_from_an_object_version(s *S3Conf) error {
 	testName := "Versioning_UploadPartCopy_from_an_object_version"
 	return actionHandler(s, testName, func(s3client *s3.Client, bucket string) error {
