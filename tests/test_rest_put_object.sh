@@ -73,9 +73,6 @@ source ./tests/drivers/create_bucket/create_bucket_rest.sh
 
 # tags: curl, PutObject, content-length, invalid-header
 @test "REST - put object, missing Content-Length" {
-  if [ "$DIRECT" != "true" ]; then
-    skip "https://github.com/versity/versitygw/issues/1321"
-  fi
   local bucket_name test_file
 
   run setup_bucket_and_file_v3 "$BUCKET_ONE_NAME"

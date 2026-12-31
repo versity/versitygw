@@ -17,7 +17,6 @@ package middlewares
 import (
 	"errors"
 	"io"
-	"strconv"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
@@ -76,16 +75,6 @@ func VerifyPresignedV4Signature(root RootUserConfig, iam auth.IAMService, region
 		}
 		utils.ContextKeyAccount.Set(ctx, account)
 
-		var contentLength int64
-		contentLengthStr := ctx.Get("Content-Length")
-		if contentLengthStr != "" {
-			contentLength, err = strconv.ParseInt(contentLengthStr, 10, 64)
-			//TODO: not sure if InvalidRequest should be returned in this case
-			if err != nil {
-				return err
-			}
-		}
-
 		err = utils.CheckPresignedSignature(ctx, authData, derivedKey)
 		if err != nil {
 			return err
@@ -97,15 +86,7 @@ func VerifyPresignedV4Signature(root RootUserConfig, iam auth.IAMService, region
 			wrapBodyReader(ctx, func(r io.Reader) io.Reader {
 				return r
 			})
-			// Content-Length has to be set for data uploads: PutObject, UploadPart
-			if contentLengthStr == "" {
-				return s3err.GetAPIError(s3err.ErrMissingContentLength)
-			}
-			// the upload limit for big data actions: PutObject, UploadPart
-			// is 5gb. If the size exceeds the limit, return 'EntityTooLarge' err
-			if contentLength > maxObjSizeLimit {
-				return s3err.GetEntityTooLargeErr(contentLength, maxObjSizeLimit)
-			}
+			return checkContentLength(ctx)
 		}
 
 		return nil

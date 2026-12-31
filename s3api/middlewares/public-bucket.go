@@ -146,6 +146,13 @@ func AuthorizePublicBucketAccess(be backend.Backend, s3action string, policyPerm
 		}
 
 		if streamBody {
+			// an aws-chunked upload announces its size in x-amz-decoded-content-length
+			if !utils.IsUnsignedStreamingPayload(payloadHash) {
+				if err := checkContentLength(ctx); err != nil {
+					return err
+				}
+			}
+
 			if utils.IsUnsignedStreamingPayload(payloadHash) {
 				cLength, err := utils.ParseDecodedContentLength(ctx)
 				if err != nil {

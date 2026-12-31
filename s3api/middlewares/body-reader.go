@@ -19,7 +19,9 @@ import (
 	"io"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/cumiddleware"
 	"github.com/versity/versitygw/s3api/utils"
+	"github.com/versity/versitygw/s3err"
 )
 
 // ChecksumReader extends io.Reader with checksum-related metadata.
@@ -97,4 +99,35 @@ func requestBodyReader(ctx fiber.Ctx) io.Reader {
 	// a body that is not streamed was read whole before the handlers ran,
 	// and an absent one reads as empty
 	return bytes.NewReader(ctx.Request().Body())
+}
+
+// checkContentLength checks the length announced for the body of a PutObject or
+// UploadPart that isn't aws-chunked. The headers are looked up as they were
+// received, because fasthttp drops "Transfer-Encoding: identity" and reports a
+// missing Content-Length as 0.
+func checkContentLength(ctx fiber.Ctx) error {
+	header := &ctx.Request().Header
+
+	// an RDMA upload has no HTTP body and may leave the length out
+	_, hasLength := cumiddleware.GetRDMADescriptor(ctx.RequestCtx())
+	for line := range bytes.Lines(header.RawHeaders()) {
+		name, _, _ := bytes.Cut(line, []byte(":"))
+		if bytes.EqualFold(name, []byte("Transfer-Encoding")) {
+			// only an aws-chunked upload may be sent with it
+			return s3err.GetNotImplementedErr("Transfer-Encoding", "")
+		}
+		if bytes.EqualFold(name, []byte("Content-Length")) {
+			hasLength = true
+		}
+	}
+	if !hasLength {
+		return s3err.GetAPIError(s3err.ErrMissingContentLength)
+	}
+
+	// the upload limit is 5gb
+	if length := int64(header.ContentLength()); length > maxObjSizeLimit {
+		return s3err.GetEntityTooLargeErr(length, maxObjSizeLimit)
+	}
+
+	return nil
 }

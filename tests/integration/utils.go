@@ -2280,6 +2280,54 @@ func withMetadata(m map[string]string) mpOpt {
 	return func(mc *mpCfg) { mc.metadata = m }
 }
 
+// checkMissingContentLength checks that an upload to path which announces no
+// length is rejected, whether it is signed, presigned or anonymous, and that
+// one sent with Transfer-Encoding: chunked is as well. net/http always sends a
+// length for a PUT, so the requests are written raw.
+func checkMissingContentLength(s *S3Conf, s3client *s3.Client, bucket, path string) error {
+	if err := grantPublicBucketPolicy(s3client, bucket, policyTypeObject); err != nil {
+		return err
+	}
+
+	signed, err := createSignedReq(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+		"s3", s.awsRegion, "UNSIGNED-PAYLOAD", nil, time.Now(), nil)
+	if err != nil {
+		return err
+	}
+	presigned, err := createPresignedReq(http.MethodPut, s.endpoint, path, s.awsID, s.awsSecret,
+		s.awsRegion, time.Now(), nil)
+	if err != nil {
+		return err
+	}
+
+	for name, req := range map[string]*http.Request{
+		"signed":    signed,
+		"presigned": presigned,
+		"anonymous": {URL: signed.URL, Header: http.Header{}},
+	} {
+		// sendRawRequest writes the host itself
+		req.Header.Del("Host")
+		resp, err := sendRawRequest(s, http.MethodPut, req.URL.RequestURI(), req.URL.Host, req.Header)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if err := checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrMissingContentLength)); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+
+		req.Header.Set("Transfer-Encoding", "chunked")
+		resp, err = sendRawRequest(s, http.MethodPut, req.URL.RequestURI(), req.URL.Host, req.Header)
+		if err != nil {
+			return fmt.Errorf("%s chunked: %w", name, err)
+		}
+		if err := checkHTTPResponseApiErr(resp, s3err.GetNotImplementedErr("Transfer-Encoding", "")); err != nil {
+			return fmt.Errorf("%s chunked: %w", name, err)
+		}
+	}
+
+	return nil
+}
+
 func createMp(s3client *s3.Client, bucket, key string, opts ...mpOpt) (*s3.CreateMultipartUploadOutput, error) {
 	cfg := new(mpCfg)
 	for _, opt := range opts {

@@ -195,6 +195,7 @@ func TestPutObject(ts *TestState) {
 	ts.Run(PutObject_special_chars)
 	ts.Run(PutObject_aborted_plain_body)
 	ts.Run(PutObject_plain_body_with_decoded_length)
+	ts.Run(PutObject_missing_content_length)
 	ts.Run(PutObject_plain_stores_aws_chunked_content_encoding)
 	ts.Run(PutObject_unsigned_payload_with_aws_chunked_content_encoding)
 	ts.Run(PutObject_tagging)
@@ -572,6 +573,7 @@ func TestUploadPart(ts *TestState) {
 	ts.Run(UploadPart_success)
 	ts.Run(UploadPart_multipart_form_data_body)
 	ts.Run(UploadPart_plain_body_with_decoded_length)
+	ts.Run(UploadPart_missing_content_length)
 	ts.Run(UploadPart_etag_quoting_consistency)
 	ts.Run(UploadPart_object_lock_checksum_required)
 	ts.Run(UploadPart_default_retention_checksum_required)
@@ -2328,6 +2330,7 @@ func TestPublicBuckets(ts *TestState) {
 	ts.Run(PublicBucket_post_object_policy_deny_overrides_public_acl)
 	ts.Run(PublicBucket_bucket_policy_condition_signature_keys)
 	ts.Run(PublicBucket_signed_streaming_payload)
+	ts.Run(PublicBucket_unsigned_streaming_payload_without_content_length)
 	ts.Run(PublicBucket_incorrect_sha256_hash)
 	ts.Run(PublicBucket_put_object_tagging)
 	ts.Run(PublicBucket_put_object_tagging_public_acl)
@@ -3499,7 +3502,9 @@ func GetIntTests() IntTests {
 		"PutObject_special_chars":                                                          PutObject_special_chars,
 		"PutObject_aborted_plain_body":                                                     PutObject_aborted_plain_body,
 		"PutObject_plain_body_with_decoded_length":                                         PutObject_plain_body_with_decoded_length,
+		"PutObject_missing_content_length":                                                 PutObject_missing_content_length,
 		"UploadPart_plain_body_with_decoded_length":                                        UploadPart_plain_body_with_decoded_length,
+		"UploadPart_missing_content_length":                                                UploadPart_missing_content_length,
 		"UploadPart_concurrent_abort":                                                      UploadPart_concurrent_abort,
 		"UploadPart_concurrent_complete":                                                   UploadPart_concurrent_complete,
 		"PutObject_plain_stores_aws_chunked_content_encoding":                              PutObject_plain_stores_aws_chunked_content_encoding,
@@ -4313,6 +4318,7 @@ func GetIntTests() IntTests {
 		"PublicBucket_post_object_policy_deny_overrides_public_acl":                        PublicBucket_post_object_policy_deny_overrides_public_acl,
 		"PublicBucket_bucket_policy_condition_signature_keys":                              PublicBucket_bucket_policy_condition_signature_keys,
 		"PublicBucket_signed_streaming_payload":                                            PublicBucket_signed_streaming_payload,
+		"PublicBucket_unsigned_streaming_payload_without_content_length":                   PublicBucket_unsigned_streaming_payload_without_content_length,
 		"PublicBucket_incorrect_sha256_hash":                                               PublicBucket_incorrect_sha256_hash,
 		"PublicBucket_put_object_tagging":                                                  PublicBucket_put_object_tagging,
 		"PublicBucket_put_object_tagging_public_acl":                                       PublicBucket_put_object_tagging_public_acl,
