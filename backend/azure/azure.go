@@ -1381,7 +1381,7 @@ func (az *Azure) CopyObject(ctx context.Context, input s3response.CopyObjectInpu
 		return s3response.CopyObjectOutput{}, err
 	}
 
-	srcBucket, srcObj, _, err := backend.ParseCopySource(*input.CopySource)
+	srcBucket, srcObj, srcVersionId, err := backend.ParseCopySource(*input.CopySource)
 	if err != nil {
 		return s3response.CopyObjectOutput{}, err
 	}
@@ -1396,18 +1396,9 @@ func (az *Azure) CopyObject(ctx context.Context, input s3response.CopyObjectInpu
 		return s3response.CopyObjectOutput{}, err
 	}
 
-	if input.ExpectedSourceBucketOwner != nil && *input.ExpectedSourceBucketOwner != "" {
-		aclData, err := az.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: &srcBucket})
-		if err != nil {
-			return s3response.CopyObjectOutput{}, err
-		}
-		srcAcl, err := auth.ParseACL(aclData)
-		if err != nil {
-			return s3response.CopyObjectOutput{}, err
-		}
-		if srcAcl.Owner != *input.ExpectedSourceBucketOwner {
-			return s3response.CopyObjectOutput{}, s3err.GetAPIError(s3err.ErrAccessDenied)
-		}
+	err = az.checkCopySource(ctx, srcBucket, srcVersionId, input.ExpectedSourceBucketOwner)
+	if err != nil {
+		return s3response.CopyObjectOutput{}, err
 	}
 
 	if !areNils(input.CopySourceIfMatch, input.CopySourceIfNoneMatch) || !areNils(input.CopySourceIfModifiedSince, input.CopySourceIfUnmodifiedSince) {
@@ -1838,7 +1829,7 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrNotImplemented)
 	}
 
-	srcBucket, _, _, err := backend.ParseCopySource(*input.CopySource)
+	srcBucket, srcObj, srcVersionId, err := backend.ParseCopySource(*input.CopySource)
 	if err != nil {
 		return s3response.CopyPartResult{}, err
 	}
@@ -1846,27 +1837,34 @@ func (az *Azure) UploadPartCopy(ctx context.Context, input *s3.UploadPartCopyInp
 		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrAccessDenied)
 	}
 
-	client, err := az.getBlockBlobClient(*input.Bucket, *input.Key)
-	if err != nil {
-		return s3response.CopyPartResult{}, err
-	}
-
 	err = az.checkIfMpExists(ctx, *input.Bucket, *input.Key, *input.UploadId)
 	if err != nil {
 		return s3response.CopyPartResult{}, err
 	}
 
-	eTag := blockIDInt32ToBase64(*input.PartNumber)
-	//TODO: handle block copy by range
-	//TODO: the action returns not implemented on azurite, maybe in production this will work?
-	_, err = client.StageBlockFromURL(ctx, eTag, *input.CopySource, nil)
+	err = az.checkCopySource(ctx, srcBucket, srcVersionId, input.ExpectedSourceBucketOwner)
 	if err != nil {
-		return s3response.CopyPartResult{}, parseMpError(err)
+		return s3response.CopyPartResult{}, err
+	}
+
+	// A source overwritten or deleted between its check and its copy is read
+	// and checked again
+	for range copySourceAttempts {
+		err = az.stagePartCopy(ctx, input, srcBucket, srcObj)
+		if !errors.Is(err, errCopySourceChanged) {
+			break
+		}
+	}
+	if errors.Is(err, errCopySourceChanged) {
+		return s3response.CopyPartResult{}, s3err.GetAPIError(s3err.ErrSlowDown)
+	}
+	if err != nil {
+		return s3response.CopyPartResult{}, err
 	}
 
 	// The staged block id serves as the part ETag, returned quoted to match
 	// the S3 contract and the form UploadPart/ListParts emit.
-	quotedETag := quoteETag(eTag)
+	quotedETag := quoteETag(blockIDInt32ToBase64(*input.PartNumber))
 	return s3response.CopyPartResult{
 		ETag:         &quotedETag,
 		LastModified: time.Now(),
