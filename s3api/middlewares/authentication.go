@@ -51,6 +51,14 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 			return nil
 		}
 
+		authorization := ctx.Get("Authorization")
+		// SigV2 authorization is not supported by the gateway. SigV2 clients
+		// send an HTTP date, which the date check below refuses, so this has
+		// to come first for them to get the error that names the cause.
+		if sigv4auth.IsAuthorizationV2(authorization) {
+			return s3err.GetAPIError(s3err.ErrUnsupportedAuthorizationMechanism)
+		}
+
 		// Check X-Amz-Date header
 		date := ctx.Get("X-Amz-Date")
 		if date == "" {
@@ -73,7 +81,6 @@ func VerifyV4Signature(root RootUserConfig, iam auth.IAMService, region string, 
 			return err
 		}
 
-		authorization := ctx.Get("Authorization")
 		if authorization == "" {
 			return s3err.GetInvalidArgumentErr(s3err.InvalidArgAuthHeader, authorization)
 		}

@@ -123,6 +123,13 @@ func PayloadSHA256Hex(payload []byte) string {
 	return hex.EncodeToString(hashedPayload[:])
 }
 
+// IsAuthorizationV2 determines if an Authorization header is signed with the
+// legacy AWS Signature Version 2 signer: "AWS AccessKeyId:Signature".
+func IsAuthorizationV2(authorization string) bool {
+	algo, _, found := strings.Cut(authorization, " ")
+	return found && algo == "AWS"
+}
+
 // ParseAuthorization parses and validates an AWS SigV4 Authorization header.
 // The credential scope service must match expectedService.
 func ParseAuthorization(authorization, expectedService string) (AuthData, error) {
