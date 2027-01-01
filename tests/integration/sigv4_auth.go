@@ -632,6 +632,29 @@ func Authentication_sigv2_not_supported(s *S3Conf) error {
 	})
 }
 
+// Authentication_sigv2_http_date sends the headers of a SigV2 client, which
+// dates a request with an HTTP date in the Date header, not with x-amz-date.
+func Authentication_sigv2_http_date(s *S3Conf) error {
+	testName := "Authentication_sigv2_http_date"
+	return authHandler(s, &authConfig{
+		testName: testName,
+		method:   http.MethodGet,
+		service:  "s3",
+		date:     time.Now(),
+	}, func(req *http.Request) error {
+		req.Header.Del("X-Amz-Date")
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		req.Header.Set("Authorization", fmt.Sprintf("AWS %s:signature", s.awsID))
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+
+		return checkHTTPResponseApiErr(resp, s3err.GetAPIError(s3err.ErrUnsupportedAuthorizationMechanism))
+	})
+}
+
 func Authentication_with_expect_header(s *S3Conf) error {
 	testName := "Authentication_with_expect_header"
 	bucket, object := getBucketName(), "object"
