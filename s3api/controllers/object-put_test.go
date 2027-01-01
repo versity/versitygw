@@ -826,6 +826,99 @@ func TestS3ApiController_UploadPartCopy(t *testing.T) {
 			},
 		},
 		{
+			name: "malformed copy source range",
+			input: testInput{
+				locals: defaultLocals,
+				beErr:  s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch),
+				beRes:  s3response.CopyPartResult{},
+				queries: map[string]string{
+					"partNumber": "2",
+				},
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=abc",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=abc"),
+			},
+		},
+		{
+			name: "open-ended copy source range",
+			input: testInput{
+				locals: defaultLocals,
+				beErr:  s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch),
+				beRes:  s3response.CopyPartResult{},
+				queries: map[string]string{
+					"partNumber": "2",
+				},
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=0-",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=0-"),
+			},
+		},
+		{
+			name: "inverted copy source range",
+			input: testInput{
+				locals: defaultLocals,
+				beErr:  s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch),
+				beRes:  s3response.CopyPartResult{},
+				queries: map[string]string{
+					"partNumber": "2",
+				},
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=200-150",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=200-150"),
+			},
+		},
+		{
+			name: "well-formed copy source range reaches the backend",
+			input: testInput{
+				locals: defaultLocals,
+				beErr:  s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch),
+				beRes:  s3response.CopyPartResult{},
+				queries: map[string]string{
+					"partNumber": "2",
+				},
+				headers: map[string]string{
+					"X-Amz-Copy-Source":       "bucket/object",
+					"X-Amz-Copy-Source-Range": "bytes=100-199",
+				},
+			},
+			output: testOutput{
+				response: &Response{
+					Data: s3response.CopyPartResult{},
+					MetaOpts: &MetaOptions{
+						BucketOwner: "root",
+					},
+				},
+				err: s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch),
+			},
+		},
+		{
 			name: "backend returns error",
 			input: testInput{
 				locals: defaultLocals,

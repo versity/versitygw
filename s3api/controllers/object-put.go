@@ -474,6 +474,18 @@ func (c S3ApiController) UploadPartCopy(ctx fiber.Ctx) (*Response, error) {
 		}, s3err.GetInvalidArgumentErr(s3err.InvalidArgPartNumber, ctx.Query("partNumber"))
 	}
 
+	// The backend checks the range against the size of the source, after the
+	// conditional headers. A malformed range is rejected before both.
+	_, _, err = backend.ParseCopySourceRangeSyntax(copySrcRange)
+	if err != nil {
+		debuglogger.Logf("invalid copy source range: %q", copySrcRange)
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
+
 	preconditionHdrs := utils.ParsePreconditionHeaders(ctx, utils.WithCopySource())
 
 	resp, err := c.be.UploadPartCopy(ctx.RequestCtx(),

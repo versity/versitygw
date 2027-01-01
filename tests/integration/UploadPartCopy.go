@@ -933,18 +933,34 @@ func UploadPartCopy_conditional_reads_before_range(s *S3Conf) error {
 			return err
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
-		_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
-			Bucket:            &bucket,
-			Key:               &obj,
-			UploadId:          mp.UploadId,
-			PartNumber:        getPtr(int32(1)),
-			CopySource:        getPtr(bucket + "/" + srcObj),
-			CopySourceRange:   getPtr("bytes=100-199"),
-			CopySourceIfMatch: getPtr("invalid_etag"),
-		})
-		cancel()
-		return checkApiErr(err, s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch))
+		for _, test := range []struct {
+			csRange string
+			err     s3err.S3Error
+		}{
+			// the syntax of the range is checked before the conditional headers
+			{"bytes=abc", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=abc")},
+			{"bytes=0-", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=0-")},
+			{"bytes=200-150", s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, "bytes=200-150")},
+			// the size of the source is checked after them
+			{"bytes=100-199", s3err.GetPreconditionFailedErr(s3err.ConditionCopySourceIfMatch)},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err = s3client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+				Bucket:            &bucket,
+				Key:               &obj,
+				UploadId:          mp.UploadId,
+				PartNumber:        getPtr(int32(1)),
+				CopySource:        getPtr(bucket + "/" + srcObj),
+				CopySourceRange:   &test.csRange,
+				CopySourceIfMatch: getPtr("invalid_etag"),
+			})
+			cancel()
+			if err := checkApiErr(err, test.err); err != nil {
+				return fmt.Errorf("range %q: %w", test.csRange, err)
+			}
+		}
+
+		return nil
 	})
 }
 

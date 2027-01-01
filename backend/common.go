@@ -231,11 +231,13 @@ func ParseObjectRange(size int64, acceptRange string) (int64, int64, bool, error
 	return startOffset, endOffset - startOffset + 1, true, nil
 }
 
-// ParseCopySourceRange parses input range header and returns startoffset, length
-// and error. If no range specified, then length is set to the object size
-func ParseCopySourceRange(size int64, acceptRange string) (int64, int64, error) {
+// ParseCopySourceRangeSyntax parses the x-amz-copy-source-range header without
+// checking it against the size of the source, and returns the first and the
+// last offset. S3 rejects a malformed range before it evaluates the copy-source
+// conditional headers. An empty header is valid and returns zero offsets.
+func ParseCopySourceRangeSyntax(acceptRange string) (int64, int64, error) {
 	if acceptRange == "" {
-		return 0, size, nil
+		return 0, 0, nil
 	}
 
 	errInvalidCopySourceRange := s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceRange, acceptRange)
@@ -265,9 +267,23 @@ func ParseCopySourceRange(size int64, acceptRange string) (int64, int64, error) 
 		return 0, 0, errInvalidCopySourceRange
 	}
 
-	// S3 checks the syntax of the range before the size of the source
 	if endOffset < startOffset {
 		return 0, 0, errInvalidCopySourceRange
+	}
+
+	return startOffset, endOffset, nil
+}
+
+// ParseCopySourceRange parses input range header and returns startoffset, length
+// and error. If no range specified, then length is set to the object size
+func ParseCopySourceRange(size int64, acceptRange string) (int64, int64, error) {
+	if acceptRange == "" {
+		return 0, size, nil
+	}
+
+	startOffset, endOffset, err := ParseCopySourceRangeSyntax(acceptRange)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	if startOffset >= size {
